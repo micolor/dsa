@@ -1,7 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { BarChart3, Check, SlidersHorizontal } from 'lucide-react';
+import { BarChart3, Check, SlidersHorizontal, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { analysisApi, DuplicateTaskError } from '../api/analysis';
@@ -64,7 +64,9 @@ const TODAY_ANALYSIS_PAGE_SIZE = 100;
 const TODAY_ANALYSIS_CACHE_TTL_MS = 60_000;
 const WATCHLIST_HISTORY_LOOKUP_CONCURRENCY = 4;
 const SERVER_LOCAL_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
-const MARKET_REVIEW_POLL_MAX_ATTEMPTS = 120;
+// 大盘复盘可能包含多市场（每个市场各有取数预算 + LLM 生成预算），正常也要 1-3 分钟，
+// 慢轮次会到十几分钟。轮询上限按 30 分钟设置：宁可多等，也不要提前报“超时”把用户赶去历史记录。
+const MARKET_REVIEW_POLL_MAX_ATTEMPTS = 900;
 const MARKET_REVIEW_POLL_INTERVAL_MS = 2000;
 
 type BatchAnalyzeStatus = {
@@ -83,6 +85,39 @@ type WatchlistHistoryLookupResult = {
   item: HistoryItem | null;
   failed: boolean;
 };
+
+/**
+ * 一次拿到每只股票的最新一条分析（不限时间窗口），给自选股的“今日状态”用。
+ *
+ * 逐只查询 `/history?stockCode=` 时，50 只自选就是 50 个请求；这里先试一次批量，
+ * 失败再由调用方退回逐只，保证单个接口异常不会把整列状态打没。
+ */
+async function lookupLatestWatchlistItems(
+  codes: string[],
+  isCanceled: () => boolean,
+): Promise<Map<string, StockBarItem>> {
+  const response = await historyApi.getLatestPerStock(500);
+  const latestByKey = new Map<string, StockBarItem>();
+  if (isCanceled()) {
+    return latestByKey;
+  }
+  for (const item of response.items) {
+    if (item.stockCode === 'MARKET') continue;
+    const key = stockCodeKey(item.stockCode);
+    if (key && !latestByKey.has(key)) {
+      latestByKey.set(key, item);
+    }
+  }
+  const result = new Map<string, StockBarItem>();
+  for (const code of codes) {
+    const key = stockCodeKey(code);
+    const item = key ? latestByKey.get(key) : undefined;
+    if (key && item) {
+      result.set(key, item);
+    }
+  }
+  return result;
+}
 
 async function lookupWatchlistHistory(
   codes: string[],
@@ -230,6 +265,7 @@ const HomePage: React.FC = () => {
   const location = useLocation();
   const { language: uiLanguage, t } = useUiLanguage();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const listDrawerRef = useRef<HTMLElement | null>(null);
   const [isSubmittingMarketReview, setIsSubmittingMarketReview] = useState(false);
   const [marketReviewNotice, setMarketReviewNotice] = useState<MarketReviewNotice>(null);
   const marketReviewNoticeRef = useRef<MarketReviewNotice>(null);
@@ -252,6 +288,7 @@ const HomePage: React.FC = () => {
   const [duplicateBannerVisible, setDuplicateBannerVisible] = useState(false);
   const [sidebarWorkspaceTab, setSidebarWorkspaceTab] = useState<HomeWorkspaceTab>('history');
   const [isBatchAnalyzingWatchlist, setIsBatchAnalyzingWatchlist] = useState(false);
+  const [analyzingWatchlistCode, setAnalyzingWatchlistCode] = useState<string | null>(null);
   const [batchAnalyzeStatus, setBatchAnalyzeStatus] = useState<BatchAnalyzeStatus>(null);
   const [watchlistHistoryItemsByCode, setWatchlistHistoryItemsByCode] = useState<Map<string, StockBarItem>>(new Map());
   const [watchlistHistoryLookupState, setWatchlistHistoryLookupState] = useState<WatchlistHistoryLookupState>({
@@ -287,6 +324,11 @@ const HomePage: React.FC = () => {
   const strategyItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const strategyInitialFocusIndexRef = useRef<number | null>(null);
   const { modalRef, isCovered } = useEscTopLayer();
+  // 同一个节点既要交给 `useEscTopLayer` 认领，又要自己用：合并成一个 callback ref。
+  const setListDrawerNode = useCallback((node: HTMLElement | null) => {
+    listDrawerRef.current = node;
+    modalRef(node);
+  }, [modalRef]);
 
   const stopMarketReviewPolling = useCallback(() => {
     // 先作废序号再清定时器：已发出去、还没回来的那次请求不能再改写状态。
@@ -336,12 +378,21 @@ const HomePage: React.FC = () => {
       }
       event.preventDefault();
       setSidebarOpen(false);
-      sidebarTriggerRef.current?.focus();
+      window.setTimeout(() => sidebarTriggerRef.current?.focus(), 0);
     };
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [sidebarOpen, isCovered]);
+
+  // 打开时把焦点移进抽屉：否则键盘用户按 Tab 仍然在背后被盖住的页面里走。
+  useEffect(() => {
+    if (!sidebarOpen) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => listDrawerRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, [sidebarOpen]);
   const [setupStatus, setSetupStatus] = useState<SetupStatusResponse | null>(null);
 
   const {
@@ -760,29 +811,44 @@ const HomePage: React.FC = () => {
     setWatchlistHistoryLookupState({ signature: currentSignature, settledKeys: new Set(), failedKeys: new Set() });
     void (async () => {
       try {
-        const results = await lookupWatchlistHistory(
-          missingCodes,
-          () => isCanceled,
-          abortController.signal,
-        );
+        const failedKeys = new Set<string>();
+        let next: Map<string, StockBarItem> | null = null;
+        try {
+          // 先试一次批量：N 只自选从 N 个请求降到 1 个。
+          next = await lookupLatestWatchlistItems(missingCodes, () => isCanceled);
+        } catch {
+          next = null;
+        }
 
         if (isCanceled) {
           return;
         }
 
-        const next = new Map<string, StockBarItem>();
-        const failedKeys = new Set<string>();
-        for (const entry of results) {
-          const key = stockCodeKey(entry.code);
-          if (!key) {
-            continue;
+        if (!next) {
+          // 批量不可用时退回逐只查询，保留原来的单点容错与并发限制。
+          const results = await lookupWatchlistHistory(
+            missingCodes,
+            () => isCanceled,
+            abortController.signal,
+          );
+
+          if (isCanceled) {
+            return;
           }
-          if (entry.failed) {
-            failedKeys.add(key);
-            continue;
-          }
-          if (entry.item) {
-            next.set(key, toStockBarItemFromHistoryItem(entry.item));
+
+          next = new Map<string, StockBarItem>();
+          for (const entry of results) {
+            const key = stockCodeKey(entry.code);
+            if (!key) {
+              continue;
+            }
+            if (entry.failed) {
+              failedKeys.add(key);
+              continue;
+            }
+            if (entry.item) {
+              next.set(key, toStockBarItemFromHistoryItem(entry.item));
+            }
           }
         }
         watchlistHistoryFetchedKeyRef.current = fetchKey;
@@ -1024,9 +1090,9 @@ const HomePage: React.FC = () => {
       const poll = async (): Promise<boolean> => {
         if (attempts >= maxAttempts) {
           stopMarketReviewPolling();
-          clearLiveMarketReviewReport();
+          // 服务端可能仍在生成，只是还没到终态：保留现场，提示用户稍后在历史记录里查。
           applyMarketReviewNotice({
-            variant: 'danger',
+            variant: 'warning',
             title: t('home.marketReviewTimeout'),
             message: t('home.marketReviewTimeoutMessage'),
           });
@@ -1293,6 +1359,22 @@ const HomePage: React.FC = () => {
     [watchlistRows],
   );
 
+  const handleWorkspaceTabChange = useCallback((tab: HomeWorkspaceTab) => {
+    setSidebarWorkspaceTab(tab);
+  }, []);
+
+  // 用户点进「自选」时直接打开第一只有记录的个股详情：右侧再摆一份和左侧列表重复的概览没有价值。
+  const handleWorkspaceTabClick = useCallback((tab: HomeWorkspaceTab) => {
+    handleWorkspaceTabChange(tab);
+    if (tab !== 'watchlist') {
+      return;
+    }
+    const firstRecordId = watchlistRows.find((row) => typeof row.latestItem?.id === 'number')?.latestItem?.id;
+    if (typeof firstRecordId === 'number') {
+      handleHistoryItemClick(firstRecordId);
+    }
+  }, [handleHistoryItemClick, handleWorkspaceTabChange, watchlistRows]);
+
   const pendingWatchlistCodes = useMemo(
     () => watchlistRows
       .filter((row) => !row.analyzedToday && !row.isTodayStatusLoading && !row.isTodayStatusUnknown)
@@ -1403,7 +1485,7 @@ const HomePage: React.FC = () => {
       // Reconcile even after a failed request: a timeout or disconnect may occur
       // after the server has accepted tasks, and earlier chunks may be running.
       await refreshActiveTasks();
-      setSidebarWorkspaceTab('watchlist');
+      handleWorkspaceTabChange('watchlist');
 
       if (submissionError) {
         if (acceptedCount > 0 || duplicateCount > 0) {
@@ -1442,6 +1524,7 @@ const HomePage: React.FC = () => {
       setIsBatchAnalyzingWatchlist(false);
     }
   }, [
+    handleWorkspaceTabChange,
     notify,
     pendingWatchlistCodes,
     refreshActiveTasks,
@@ -1449,6 +1532,57 @@ const HomePage: React.FC = () => {
     t,
     watchlistTodayStatusBlocked,
     watchlistState.watchlistCodes,
+  ]);
+
+  /** 单只自选股的快捷分析：当前只能去历史/搜索重新跑，多一步且容易跑错标的。 */
+  const handleAnalyzeWatchlistStock = useCallback(async (code: string) => {
+    const key = stockCodeKey(code);
+    if (!key || analyzingWatchlistCode || isBatchAnalyzingWatchlist) {
+      return;
+    }
+    setAnalyzingWatchlistCode(code);
+    setBatchAnalyzeStatus(null);
+    try {
+      const result = await analysisApi.analyzeAsync({
+        stockCodes: [code],
+        reportType: 'detailed',
+        notify,
+        skills: selectedAnalysisSkills,
+      });
+      const counts = countBatchAccepted(result);
+      await refreshActiveTasks();
+      handleWorkspaceTabChange('watchlist');
+      setBatchAnalyzeStatus({
+        variant: counts.accepted > 0 ? 'success' : 'warning',
+        message: counts.accepted > 0
+          ? t('watchlist.analyzeSubmitted', { code })
+          : t('watchlist.analyzeAlreadyRunning', { code }),
+      });
+    } catch (error: unknown) {
+      if (error instanceof DuplicateTaskError) {
+        await refreshActiveTasks();
+        setBatchAnalyzeStatus({
+          variant: 'warning',
+          message: t('watchlist.analyzeAlreadyRunning', { code }),
+        });
+      } else {
+        const parsed = getParsedApiError(error);
+        setBatchAnalyzeStatus({
+          variant: 'danger',
+          message: parsed.message || t('watchlist.analyzeFailed', { code }),
+        });
+      }
+    } finally {
+      setAnalyzingWatchlistCode(null);
+    }
+  }, [
+    analyzingWatchlistCode,
+    handleWorkspaceTabChange,
+    isBatchAnalyzingWatchlist,
+    notify,
+    refreshActiveTasks,
+    selectedAnalysisSkills,
+    t,
   ]);
 
   const mergedStockBarItems = useMemo<StockBarItem[]>(() => {
@@ -1483,7 +1617,7 @@ const HomePage: React.FC = () => {
       <div className="flex h-full min-h-0 flex-col gap-2 overflow-hidden">
         <HomeStockWorkspace
           activeTab={sidebarWorkspaceTab}
-          onTabChange={setSidebarWorkspaceTab}
+          onTabChange={handleWorkspaceTabClick}
           watchlistRows={watchlistRows}
           watchlistLoading={watchlistState.isLoading}
           watchlistLoadFailed={watchlistState.loadFailed}
@@ -1494,6 +1628,8 @@ const HomePage: React.FC = () => {
           onRefreshWatchlist={handleRefreshWatchlist}
           onRefreshToday={handleDashboardDataRefresh}
           onAnalyzeWatchlist={handleAnalyzeWatchlist}
+          onAnalyzeStock={handleAnalyzeWatchlistStock}
+          analyzingStockCode={analyzingWatchlistCode}
           isBatchAnalyzing={isBatchAnalyzingWatchlist}
           batchStatus={batchAnalyzeStatus}
           todayItems={todayAnalysisItems}
@@ -1517,10 +1653,13 @@ const HomePage: React.FC = () => {
     ),
     [
       batchAnalyzeStatus,
+      analyzingWatchlistCode,
       handleAnalyzeWatchlist,
+      handleAnalyzeWatchlistStock,
       handleDashboardDataRefresh,
       handleHistoryItemClick,
       handleRefreshWatchlist,
+      handleWorkspaceTabClick,
       isBatchAnalyzingWatchlist,
       isDeletingStock,
       isLoadingStockBar,
@@ -1628,8 +1767,8 @@ const HomePage: React.FC = () => {
             <div className="flex min-w-0 flex-1 items-center gap-2.5">
               <button
                 ref={sidebarTriggerRef}
-                // 抽屉打开时整层盖住了页头，这个按钮是唯一还够得着的关闭入口，
-                // 所以它是 toggle 而不是单纯的「打开」。
+                // 窄屏抽屉打开时整层盖住了页头，实际关闭入口是抽屉里的关闭按钮
+                // 与遮罩层；这里保留 toggle 语义，供键盘/读屏切换到「关闭」状态。
                 onClick={() => setSidebarOpen((open) => !open)}
                 className="md:hidden -ml-1 flex-shrink-0 rounded-lg p-1.5 text-secondary-text transition-colors hover:bg-hover hover:text-foreground"
                 aria-expanded={sidebarOpen}
@@ -1800,13 +1939,13 @@ const HomePage: React.FC = () => {
         ) : null}
 
         <div className="flex-1 flex min-h-0 overflow-hidden">
-          <div className="hidden min-h-0 w-64 shrink-0 flex-col overflow-hidden pl-4 pb-4 md:flex lg:w-72">
+          <div className="hidden min-h-0 w-72 shrink-0 flex-col overflow-hidden pl-4 pb-4 md:flex xl:w-80">
             {sidebarContent}
           </div>
 
           <AnimatePresence>
             {sidebarOpen ? (
-              <div className="fixed inset-0 z-40 md:hidden" onClick={() => setSidebarOpen(false)}>
+              <div className="fixed inset-0 z-40 flex md:hidden" onClick={() => setSidebarOpen(false)}>
                 <motion.div
                   className="page-drawer-overlay absolute inset-0"
                   initial={{ opacity: 0 }}
@@ -1818,18 +1957,38 @@ const HomePage: React.FC = () => {
                   // 与 `Drawer` 组件同一套语义：整层压住页面的浮层要作为模态对话框暴露出去，
                   // 否则读屏用户打开后只听到内容突然多了一堆，既不知道这是个能关掉的浮层，
                   // 也不知道底下还有一页。`modalRef` 把「这一层」交给上面的 Esc 让位判断认领。
-                  ref={modalRef}
+                  ref={setListDrawerNode}
                   role="dialog"
                   aria-modal="true"
-                  aria-label={t('home.historyButton')}
-                  className="dashboard-card absolute bottom-0 left-0 top-0 flex w-72 flex-col overflow-hidden !rounded-none !rounded-r-xl p-3 shadow-2xl"
+                  aria-label={t('home.listPanelTitle')}
+                  tabIndex={-1}
+                  className="dashboard-card relative flex h-full w-[86vw] max-w-80 shrink-0 flex-col overflow-hidden !rounded-none !rounded-r-xl p-3 shadow-2xl outline-none"
                   onClick={(event) => event.stopPropagation()}
                   initial={{ x: '-100%' }}
                   animate={{ x: 0 }}
                   exit={{ x: '-100%', transition: { duration: 0.18 } }}
                   transition={{ type: 'spring', duration: 0.32, bounce: 0 }}
                 >
-                  {sidebarContent}
+                  <div className="flex items-center justify-between gap-2 pb-2">
+                    <p className="text-[11px] font-medium tracking-wide text-muted-text">
+                      {t('home.listPanelTitle')}
+                    </p>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xsm"
+                      className="h-7 w-7 px-0"
+                      aria-label={t('home.closeList')}
+                      onClick={() => {
+                        setSidebarOpen(false);
+                        // 等抽屉卸载/退场后再还焦点，否则刚聚焦的元素会跟着节点一起被移除。
+                        window.setTimeout(() => sidebarTriggerRef.current?.focus(), 0);
+                      }}
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  </div>
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{sidebarContent}</div>
                 </motion.div>
               </div>
             ) : null}

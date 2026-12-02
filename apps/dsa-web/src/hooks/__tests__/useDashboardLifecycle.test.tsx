@@ -75,6 +75,45 @@ describe('useDashboardLifecycle', () => {
     expect(onDashboardDataRefresh).toHaveBeenCalledTimes(2);
   });
 
+  it('skips the 30s poll while the tab is hidden and refreshes on return', () => {
+    const refreshHistory = vi.fn().mockResolvedValue(undefined);
+    const onDashboardDataRefresh = vi.fn();
+
+    renderHook(() =>
+      useDashboardLifecycle({
+        loadInitialHistory: vi.fn().mockResolvedValue(undefined),
+        refreshHistory,
+        syncTaskCreated: vi.fn(),
+        syncTaskUpdated: vi.fn(),
+        syncTaskFailed: vi.fn(),
+        removeTask: vi.fn(),
+        onDashboardDataRefresh,
+        ...defaultMocks,
+      }),
+    );
+
+    act(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'hidden',
+      });
+      vi.advanceTimersByTime(90_000);
+    });
+    expect(refreshHistory).not.toHaveBeenCalled();
+    expect(defaultMocks.refreshStockBar).not.toHaveBeenCalled();
+    expect(onDashboardDataRefresh).not.toHaveBeenCalled();
+
+    act(() => {
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        value: 'visible',
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(refreshHistory).toHaveBeenCalledWith(true);
+    expect(onDashboardDataRefresh).toHaveBeenCalledTimes(1);
+  });
+
   it('cleans pending task removal timers on unmount', () => {
     const removeTask = vi.fn();
 

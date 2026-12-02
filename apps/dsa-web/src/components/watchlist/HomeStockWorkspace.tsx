@@ -20,7 +20,7 @@ import { useStockPoolStore } from '../../stores';
 import type { StockBarItem, TaskInfo } from '../../types/analysis';
 import { getSentimentColor } from '../../types/analysis';
 import { buildDecisionActionLabelMap, getDecisionActionLabel, getDecisionActionTone } from '../../utils/decisionAction';
-import { formatDateTime } from '../../utils/format';
+import { formatDateTime, formatRecentTime } from '../../utils/format';
 import { areStockCodesEquivalent, stockCodeKey } from '../../utils/stockCode';
 import { isStockCodeRedundantWithName, truncateStockName } from '../../utils/stockName';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -77,6 +77,10 @@ interface HomeStockWorkspaceProps {
   onRefreshWatchlist: () => Promise<void>;
   onRefreshToday: () => void;
   onAnalyzeWatchlist: (mode: WatchlistAnalyzeMode) => Promise<void>;
+  /** 单只自选股快捷分析（行内播放按钮）。 */
+  onAnalyzeStock: (code: string) => void;
+  /** 正在提交分析的自选股代码，用于行内 spinner。 */
+  analyzingStockCode?: string | null;
   isBatchAnalyzing: boolean;
   batchStatus: BatchStatus | null;
   todayItems: StockBarItem[];
@@ -107,7 +111,7 @@ function getTaskStatusLabel(task: TaskInfo | undefined, t: (key: UiTextKey, para
   return task.status;
 }
 
-const ScoreBadge: React.FC<{ item?: StockBarItem }> = ({ item }) => {
+const ScoreBadge: React.FC<{ item?: StockBarItem; operationLabel?: string }> = ({ item, operationLabel: resolvedOperationLabel }) => {
   const { t } = useUiLanguage();
   const score = typeof item?.sentimentScore === 'number' ? item.sentimentScore : null;
   const color = score !== null ? getSentimentColor(score) : null;
@@ -116,7 +120,7 @@ const ScoreBadge: React.FC<{ item?: StockBarItem }> = ({ item }) => {
   }
 
   const actionLabels = buildDecisionActionLabelMap(t);
-  const operationLabel = getDecisionActionLabel(
+  const operationLabel = resolvedOperationLabel ?? getDecisionActionLabel(
     item?.action,
     item?.actionLabel,
     item?.operationAdvice,
@@ -152,9 +156,11 @@ const WatchlistRowItemInner: React.FC<{
   activeTask?: TaskInfo;
   onRemove: (code: string) => Promise<void>;
   onOpenDetail: (row: HomeWatchlistRow) => void;
+  onAnalyze: (code: string) => void;
+  isAnalyzing: boolean;
   disabled: boolean;
   selected: boolean;
-}> = ({ row, activeTask, onRemove, onOpenDetail, disabled, selected }) => {
+}> = ({ row, activeTask, onRemove, onOpenDetail, onAnalyze, isAnalyzing, disabled, selected }) => {
   const { t } = useUiLanguage();
   const taskLabel = getTaskStatusLabel(activeTask, t);
   const isLatestDetailLoading = Boolean(row.isTodayStatusLoading);
@@ -168,6 +174,18 @@ const WatchlistRowItemInner: React.FC<{
   // 同属这种情况。
   const hasDistinctName = !isStockCodeRedundantWithName(stockName, row.code);
   const canOpenDetail = !isLatestDetailLoading && !isLatestDetailUnavailable && typeof item?.id === 'number';
+  // 行尾的 ScoreBadge 已经展示了操作标签（如「观望」）；一句话建议与它
+  // 完全相同时不再重复一遍，否则同一行会出现「观望 观望 54」。
+  const rowActionLabels = buildDecisionActionLabelMap(t);
+  const rowOperationLabel = getDecisionActionLabel(
+    item?.action,
+    item?.actionLabel,
+    item?.operationAdvice,
+    t('history.sentiment'),
+    rowActionLabels,
+  );
+  const adviceText = item?.operationAdvice?.trim() ?? '';
+  const showAdviceLine = Boolean(adviceText) && adviceText !== rowOperationLabel;
 
   const handleOpenDetail = () => {
     onOpenDetail(row);
@@ -211,19 +229,70 @@ const WatchlistRowItemInner: React.FC<{
               </span>
             </Tooltip>
             {row.isTodayStatusLoading ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-text" aria-label={t('watchlist.todayStatusLoading')} />
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-subtle px-1.5 py-0.5 text-[10px] leading-none text-muted-text"
+                role="status"
+                aria-label={t('watchlist.todayStatusLoading')}
+              >
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                {t('watchlist.statusLoading')}
+              </span>
             ) : row.isTodayStatusUnknown ? (
-              <CircleAlert className="h-3.5 w-3.5 shrink-0 text-warning" aria-label={t('watchlist.todayStatusUnavailable')} />
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-warning/10 px-1.5 py-0.5 text-[10px] leading-none text-warning"
+                role="status"
+                aria-label={t('watchlist.todayStatusUnavailable')}
+              >
+                <CircleAlert className="h-3 w-3" aria-hidden="true" />
+                {t('watchlist.statusUnknown')}
+              </span>
             ) : row.analyzedToday ? (
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" aria-label={t('watchlist.analyzedToday')} />
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-success/10 px-1.5 py-0.5 text-[10px] leading-none text-success"
+                role="status"
+                aria-label={t('watchlist.analyzedToday')}
+              >
+                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                {t('watchlist.statusAnalyzed')}
+              </span>
             ) : (
-              <Clock3 className="h-3.5 w-3.5 shrink-0 text-muted-text" aria-label={t('watchlist.notAnalyzedToday')} />
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full bg-subtle px-1.5 py-0.5 text-[10px] leading-none text-muted-text"
+                role="status"
+                aria-label={t('watchlist.notAnalyzedToday')}
+              >
+                <Clock3 className="h-3 w-3" aria-hidden="true" />
+                {t('watchlist.statusPending')}
+              </span>
             )}
           </div>
-          <AdviceLine item={item} />
+          {showAdviceLine ? <AdviceLine item={item} /> : null}
         </div>
       )}
-      trailing={<ScoreBadge item={item} />}
+      trailing={(
+        <div className="flex shrink-0 items-center gap-1">
+          <ScoreBadge item={item} operationLabel={rowOperationLabel ?? undefined} />
+          <Button
+            type="button"
+            size="xsm"
+            variant="ghost"
+            className="h-6 w-6 px-0 text-muted-text hover:text-primary"
+            aria-label={t('watchlist.analyzeRowAria', { code: row.code })}
+            title={t('watchlist.analyzeRowAria', { code: row.code })}
+            disabled={disabled || isAnalyzing}
+            onClick={(event) => {
+              event.stopPropagation();
+              onAnalyze(row.code);
+            }}
+          >
+            {isAnalyzing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </Button>
+        </div>
+      )}
       onDelete={() => void onRemove(row.code)}
       deleteAriaLabel={t('watchlist.removeAria', { code: row.code })}
       deleteDisabled={disabled}
@@ -236,7 +305,7 @@ const WatchlistRowItemInner: React.FC<{
             <span className="h-1 w-1 rounded-full bg-subtle-hover" />
           ) : null}
           {item?.lastAnalysisTime ? (
-            <span className="text-[11px] text-muted-text">{formatDateTime(item.lastAnalysisTime)}</span>
+            <span className="text-[11px] text-muted-text">{formatRecentTime(item.lastAnalysisTime, t)}</span>
           ) : null}
         </>
       )}
@@ -325,6 +394,8 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
   onRefreshWatchlist,
   onRefreshToday,
   onAnalyzeWatchlist,
+  onAnalyzeStock,
+  analyzingStockCode = null,
   isBatchAnalyzing,
   batchStatus,
   todayItems,
@@ -577,6 +648,23 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
                 <span className="font-medium text-secondary-text">{pendingWatchlistCount}</span>
               </span>
             </div>
+            {watchlistRows.length > 0 ? (
+              <div
+                className="h-1 w-full overflow-hidden rounded-full bg-subtle-hover"
+                role="progressbar"
+                aria-label={t('watchlist.todayCoverage')}
+                aria-valuemin={0}
+                aria-valuemax={watchlistRows.length}
+                aria-valuenow={watchlistAnalyzedTodayCount}
+              >
+                <div
+                  className="h-full rounded-full bg-success transition-[width] duration-300"
+                  style={{
+                    width: `${Math.round((watchlistAnalyzedTodayCount / watchlistRows.length) * 100)}%`,
+                  }}
+                />
+              </div>
+            ) : null}
             <div className="flex flex-wrap gap-2">
               <Button
                 type="button"
@@ -703,6 +791,8 @@ export const HomeStockWorkspace: React.FC<HomeStockWorkspaceProps> = ({
                   activeTask={activeTaskByCode.get(stockCodeKey(row.code))}
                   onRemove={handleRemoveFromWatchlist}
                   onOpenDetail={handleWatchlistRowOpen}
+                  onAnalyze={onAnalyzeStock}
+                  isAnalyzing={analyzingStockCode !== null && stockCodeKey(analyzingStockCode) === stockCodeKey(row.code)}
                   disabled={watchlistActioning}
                   selected={
                     (typeof selectedRecordId === 'number' && selectedRecordId === row.latestItem?.id)

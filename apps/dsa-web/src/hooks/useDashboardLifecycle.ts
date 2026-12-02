@@ -57,6 +57,11 @@ export function useDashboardLifecycle({
     }
 
     const intervalId = window.setInterval(() => {
+      // 后台标签页不轮询：任务状态有 SSE 推送，用户切回来时下面的
+      // visibilitychange 会补一次全量刷新；否则隐藏标签页会一直每 30s 打 3-4 个请求。
+      if (document.visibilityState === 'hidden') {
+        return;
+      }
       void refreshHistory(true);
       void refreshStockBar(true);
       void refreshMarketReviewHistory?.(true);

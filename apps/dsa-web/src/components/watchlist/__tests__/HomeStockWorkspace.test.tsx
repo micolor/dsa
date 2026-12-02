@@ -18,6 +18,7 @@ function renderWorkspace({
 }) {
   const onHistoryItemClick = vi.fn();
   const onRemoveFromWatchlist = vi.fn().mockResolvedValue(undefined);
+  const onAnalyzeStock = vi.fn();
   window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
 
   const renderView = (rows: HomeWatchlistRow[]) => (
@@ -35,6 +36,7 @@ function renderWorkspace({
         onRefreshWatchlist={vi.fn().mockResolvedValue(undefined)}
         onRefreshToday={vi.fn()}
         onAnalyzeWatchlist={vi.fn().mockResolvedValue(undefined)}
+        onAnalyzeStock={onAnalyzeStock}
         isBatchAnalyzing={false}
         batchStatus={null}
         todayItems={[]}
@@ -54,6 +56,7 @@ function renderWorkspace({
   return {
     onHistoryItemClick,
     onRemoveFromWatchlist,
+    onAnalyzeStock,
     rerenderWatchlistRows: (rows: HomeWatchlistRow[]) => view.rerender(renderView(rows)),
   };
 }
@@ -351,5 +354,39 @@ describe('HomeStockWorkspace', () => {
     });
 
     expect(screen.getByRole('button', { name: '打开 HK700 最新分析详情' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('submits a single-stock analysis from the row action without opening the detail', () => {
+    const { onAnalyzeStock, onHistoryItemClick } = renderWorkspace({
+      watchlistRows: [{
+        code: '600519',
+        analyzedToday: false,
+        latestItem: {
+          id: 66,
+          stockCode: '600519',
+          stockName: '贵州茅台',
+          sentimentScore: 62,
+          operationAdvice: '观望',
+          analysisCount: 3,
+          lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+        },
+      }],
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '分析 600519' }));
+
+    expect(onAnalyzeStock).toHaveBeenCalledWith('600519');
+    expect(onHistoryItemClick).not.toHaveBeenCalled();
+  });
+
+  it('renders the today-coverage progress bar', () => {
+    renderWorkspace({
+      watchlistRows: [
+        { code: '600519', analyzedToday: true },
+        { code: '000001', analyzedToday: false },
+      ],
+    });
+
+    expect(screen.getByRole('progressbar', { name: '今日覆盖' })).toHaveAttribute('aria-valuenow', '1');
   });
 });

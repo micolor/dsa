@@ -40,7 +40,7 @@ const MarketReviewReportView = lazy(() =>
  * `stock_code="market_review"`，所以任务栏本来就能看到它）。
  */
 export type MarketReviewNotice = {
-  variant: 'success' | 'danger';
+  variant: 'success' | 'warning' | 'danger';
   title: string;
   message: string;
 } | null;

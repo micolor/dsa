@@ -33,6 +33,7 @@ vi.mock('../../api/history', () => ({
     getDiagnostics: vi.fn(),
     getRecordFlow: vi.fn(),
     getStockBarList: vi.fn().mockResolvedValue({ total: 0, items: [] }),
+    getLatestPerStock: vi.fn(),
     deleteByCode: vi.fn(),
   },
 }));
@@ -222,6 +223,9 @@ describe('HomePage', () => {
       tasks: [],
     });
     vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue([]);
+    // 默认让“一次性批量拿最新一条”不可用：各用例仍走原来的逐只回退逻辑，
+    // 需要验证批量路径的用例自己 mockResolvedValue。
+    vi.mocked(historyApi.getLatestPerStock).mockReset();
     vi.mocked(agentApi.getSkills).mockResolvedValue({ skills: [], default_skill_id: '' });
     vi.mocked(historyApi.getDiagnostics).mockResolvedValue({
       status: 'unknown',
@@ -493,8 +497,45 @@ describe('HomePage', () => {
     expect(rowButton).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('does not open details when removing a watchlist row', async () => {
+  it('opens the first watchlist stock detail when entering the 自选 tab', async () => {
     vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['600519']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({
+      total: 1,
+      items: [{
+        id: 21,
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        reportType: 'detailed',
+        sentimentScore: 88,
+        operationAdvice: '买入',
+        analysisCount: 1,
+        lastAnalysisTime: '2026-03-19T09:00:00+08:00',
+      }],
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+    vi.mocked(historyApi.getDetail).mockResolvedValue({
+      ...historyReport,
+      meta: { ...historyReport.meta, id: 21 },
+      summary: { ...historyReport.summary, analysisSummary: '自选第一只的详情' },
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+
+    // 右侧不再摆一份和左侧列表重复的概览，直接进第一只有记录的个股详情。
+    await waitFor(() => {
+      expect(historyApi.getDetail).toHaveBeenCalledWith(21);
+    });
+    expect(await screen.findByText('自选第一只的详情')).toBeInTheDocument();
+    expect(screen.queryByText('自选概览')).not.toBeInTheDocument();
+  });
+
+  it('does not open details when removing a watchlist row', async () => {    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['600519']);
     vi.mocked(historyApi.getStockBarList).mockResolvedValue({
       total: 1,
       items: [{
@@ -523,6 +564,12 @@ describe('HomePage', () => {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+    await waitFor(() => {
+      expect(historyApi.getDetail).toHaveBeenCalledWith(21);
+    });
+    // 进入自选会自动打开第一只；这里只关心「删除」这一步不该再去开详情。
+    vi.mocked(historyApi.getDetail).mockClear();
+
     fireEvent.click(await screen.findByRole('button', { name: '从自选股移除 600519' }));
 
     await waitFor(() => {
@@ -769,6 +816,8 @@ describe('HomePage', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: '自选' }));
     expect(await screen.findByRole('button', { name: '打开 600519 最新分析详情' })).toBeInTheDocument();
+    // 进入自选会自动打开第一只，这里只验证刷新期间不会打开过期详情。
+    vi.mocked(historyApi.getDetail).mockClear();
 
     fireEvent.click(screen.getByRole('button', { name: '刷新自选股列表' }));
 
@@ -960,8 +1009,47 @@ describe('HomePage', () => {
     expect(await screen.findByRole('button', { name: /Apple/ })).toBeInTheDocument();
   });
 
-  it('limits concurrent fallback history lookups for large watchlists', async () => {
-    const codes = Array.from({ length: 10 }, (_, index) => `T${String(index + 1).padStart(3, '0')}`);
+  it('uses one batch query instead of per-stock lookups for watchlist latest state', async () => {
+    const todayInShanghai = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['AAPL', 'TSLA']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getLatestPerStock).mockResolvedValue({
+      total: 1,
+      items: [{
+        id: 21,
+        stockCode: 'AAPL',
+        stockName: 'Apple',
+        reportType: 'detailed',
+        sentimentScore: 68,
+        operationAdvice: '中性',
+        analysisCount: 1,
+        lastAnalysisTime: `${todayInShanghai}T09:20:00`,
+      }],
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({ total: 0, page: 1, limit: 20, items: [] });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+
+    expect(await screen.findByLabelText('今日已分析')).toBeInTheDocument();
+    // 两只自选股只打一次批量接口：不再按 code 逐只回退查询。
+    expect(historyApi.getLatestPerStock).toHaveBeenCalledTimes(1);
+    expect(historyApi.getList).not.toHaveBeenCalledWith(
+      expect.objectContaining({ stockCode: 'AAPL' }),
+      expect.anything(),
+    );
+    expect(historyApi.getList).not.toHaveBeenCalledWith(
+      expect.objectContaining({ stockCode: 'TSLA' }),
+      expect.anything(),
+    );
+  });
+
+  it('limits concurrent fallback history lookups for large watchlists', async () => {    const codes = Array.from({ length: 10 }, (_, index) => `T${String(index + 1).padStart(3, '0')}`);
     type HistoryListResponse = Awaited<ReturnType<typeof historyApi.getList>>;
     const pending = new Map<string, (response: HistoryListResponse) => void>();
     let inFlight = 0;
@@ -2735,8 +2823,36 @@ describe('HomePage', () => {
     // 抽屉整层压住页面，但这段手写的浮层此前没有任何 role / aria 语义：读屏用户打开后
     // 只会听到内容突然多了一堆，既不知道这是个可以关掉的浮层，也不知道底下还有一页。
     // 与 `Drawer` 组件（`role="dialog"` + `aria-modal="true"`）保持同一套语义。
-    const drawer = await screen.findByRole('dialog', { name: '历史记录' });
+    const drawer = await screen.findByRole('dialog', { name: '个股列表' });
     expect(drawer).toHaveAttribute('aria-modal', 'true');
+  });
+
+  it('closes the mobile list drawer from its own close button and restores focus', async () => {
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '历史记录' });
+    fireEvent.click(trigger);
+
+    // 抽屉里有自己的关闭按钮：窄屏下页头被遮罩层盖住，光靠再次点触发按钮是够不着的。
+    const drawer = await screen.findByRole('dialog', { name: '个股列表' });
+    const closeButton = within(drawer).getByRole('button', { name: '关闭列表' });
+    fireEvent.click(closeButton);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '个股列表' })).not.toBeInTheDocument();
+    });
+    expect(trigger).toHaveFocus();
   });
 
   it('keeps the mobile history drawer open when Escape closes a modal on top of it', async () => {

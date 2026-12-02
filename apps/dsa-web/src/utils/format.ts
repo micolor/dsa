@@ -1,3 +1,5 @@
+import type { UiTextKey, UiTextParams } from '../i18n/uiText';
+
 export const formatDateTime = (value?: string | null): string => {
   if (!value) return '—';
   const date = new Date(value);
@@ -12,8 +14,7 @@ export const formatDateTime = (value?: string | null): string => {
   }).format(date);
 };
 
-export const formatDate = (value?: string): string => {
-  if (!value) return '—';
+export const formatDate = (value?: string): string => {  if (!value) return '—';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
 
@@ -67,4 +68,26 @@ export const formatReportType = (value?: string): string => {
   if (value === 'brief') return '简版';
   if (value === 'market_review') return '大盘';
   return value;
+};
+
+/**
+ * 最近分析时间：今天/昨天只显示时分，更早显示月-日 + 时分。
+ *
+ * 用于自选股这类窄列表：完整时间戳（2026/11/28 19:11）在 288px 列里会挤掉名称和状态。
+ */
+export const formatRecentTime = (
+  value: string | undefined,
+  t: (key: UiTextKey, params?: UiTextParams) => string,
+): string => {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const startOfDay = (input: Date) =>
+    new Date(input.getFullYear(), input.getMonth(), input.getDate()).getTime();
+  const dayDiff = Math.round((startOfDay(new Date()) - startOfDay(date)) / 86_400_000);
+  const clock = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  if (dayDiff === 0) return `${t('common.today')} ${clock}`;
+  if (dayDiff === 1) return `${t('common.yesterday')} ${clock}`;
+  const monthDay = `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  return `${monthDay} ${clock}`;
 };

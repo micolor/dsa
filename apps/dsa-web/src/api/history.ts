@@ -149,20 +149,36 @@ export const historyApi = {
     startDate?: string;
     endDate?: string;
     limit?: number;
-  } = {}): Promise<StockBarResponse> => {
-    const queryParams: Record<string, string | number> = {};
-    if (params.startDate) queryParams.start_date = params.startDate;
-    if (params.endDate) queryParams.end_date = params.endDate;
-    if (params.limit) queryParams.limit = params.limit;
+  } = {}): Promise<StockBarResponse> => fetchStockBarList(params),
 
-    const response = await apiClient.get<Record<string, unknown>>('/api/v1/history/stocks', {
-      params: queryParams,
-    });
-
-    const data = toCamelCase<{ total: number; items: unknown[] }>(response.data);
-    return {
-      total: data.total,
-      items: (data.items ?? []).map(item => toCamelCase<Record<string, unknown>>(item) as unknown as StockBarResponse['items'][number]),
-    } as StockBarResponse;
-  },
+  /**
+   * 每只股票的最新一条分析，不限时间窗口。
+   *
+   * 自选股的「今日是否已分析 / 最新一条是什么」需要覆盖 90 天窗口外才有记录的老股票，
+   * 逐只查询会变成 N 个请求（50 只自选 = 50 次）；这个接口让调用方先一次性拿到全量，
+   * 拿不到再单只回退。
+   */
+  getLatestPerStock: async (limit = 500): Promise<StockBarResponse> =>
+    fetchStockBarList({ limit }),
 };
+
+async function fetchStockBarList(params: {
+  startDate?: string;
+  endDate?: string;
+  limit?: number;
+}): Promise<StockBarResponse> {
+  const queryParams: Record<string, string | number> = {};
+  if (params.startDate) queryParams.start_date = params.startDate;
+  if (params.endDate) queryParams.end_date = params.endDate;
+  if (params.limit) queryParams.limit = params.limit;
+
+  const response = await apiClient.get<Record<string, unknown>>('/api/v1/history/stocks', {
+    params: queryParams,
+  });
+
+  const data = toCamelCase<{ total: number; items: unknown[] }>(response.data);
+  return {
+    total: data.total,
+    items: (data.items ?? []).map(item => toCamelCase<Record<string, unknown>>(item) as unknown as StockBarResponse['items'][number]),
+  } as StockBarResponse;
+}
