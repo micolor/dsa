@@ -243,6 +243,7 @@ export interface MarketStructureContext {
 
 export interface MarketReviewPayloadSection {
   key?: string;
+  order?: number;
   title: string;
   markdown: string;
 }
@@ -271,6 +272,38 @@ export interface MarketReviewBreadth {
   turnoverUnit?: string;
 }
 
+export type MarketReviewDataQualityStatus = 'ok' | 'partial' | 'unavailable';
+
+export interface MarketReviewDataQuality {
+  status: MarketReviewDataQualityStatus;
+  /** 缺失的数据块标识，如 indices / stats / sectors / concepts */
+  missing?: string[];
+  marketScope?: string;
+}
+
+export interface MarketLightDimension {
+  score?: number;
+  available?: boolean;
+}
+
+/** 后端 MarketLightSnapshot 经 camelCase 转换后的结构 */
+export interface MarketReviewMarketLight {
+  region?: string;
+  tradeDate?: string;
+  status?: 'green' | 'yellow' | 'red';
+  score?: number;
+  label?: string;
+  temperatureLabel?: string;
+  reasons?: string[];
+  guidance?: string;
+  dimensions?: {
+    breadth?: MarketLightDimension;
+    index?: MarketLightDimension;
+    limit?: MarketLightDimension;
+  };
+  dataQuality?: 'ok' | 'partial' | 'unavailable';
+}
+
 export interface MarketReviewPayload {
   version?: number;
   kind?: 'market_review' | string;
@@ -281,7 +314,7 @@ export interface MarketReviewPayload {
   generatedAt?: string;
   date?: string;
   marketScope?: string;
-  marketLight?: Record<string, unknown>;
+  marketLight?: MarketReviewMarketLight;
   breadth?: MarketReviewBreadth;
   indices?: MarketReviewIndex[];
   sectors?: SectorRankings;
@@ -290,6 +323,8 @@ export interface MarketReviewPayload {
   sections?: MarketReviewPayloadSection[];
   markets?: Record<string, MarketReviewPayload>;
   markdownReport?: string;
+  dataQuality?: MarketReviewDataQuality;
+  degraded?: boolean;
 }
 
 export type AnalysisContextPackBlockStatus =

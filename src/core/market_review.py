@@ -15,7 +15,7 @@ import inspect
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 import uuid
 
 from src.config import get_config
@@ -314,6 +314,17 @@ def run_market_review(
                 market_review_payload,
                 review_report=review_report,
             )
+            data_quality = market_review_payload.get("data_quality")
+            if isinstance(data_quality, dict) and data_quality.get("status") != "ok":
+                logger.warning(
+                    "[MarketReview] component=market_review action=degraded "
+                    "trigger_source=%s query_id=%s region=%s status=%s missing=%s",
+                    trigger_source,
+                    history_query_id,
+                    persist_region,
+                    data_quality.get("status"),
+                    ",".join(str(item) for item in (data_quality.get("missing") or [])) or "-",
+                )
             if save_report_file:
                 # 保存报告到文件
                 date_str = datetime.now().strftime('%Y%m%d')
@@ -499,6 +510,7 @@ def _build_combined_market_review_payload(
         payload["root_title"] = title
         payload["markdown_report"] = review_report
         return payload
+    combined_quality = _merge_market_review_data_quality(payloads)
     return {
         "version": 1,
         "kind": MARKET_REVIEW_REPORT_TYPE,
@@ -508,7 +520,33 @@ def _build_combined_market_review_payload(
         "root_title": title,
         "markets": payloads,
         "markdown_report": review_report,
+        "data_quality": combined_quality,
+        "degraded": combined_quality["status"] != "ok",
     }
+
+
+def _merge_market_review_data_quality(payloads: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """多市场合并时汇总各市场的实际数据可用性，避免降级状态被吞掉。"""
+    statuses: List[str] = []
+    missing: List[str] = []
+    for region, payload in payloads.items():
+        if not isinstance(payload, dict):
+            continue
+        quality = payload.get("data_quality")
+        if not isinstance(quality, dict):
+            statuses.append("ok")
+            continue
+        status = str(quality.get("status") or "ok")
+        statuses.append(status)
+        for block in quality.get("missing") or []:
+            missing.append(f"{region}:{block}")
+    if not statuses or all(status == "ok" for status in statuses):
+        status = "ok"
+    elif all(status == "unavailable" for status in statuses):
+        status = "unavailable"
+    else:
+        status = "partial"
+    return {"status": status, "missing": missing}
 
 
 def _render_market_review_payload_markdown(
