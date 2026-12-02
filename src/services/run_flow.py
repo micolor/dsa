@@ -346,7 +346,7 @@ def build_history_run_flow_snapshot(
         )
         _append_edge(edges, last_artifact_node, "notification", "control", "unknown", label="通知")
 
-    summary = _build_summary(nodes, edges, events)
+    summary = _build_summary(nodes, edges, events, elapsed_ms=_history_snapshot_elapsed_ms(nodes))
     status = _history_snapshot_status(nodes, diagnostics, overview)
     if summary.get("model") is None:
         summary["model"] = _safe_text(normalize_model_used(raw.get("model_used")) if raw else None, max_length=120)
@@ -1490,6 +1490,87 @@ def _datetime_for_elapsed(value: Any) -> Optional[datetime]:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=_local_timezone())
     return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+_ENTRY_NODE_IDS = frozenset({"request", "task_queue"})
+
+
+def _snapshot_time_window(
+    nodes: Dict[str, Dict[str, Any]],
+) -> Tuple[Optional[Any], Optional[Any], Optional[int]]:
+    """从各节点时间戳反推整条运行的时间窗。
+
+    历史记录只保存了报告落库时刻（`created_at`），单看它会把入口节点标在数据取完之后，
+    总耗时也会只剩 LLM 那一段。这里取所有节点里最早的开始与最晚的结束，
+    让入口节点和总耗时覆盖真实的分析全程。返回 (起点, 终点, 总毫秒)，取自原始字符串
+    以免改写时区表达。
+    """
+    min_start: Optional[datetime] = None
+    max_end: Optional[datetime] = None
+    start_raw: Any = None
+    end_raw: Any = None
+
+    for node_id, node in nodes.items():
+        if node_id in _ENTRY_NODE_IDS:
+            # 入口节点在历史记录里只被盖了落库时刻，先不算进时间窗，等下面回填。
+            continue
+        raw_start = node.get("started_at")
+        raw_end = node.get("ended_at")
+        start = _datetime_for_elapsed(raw_start)
+        end = _datetime_for_elapsed(raw_end)
+        duration = _safe_int(node.get("duration_ms"))
+        if start is None and end is not None and duration:
+            start = end - timedelta(milliseconds=duration)
+            raw_start = None
+        if start is None:
+            continue
+        if end is None:
+            end = start + timedelta(milliseconds=duration) if duration else start
+            raw_end = None
+        if end < start:
+            end = start
+            raw_end = raw_start
+
+        if min_start is None or start < min_start:
+            min_start = start
+            # 缺原始字符串（由时长反推）时，用带本地时区的表达，避免前端按 UTC 误读。
+            start_raw = raw_start if raw_start is not None else _datetime_to_iso(_local_naive(start))
+        if max_end is None or end > max_end:
+            max_end = end
+            if raw_end is not None:
+                end_raw = raw_end
+            elif duration:
+                end_raw = _datetime_to_iso(_local_naive(end))
+            else:
+                end_raw = start_raw
+
+    if min_start is None or max_end is None:
+        return None, None, None
+    elapsed = int((max_end - min_start).total_seconds() * 1000)
+    return start_raw, end_raw, elapsed if elapsed > 0 else None
+
+
+def _history_snapshot_elapsed_ms(nodes: Dict[str, Dict[str, Any]]) -> Optional[int]:
+    """历史记录的总耗时，并同步把入口节点钉回真实起点。"""
+    window_start, window_end, elapsed_ms = _snapshot_time_window(nodes)
+    if window_start is None:
+        return None
+    for node_id in ("request", "task_queue"):
+        node = nodes.get(node_id)
+        if node is None:
+            continue
+        node["started_at"] = window_start
+        node["ended_at"] = window_start
+    completed = nodes.get("task_completed")
+    if completed is not None and window_end is not None:
+        completed["started_at"] = window_end
+        completed["ended_at"] = window_end
+    return elapsed_ms
+
+
+def _local_naive(value: datetime) -> datetime:
+    """把 UTC 时间转成本地时间的裸表达，与其它节点时间戳的字面形式保持一致。"""
+    return value.replace(tzinfo=timezone.utc).astimezone(_local_timezone()).replace(tzinfo=None)
 
 
 def _events_elapsed_ms(events: Iterable[Dict[str, Any]]) -> Optional[int]:

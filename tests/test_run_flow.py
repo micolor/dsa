@@ -938,8 +938,67 @@ class RunFlowTestCase(unittest.TestCase):
         ):
             snapshot = build_history_run_flow_snapshot(record)
 
-        self.assertEqual(snapshot.summary.elapsed_ms, 5000)
+        # 总耗时现在是整条运行的时间窗（最早数据块开始 → 最后一步结束），
+        # 不再是只有 LLM/事件那一小段。
+        self.assertEqual(snapshot.summary.elapsed_ms, 4120)
         self.assertTrue(snapshot.events)
+
+    def test_history_snapshot_elapsed_covers_data_fetch_and_entry_point_comes_first(self) -> None:
+        """历史记录只存了落库时刻；总耗时和入口节点必须覆盖取数阶段。"""
+        diagnostics = {
+            "trace_id": "trace-flow",
+            "provider_runs": [
+                {
+                    "trace_id": "trace-flow",
+                    "data_type": "market_review_stats",
+                    "provider": "data_manager",
+                    "operation": "get_market_stats",
+                    "success": True,
+                    "latency_ms": 24000,
+                    "record_count": 1,
+                    # created_at 记录的是该块**结束**时刻；起点由 latency 反推。
+                    "created_at": "2026-06-08T10:00:25",
+                }
+            ],
+            "llm_runs": [
+                {
+                    "trace_id": "trace-flow",
+                    "provider": "litellm",
+                    "model": "deepseek-chat",
+                    "call_type": "market_review",
+                    "success": True,
+                    "duration_ms": 4000,
+                    "created_at": "2026-06-08T10:00:30",
+                }
+            ],
+            "history_runs": [],
+            "notification_runs": [],
+        }
+        record = _history_record(context_snapshot={"diagnostics": diagnostics})
+        record.created_at = datetime(2026, 6, 8, 10, 0, 30)
+
+        snapshot = build_history_run_flow_snapshot(record)
+
+        # 10:00:01（统计块开始）→ 10:00:30（LLM 结束），而不是只算 LLM 那 4 秒。
+        self.assertEqual(snapshot.summary.elapsed_ms, 29000)
+
+        nodes = {node.id: node for node in snapshot.nodes}
+        request = nodes["request"]
+        self.assertEqual(request.started_at, "2026-06-08T10:00:01")
+        self.assertEqual(nodes["task_queue"].started_at, "2026-06-08T10:00:01")
+
+        # 入口节点必须不晚于任何子节点，否则时间线会出现「子节点早于父节点」。
+        child_starts = [
+            node.started_at
+            for node_id, node in nodes.items()
+            if node_id not in {"request", "task_queue"} and node.started_at
+        ]
+        self.assertEqual(min(child_starts), request.started_at)
+
+    def test_history_snapshot_without_timing_evidence_reports_no_elapsed(self) -> None:
+        snapshot = build_history_run_flow_snapshot(_history_record(context_snapshot=None))
+
+        self.assertIsNone(snapshot.summary.elapsed_ms)
 
     def test_missing_diagnostics_returns_history_skeleton_without_provider_or_llm_events(self) -> None:
         snapshot = build_history_run_flow_snapshot(_history_record(context_snapshot=None))
