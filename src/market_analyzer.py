@@ -749,6 +749,19 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
     def _get_concept_rankings(self, overview: MarketOverview):
         """获取概念/题材涨跌榜（fail-open）。"""
         try:
+            # 数据源处于失败冷却时直接跳过：这一块在失败时会白花一次拓取预算，
+            # 而它在同一进程内的下一次尝试几乎必然还失败。
+            cooldown_getter = getattr(self.data_manager, "concept_rankings_cooldown_remaining", None)
+            if callable(cooldown_getter):
+                remaining = float(cooldown_getter() or 0.0)
+                if remaining > 0:
+                    logger.info(
+                        "[大盘] %s action=get_concept_rankings status=skipped reason=source_cooldown remaining_s=%.0f",
+                        self._log_context(),
+                        remaining,
+                    )
+                    return
+
             logger.info("[大盘] %s action=get_concept_rankings status=start", self._log_context())
 
             top_concepts, bottom_concepts = self.data_manager.get_concept_rankings(5)

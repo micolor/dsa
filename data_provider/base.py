@@ -833,6 +833,11 @@ class DataFetcherManager:
 
     _CONCEPT_RANKINGS_CACHE_TTL_SECONDS = 300.0
     _CONCEPT_RANKINGS_EMPTY_CACHE_TTL_SECONDS = 30.0
+    # 概念榜来源单一（东财），空结果几乎都是限流/临时故障。30s 的空缓存留不住：
+    # 每轮大盘复盘/上下文 pack 间隔都超过它，于是每次都要重付一次 ~20s 的拓取。
+    # 失败后在进程内冷却这个时长，成功或拿到数据立即清除。
+    _CONCEPT_RANKINGS_FAILURE_COOLDOWN_SECONDS = 600.0
+    _concept_rankings_cooldown_until = 0.0
     _concept_rankings_cache_lock = RLock()
     _concept_rankings_cache: Dict[int, Tuple[float, List[Dict], List[Dict]]] = {}
     # 板块归属（行业分类）变化很低频，给较长 TTL 以消除持仓页 risk 报告里对每个 A 股反复的实时探测。
@@ -4124,6 +4129,12 @@ class DataFetcherManager:
     def clear_concept_rankings_cache_for_tests(cls) -> None:
         with cls._concept_rankings_cache_lock:
             cls._concept_rankings_cache.clear()
+            cls._concept_rankings_cooldown_until = 0.0
+
+    @classmethod
+    def concept_rankings_cooldown_remaining(cls) -> float:
+        """概念榜数据源冷却剩余秒数（0 表示未冷却）。"""
+        return max(0.0, cls._concept_rankings_cooldown_until - time.monotonic())
 
     def get_concept_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
         """获取概念/题材涨跌榜（自动切换数据源）。"""
@@ -4143,6 +4154,16 @@ class DataFetcherManager:
                 logger.debug("[概念排行] 命中共享缓存 n=%s", normalized_n)
                 return self._copy_ranking_rows(cached[1]), self._copy_ranking_rows(cached[2])
 
+            cooldown_remaining = self.__class__._concept_rankings_cooldown_until - now
+            if cooldown_remaining > 0:
+                # 失败后冷却期内不再发起折拓：上游空结果时一次要花 ~20s，
+                # 连续重试只会把大盘复盘的取数预算白花掉。
+                logger.info(
+                    "[概念排行] 数据源冷却中，本轮跳过拓取（剩余 %.0fs）",
+                    cooldown_remaining,
+                )
+                return [], []
+
             top: List[Dict] = []
             bottom: List[Dict] = []
             for fetcher in self._get_fetchers_snapshot():
@@ -4161,6 +4182,14 @@ class DataFetcherManager:
 
             if not top and not bottom and last_error:
                 logger.warning(f"[概念排行] 所有数据源均失败，最终错误: {last_error}")
+
+            if top or bottom:
+                self.__class__._concept_rankings_cooldown_until = 0.0
+            else:
+                cooldown_seconds = float(self.__class__._CONCEPT_RANKINGS_FAILURE_COOLDOWN_SECONDS or 0)
+                if cooldown_seconds > 0:
+                    self.__class__._concept_rankings_cooldown_until = time.monotonic() + cooldown_seconds
+                    logger.warning("[概念排行] 本轮全部数据源无数据，%.0fs 内不再重试", cooldown_seconds)
 
             ttl = (
                 self.__class__._CONCEPT_RANKINGS_CACHE_TTL_SECONDS

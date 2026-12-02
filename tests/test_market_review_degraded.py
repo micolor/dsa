@@ -143,6 +143,25 @@ class MarketReviewDegradedTestCase(unittest.TestCase):
         self.assertFalse(overview.stats_available)
         self.assertFalse(overview.has_market_data)
 
+    def test_concept_rankings_skip_fetch_while_source_is_cooling_down(self) -> None:
+        class _CoolingManager:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def concept_rankings_cooldown_remaining(self) -> float:
+                return 120.0
+
+            def get_concept_rankings(self, n: int = 5):
+                self.calls += 1
+                return [], []
+
+        analyzer = MarketAnalyzer(region="cn")
+        analyzer.data_manager = _CoolingManager()
+
+        analyzer._get_concept_rankings(MarketOverview(date="2026-02-24"))
+
+        self.assertEqual(analyzer.data_manager.calls, 0)
+
     def test_per_block_elapsed_is_measured_when_each_block_finishes(self) -> None:
         from src.market_analyzer import _ConcurrentTask
 
