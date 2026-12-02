@@ -298,6 +298,11 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
   leading: string;
   lagging: string;
   breadthAria: (up: number, down: number) => string;
+  dataQualityWarningTitle: string;
+  dataQualityUnavailableNotice: string;
+  dataQualityPartialNotice: string;
+  missingBlocks: (blocks: string) => string;
+  blockLabels: Record<string, string>;
 }> = {
   zh: {
     reviewSummary: '复盘摘要',
@@ -317,6 +322,18 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     leading: '领涨',
     lagging: '领跌',
     breadthAria: (up: number, down: number) => `上涨 ${up} 家 / 下跌 ${down} 家`,
+    dataQualityWarningTitle: '数据缺失',
+    dataQualityUnavailableNotice:
+      '本轮未获取到行情数据，以下内容为降级模板，不构成行情判断。建议排查数据源后重新复盘。',
+    dataQualityPartialNotice: '部分数据缺失，本次复盘结论的覆盖范围有限。',
+    missingBlocks: (blocks: string) => `缺失数据块：${blocks}`,
+    blockLabels: {
+      indices: '指数行情',
+      stats: '涨跌统计',
+      sectors: '行业板块',
+      concepts: '概念板块',
+      news: '市场新闻',
+    },
   },
   en: {
     reviewSummary: 'Review Summary',
@@ -336,6 +353,18 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     leading: 'Leading',
     lagging: 'Lagging',
     breadthAria: (up: number, down: number) => `${up} up / ${down} down`,
+    dataQualityWarningTitle: 'Data unavailable',
+    dataQualityUnavailableNotice:
+      'No market data was fetched for this run. The content below is a degraded fallback and makes no market call.',
+    dataQualityPartialNotice: 'Some data blocks are missing, so this review covers less than usual.',
+    missingBlocks: (blocks: string) => `Missing blocks: ${blocks}`,
+    blockLabels: {
+      indices: 'index quotes',
+      stats: 'market breadth',
+      sectors: 'industry sectors',
+      concepts: 'concept themes',
+      news: 'market news',
+    },
   },
   ko: {
     reviewSummary: '리뷰 요약',
@@ -355,6 +384,18 @@ const MARKET_REVIEW_TEXT: Record<ReportLanguage, {
     leading: '강세',
     lagging: '약세',
     breadthAria: (up: number, down: number) => `상승 ${up} 종목 / 하락 ${down} 종목`,
+    dataQualityWarningTitle: '데이터 누락',
+    dataQualityUnavailableNotice:
+      '이번 실행에서 시장 데이터를 가져오지 못했습니다. 아래 내용은 대체 템플릿이며 투자 판단이 아닙니다.',
+    dataQualityPartialNotice: '일부 데이터가 누락되어 이번 리뷰의 범위가 제한적입니다.',
+    missingBlocks: (blocks: string) => `누락된 데이터: ${blocks}`,
+    blockLabels: {
+      indices: '지수 시세',
+      stats: '상승/하락 통계',
+      sectors: '업종 섹터',
+      concepts: '테마 섹터',
+      news: '시장 뉴스',
+    },
   },
 };
 
@@ -400,6 +441,21 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
     [marketReviewPayload],
   );
   const showStructuredMarketTitles = Boolean(marketReviewPayload?.markets);
+  const dataQuality = marketReviewPayload?.dataQuality;
+  const dataQualityStatus = dataQuality?.status;
+  const showDataQualityNotice = dataQualityStatus === 'unavailable' || dataQualityStatus === 'partial';
+  const missingBlocksText = useMemo(() => {
+    const blocks = dataQuality?.missing ?? [];
+    if (blocks.length === 0) {
+      return '';
+    }
+    return blocks
+      .map((block) => {
+        const id = block.includes(':') ? block.slice(block.lastIndexOf(':') + 1) : block;
+        return marketReviewText.blockLabels[id] ?? id;
+      })
+      .join(' / ');
+  }, [dataQuality?.missing, marketReviewText]);
   const canOpenRunFlow = recordId !== undefined && onOpenRunFlow;
 
   useEffect(() => {
@@ -527,6 +583,33 @@ export const MarketReviewReportView: React.FC<MarketReviewReportViewProps> = ({
           </div>
         </div>
       </Card>
+
+      {showDataQualityNotice ? (
+        <Card
+          variant="bordered"
+          padding="sm"
+          className="home-panel-card border-warning/30 bg-warning/10 text-left"
+        >
+          <div className="flex items-start gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-warning/15 text-warning">
+              <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <p className="label-uppercase text-warning">{marketReviewText.dataQualityWarningTitle}</p>
+              <p className="text-sm leading-6 text-foreground">
+                {dataQualityStatus === 'unavailable'
+                  ? marketReviewText.dataQualityUnavailableNotice
+                  : marketReviewText.dataQualityPartialNotice}
+              </p>
+              {missingBlocksText ? (
+                <p className="text-xs text-secondary-text">
+                  {marketReviewText.missingBlocks(missingBlocksText)}
+                </p>
+              ) : null}
+            </div>
+          </div>
+        </Card>
+      ) : null}
 
       {summary ? (
         // 只保留「复盘摘要」一张卡。另外三张读的是 sentiment_score / operation_advice /

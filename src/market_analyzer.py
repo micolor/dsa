@@ -12,6 +12,7 @@
 
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -31,11 +32,44 @@ from src.llm.backend_registry import (
 )
 from src.llm.generation_backend import GenerationError
 from src.schemas.market_light import MARKET_LIGHT_REGIONS, MarketLightSnapshot
-from src.services.run_diagnostics import record_llm_run, record_llm_run_started
+from src.services.run_diagnostics import (
+    record_llm_run,
+    record_llm_run_started,
+    record_provider_run,
+)
 from src.services.intelligence_service import IntelligenceService
 from data_provider.base import DataFetcherManager
 
 logger = logging.getLogger(__name__)
+
+# 大盘复盘单轮时间预算默认值，可被 Config 中的同名配置覆盖。
+_DEFAULT_MARKET_DATA_TIMEOUT_SECONDS = 45.0
+_DEFAULT_MARKET_LLM_TIMEOUT_SECONDS = 240.0
+
+# 各数据块在 MarketOverview 上负责的字段：只有按时完成的块才允许合并回去
+_STATS_FIELDS = (
+    "up_count",
+    "down_count",
+    "flat_count",
+    "limit_up_count",
+    "limit_down_count",
+    "total_amount",
+    "stats_available",
+)
+_SECTOR_FIELDS = ("top_sectors", "bottom_sectors")
+_CONCEPT_FIELDS = ("top_concepts", "bottom_concepts")
+
+
+def _run_with_deadline(task, deadline: float, *, name: str):
+    """在守护线程中执行 ``task``，到达 ``deadline``（time.monotonic）后放弃等待。
+
+    返回 ``(result, error, elapsed_ms)``。超时后线程被放弃而不是 kill，
+    这样上游 HTTP 卡死也不会拖住整轮大盘复盘。
+    """
+    concurrent = _ConcurrentTask(name, task)
+    concurrent.start()
+    concurrent.join(deadline)
+    return concurrent.result, concurrent.error, concurrent.elapsed_ms
 
 
 _ENGLISH_SECTION_PATTERNS = {
@@ -85,6 +119,46 @@ class MarketIndex:
         }
 
 
+class _ConcurrentTask:
+    """最小可用的并发任务：start 后并行执行，统一在 deadline 处回收。"""
+
+    def __init__(self, name: str, task):
+        self.name = name
+        self.result = None
+        self.error: Optional[BaseException] = None
+        self.elapsed_ms = 0
+        # 该块实际带回的数据条数（由调用方合并后回填），用于区分“调用成功但没数据”
+        self.record_count: Optional[int] = None
+        self._task = task
+        self._started = 0.0
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"market-review-{name}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._started = time.monotonic()
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            self.result = self._task()
+        except BaseException as exc:  # noqa: BLE001 - 统一交给 join 后的上报
+            self.error = exc
+        finally:
+            # 耗时在任务真正结束时记录：若在 join 时才算，多个块会都被记成
+            # “最后一个块完成的时刻”，运行流里看起来像是同时耗了 29s。
+            self.elapsed_ms = int((time.monotonic() - self._started) * 1000)
+
+    def join(self, deadline: float) -> None:
+        self._thread.join(max(0.0, deadline - time.monotonic()))
+        if self._thread.is_alive():
+            self.elapsed_ms = int((time.monotonic() - self._started) * 1000)
+            if self.error is None:
+                self.error = TimeoutError(f"{self.name} 超过时间预算")
+
+
 @dataclass
 class MarketOverview:
     """市场概览数据"""
@@ -96,6 +170,8 @@ class MarketOverview:
     limit_up_count: int = 0             # 涨停家数
     limit_down_count: int = 0           # 跌停家数
     total_amount: float = 0.0           # 两市成交额（亿元）
+    # 涨跌统计是否真的取到数据：0 值无法区分“没取到”与“真的全平”
+    stats_available: bool = False
     # north_flow: float = 0.0           # 北向资金净流入（亿元）- 已废弃，接口不可用
     
     # 板块涨幅榜
@@ -103,6 +179,16 @@ class MarketOverview:
     bottom_sectors: List[Dict] = field(default_factory=list)  # 跌幅前5板块
     top_concepts: List[Dict] = field(default_factory=list)    # 涨幅前5概念
     bottom_concepts: List[Dict] = field(default_factory=list) # 跌幅前5概念
+
+    @property
+    def has_market_data(self) -> bool:
+        """是否至少拿到一块可用于复盘的行情数据。"""
+        return bool(
+            self.indices
+            or self.stats_available
+            or self.top_sectors
+            or self.bottom_sectors
+        )
 
 
 @dataclass
@@ -430,23 +516,135 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         """
         today = datetime.now().strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
-        
-        # 1. 获取主要指数行情（按 region 切换 A 股/美股）
-        overview.indices = self._get_main_indices()
 
-        # 2. 获取涨跌统计（A 股有，美股无等效数据）
+        # 四块行情数据并行拉取，整轮共用一个时间预算：
+        # 任一数据源卡死只会让该块降级，不会把整轮复盘拖到几十分钟。
+        deadline = time.monotonic() + self._data_timeout_seconds()
+        # 每个块先写进自己的 sink，只有 join 成功才合并回 overview。
+        # 否则被放弃的线程可能在超时后继续写共享对象，把降级块“补”成正常，
+        # 导致 data_quality 与实际用于生成报告的数据不一致。
+        stats_sink = MarketOverview(date=today)
+        sectors_sink = MarketOverview(date=today)
+        concepts_sink = MarketOverview(date=today)
+        tasks = [_ConcurrentTask("indices", self._get_main_indices)]
         if self.profile.has_market_stats:
-            self._get_market_statistics(overview)
-
-        # 3. 获取板块涨跌榜（A 股有，美股暂无）
+            tasks.append(_ConcurrentTask("stats", lambda: self._get_market_statistics(stats_sink)))
         if self.profile.has_sector_rankings:
-            self._get_sector_rankings(overview)
-            self._get_concept_rankings(overview)
-        
-        # 4. 获取北向资金（可选）
-        # self._get_north_flow(overview)
-        
+            tasks.append(_ConcurrentTask("sectors", lambda: self._get_sector_rankings(sectors_sink)))
+            tasks.append(_ConcurrentTask("concepts", lambda: self._get_concept_rankings(concepts_sink)))
+
+        for task in tasks:
+            task.start()
+        for task in tasks:
+            task.join(deadline)
+
+        by_name = {task.name: task for task in tasks}
+        if by_name["indices"].error is None:
+            overview.indices = list(by_name["indices"].result or [])
+        if "stats" in by_name and by_name["stats"].error is None:
+            self._merge_overview_fields(overview, stats_sink, _STATS_FIELDS)
+        if "sectors" in by_name and by_name["sectors"].error is None:
+            self._merge_overview_fields(overview, sectors_sink, _SECTOR_FIELDS)
+        if "concepts" in by_name and by_name["concepts"].error is None:
+            self._merge_overview_fields(overview, concepts_sink, _CONCEPT_FIELDS)
+
+        # 回填每块实际带回的数据量：“调用成功但返回空”与“拿到了数据”在运行流里必须可区分。
+        by_name["indices"].record_count = len(overview.indices)
+        if "stats" in by_name:
+            by_name["stats"].record_count = 1 if overview.stats_available else 0
+        if "sectors" in by_name:
+            by_name["sectors"].record_count = len(overview.top_sectors) + len(overview.bottom_sectors)
+        if "concepts" in by_name:
+            by_name["concepts"].record_count = len(overview.top_concepts) + len(overview.bottom_concepts)
+
+        for task in tasks:
+            self._report_market_data_task(task)
         return overview
+
+    @staticmethod
+    def _merge_overview_fields(target: MarketOverview, source: MarketOverview, fields) -> None:
+        """只复制在时间预算内完成的数据块，避免超时线程事后污染结果。"""
+        for field_name in fields:
+            setattr(target, field_name, getattr(source, field_name))
+
+    def _data_timeout_seconds(self) -> float:
+        """数据拉取的单轮时间预算（秒）。"""
+        try:
+            value = float(getattr(self.config, "market_review_data_timeout_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else _DEFAULT_MARKET_DATA_TIMEOUT_SECONDS
+
+    def _llm_timeout_seconds(self) -> float:
+        """单次大盘复盘 LLM 生成的时间预算（秒）。"""
+        try:
+            value = float(getattr(self.config, "market_review_llm_timeout_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else _DEFAULT_MARKET_LLM_TIMEOUT_SECONDS
+
+    _MARKET_DATA_ACTION_NAMES = {
+        "indices": "get_main_indices",
+        "stats": "get_market_stats",
+        "sectors": "get_sector_rankings",
+        "concepts": "get_concept_rankings",
+    }
+
+    def _report_market_data_task(self, task: _ConcurrentTask) -> None:
+        """记录数据块耗时、数据量与失败原因，并写入运行流供前端诊断使用。"""
+        action = self._MARKET_DATA_ACTION_NAMES.get(task.name, task.name)
+        success = task.error is None
+        count_suffix = "" if task.record_count is None else f" records={task.record_count}"
+        if success:
+            logger.info(
+                "[大盘] %s action=%s status=success elapsed_ms=%d%s",
+                self._log_context(),
+                action,
+                task.elapsed_ms,
+                count_suffix,
+            )
+        else:
+            logger.warning(
+                "[大盘] %s action=%s status=failed elapsed_ms=%d%s error=%s",
+                self._log_context(),
+                action,
+                task.elapsed_ms,
+                count_suffix,
+                task.error,
+            )
+        record_provider_run(
+            data_type=f"market_review_{task.name}",
+            provider="data_manager",
+            operation=action,
+            success=success,
+            latency_ms=task.elapsed_ms,
+            error_type=type(task.error).__name__ if task.error else None,
+            error_message=str(task.error) if task.error else None,
+            record_count=task.record_count,
+        )
+
+    def _build_data_quality(self, overview: MarketOverview) -> Dict[str, Any]:
+        """汇总各数据块的实际可用性，供 payload / 前端 / 通知标注降级状态。"""
+        missing: List[str] = []
+        if not overview.indices:
+            missing.append("indices")
+        if self.profile.has_market_stats and not overview.stats_available:
+            missing.append("stats")
+        if self.profile.has_sector_rankings and not (overview.top_sectors or overview.bottom_sectors):
+            missing.append("sectors")
+        if self.profile.has_sector_rankings and not (overview.top_concepts or overview.bottom_concepts):
+            missing.append("concepts")
+        if not missing:
+            status = "ok"
+        elif overview.has_market_data:
+            status = "partial"
+        else:
+            status = "unavailable"
+        return {
+            "status": status,
+            "missing": missing,
+            "market_scope": self.region,
+        }
 
     
     def _get_main_indices(self) -> List[MarketIndex]:
@@ -505,6 +703,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.limit_up_count = stats.get('limit_up_count', 0)
                 overview.limit_down_count = stats.get('limit_down_count', 0)
                 overview.total_amount = stats.get('total_amount', 0.0)
+                # 只有真的拿到统计才置位：0 值不再被当成"没数据"或"真的全平"
+                overview.stats_available = True
 
                 logger.info(
                     "[大盘] %s action=get_market_stats status=success up=%s down=%s flat=%s "
@@ -690,34 +890,48 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         logger.info("[大盘] %s action=generate_review status=start", self._log_context())
         # Use the public generate_text() entry point - never access private analyzer attributes.
         llm_started_at = time.perf_counter()
-        try:
-            record_llm_run_started(
-                provider="litellm",
-                model=getattr(self.config, "litellm_model", None),
-                call_type="market_review",
-            )
-            review = self.analyzer.generate_text(prompt, max_tokens=8192, temperature=0.7)
-        except Exception as exc:
+        record_llm_run_started(
+            provider="litellm",
+            model=getattr(self.config, "litellm_model", None),
+            call_type="market_review",
+        )
+        # 单次生成限制时间预算：模型挂起时降级到模板，而不是把整轮复盘拖成小时级。
+        review, llm_error, _ = _run_with_deadline(
+            lambda: self.analyzer.generate_text(prompt, max_tokens=8192, temperature=0.7),
+            time.monotonic() + self._llm_timeout_seconds(),
+            name="generate_review",
+        )
+        duration_ms = int((time.perf_counter() - llm_started_at) * 1000)
+
+        if llm_error is not None:
             record_llm_run(
                 success=False,
                 provider="litellm",
                 model=getattr(self.config, "litellm_model", None),
                 call_type="market_review",
-                duration_ms=int((time.perf_counter() - llm_started_at) * 1000),
-                error_type=type(exc).__name__,
-                error_message=exc,
+                duration_ms=duration_ms,
+                error_type=type(llm_error).__name__,
+                error_message=llm_error,
             )
-            raise
-
-        record_llm_run(
-            success=bool(review),
-            provider="litellm",
-            model=getattr(self.config, "litellm_model", None),
-            call_type="market_review",
-            duration_ms=int((time.perf_counter() - llm_started_at) * 1000),
-            error_type=None if review else "EmptyResponse",
-            error_message=None if review else "empty market review response",
-        )
+            if not isinstance(llm_error, TimeoutError):
+                raise llm_error
+            logger.warning(
+                "[大盘] %s action=generate_review status=fallback_template reason=timeout elapsed_ms=%d",
+                self._log_context(),
+                duration_ms,
+            )
+            review = ""
+        else:
+            review = review or ""
+            record_llm_run(
+                success=bool(review),
+                provider="litellm",
+                model=getattr(self.config, "litellm_model", None),
+                call_type="market_review",
+                duration_ms=duration_ms,
+                error_type=None if review else "EmptyResponse",
+                error_message=None if review else "empty market review response",
+            )
 
         if review:
             logger.info(
@@ -783,10 +997,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             if isinstance(breadth_dimensions, dict) and "available" in breadth_dimensions:
                 has_breadth_data = bool(breadth_dimensions.get("available"))
             else:
-                breadth_available = overview.up_count + overview.down_count + overview.flat_count > 0
-                limit_available = overview.limit_up_count + overview.limit_down_count > 0
+                breadth_available = overview.stats_available and (
+                    overview.up_count + overview.down_count + overview.flat_count > 0
+                )
+                limit_available = overview.stats_available and (
+                    overview.limit_up_count + overview.limit_down_count > 0
+                )
                 has_breadth_data = bool(breadth_available or limit_available)
 
+        data_quality = self._build_data_quality(overview)
         payload = {
             "version": 1,
             "kind": "market_review",
@@ -813,6 +1032,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "news": [self._normalize_news_item(item) for item in (news or [])[:8]],
             "sections": sections,
             "markdown_report": report,
+            "data_quality": data_quality,
+            "degraded": data_quality["status"] != "ok",
         }
 
         if light is not None:
@@ -884,6 +1105,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if intro:
             sections.append({
                 "key": "overview",
+                "order": len(sections),
                 "title": cls._section_placeholder_title(cls._SECTION_TITLE_OVERVIEW, review_language),
                 "markdown": intro,
             })
@@ -898,6 +1120,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             key = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "_", title).strip("_").lower()
             sections.append({
                 "key": key or f"section_{index + 1}",
+                "order": len(sections),
                 "title": title,
                 "markdown": markdown,
             })
@@ -982,7 +1205,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
 
     def _build_stats_block(self, overview: MarketOverview) -> str:
         """Build market statistics block."""
-        has_stats = overview.up_count or overview.down_count or overview.total_amount
+        # stats_available 是本轮是否真的取到统计的权威标记；非零兜底只为兼容手工构造的 overview。
+        has_stats = overview.stats_available or bool(
+            overview.up_count or overview.down_count or overview.total_amount
+        )
         has_market_signal = bool(self._supports_market_light() and (overview.indices or has_stats))
         if not has_stats and not has_market_signal:
             return ""
@@ -1347,7 +1573,11 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 label = "偏弱"
         return {
             "score": score,
-            "temperature_label": label,
+            "temperature_label": (
+                ("数据不足" if self._get_review_language() != "en" else "insufficient data")
+                if data_quality == "unavailable"
+                else label
+            ),
             "dimensions": dimensions,
             "data_quality": data_quality,
         }
@@ -1470,17 +1700,28 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             news_text += f"{i}. {title}{meta}\n   {snippet or '-'}{url_line}\n"
         
         # 按 region 组装市场概况与板块区块（美股/港股/日韩无涨跌家数、板块数据）
+        # 注意：区分“该市场不支持”与“本轮没取到”，两者都不能被写成真实 0 值。
         stats_block = ""
         sector_block = ""
         data_limits_block = ""
+        stats_unavailable = self.profile.has_market_stats and not (
+            overview.stats_available
+            or bool(overview.up_count or overview.down_count or overview.total_amount)
+        )
+        sectors_unavailable = self.profile.has_sector_rankings and not (
+            overview.top_sectors
+            or overview.bottom_sectors
+            or overview.top_concepts
+            or overview.bottom_concepts
+        )
         if review_language == "en":
-            if self.profile.has_market_stats:
+            if self.profile.has_market_stats and not stats_unavailable:
                 stats_block = f"""## Market Breadth
 - Advancers: {overview.up_count} | Decliners: {overview.down_count} | Flat: {overview.flat_count}
 - Limit-up: {overview.limit_up_count} | Limit-down: {overview.limit_down_count}
 - Turnover: {overview.total_amount:.0f} ({self._get_turnover_unit_label()})"""
 
-            if self.profile.has_sector_rankings:
+            if self.profile.has_sector_rankings and not sectors_unavailable:
                 sector_block = f"""## Sector / Theme Performance
 Industry leading: {top_sectors_text if top_sectors_text else "N/A"}
 Industry lagging: {bottom_sectors_text if bottom_sectors_text else "N/A"}
@@ -1492,18 +1733,26 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
                 data_limit_lines.append(
                     "- Market breadth, aggregate turnover, participation, and fund-flow signals are not available for this market."
                 )
+            elif stats_unavailable:
+                data_limit_lines.append(
+                    "- Market breadth and turnover failed to load for this run. They are unknown, not zero: do not infer direction or quote numbers."
+                )
             if not self.profile.has_sector_rankings:
                 data_limit_lines.append("- Sector/theme ranking data is not available for this market.")
+            elif sectors_unavailable:
+                data_limit_lines.append(
+                    "- Sector/theme rankings failed to load for this run. Do not infer sector strength from missing data."
+                )
             if data_limit_lines:
                 data_limits_block = "## Data Limits\n" + "\n".join(data_limit_lines)
         else:
-            if self.profile.has_market_stats:
+            if self.profile.has_market_stats and not stats_unavailable:
                 stats_block = f"""## 市场概况
 - 上涨: {overview.up_count} 家 | 下跌: {overview.down_count} 家 | 平盘: {overview.flat_count} 家
 - 涨停: {overview.limit_up_count} 家 | 跌停: {overview.limit_down_count} 家
 - 两市成交额: {overview.total_amount:.0f} 亿元"""
 
-            if self.profile.has_sector_rankings:
+            if self.profile.has_sector_rankings and not sectors_unavailable:
                 sector_block = f"""## 板块表现
 行业领涨: {top_sectors_text if top_sectors_text else "暂无数据"}
 行业领跌: {bottom_sectors_text if bottom_sectors_text else "暂无数据"}
@@ -1513,8 +1762,16 @@ Concept lagging: {bottom_concepts_text if bottom_concepts_text else "N/A"}"""
             data_limit_lines = []
             if not self.profile.has_market_stats:
                 data_limit_lines.append("- 该市场暂无涨跌家数、涨跌停、成交额汇总、参与度或资金流信号。")
+            elif stats_unavailable:
+                data_limit_lines.append(
+                    "- 本轮涨跌家数与成交额获取失败，该数据为“未知”而不是 0：不要据此推断涨跌方向，也不要编造数字。"
+                )
             if not self.profile.has_sector_rankings:
                 data_limit_lines.append("- 该市场暂无行业板块/概念题材涨跌榜。")
+            elif sectors_unavailable:
+                data_limit_lines.append(
+                    "- 本轮行业板块/概念题材榜单获取失败：不要据此推断主线强弱，也不要编造板块名单。"
+                )
             if data_limit_lines:
                 data_limits_block = "## 数据边界\n" + "\n".join(data_limit_lines)
 
@@ -1701,7 +1958,48 @@ Output the report content directly, no extra commentary.
             else:
                 market_mood = self._get_market_mood_text("strong_down", template_language)
         else:
-            market_mood = self._get_market_mood_text("range", template_language)
+            # 没有指数数据时绝不能给出“震荡整理”这类结论
+            market_mood = (
+                "unavailable (index data missing)"
+                if template_language == "en"
+                else "数据缺失（未取到指数行情）"
+            )
+
+        # 本轮实际缺失的数据块：用于降级横幅，避免把“没取到”写成“0”或中性结论
+        missing_blocks: List[str] = []
+        if not overview.indices:
+            missing_blocks.append("index quotes" if template_language == "en" else "指数行情")
+        if self.profile.has_market_stats and not overview.stats_available:
+            missing_blocks.append("market breadth" if template_language == "en" else "涨跌统计")
+        if self.profile.has_sector_rankings and not (
+            overview.top_sectors
+            or overview.bottom_sectors
+            or overview.top_concepts
+            or overview.bottom_concepts
+        ):
+            missing_blocks.append("sector rankings" if template_language == "en" else "板块榜单")
+        data_gap = bool(missing_blocks)
+        # 有指数才允许给行情结论；只看“缺了什么”不能倒推出“没行情”。
+        has_conclusion_data = bool(overview.indices)
+        missing_text = (", " if template_language == "en" else "、").join(missing_blocks)
+        data_gap_banner = ""
+        if data_gap:
+            if template_language == "en":
+                tail = (
+                    "This report is a degraded fallback and makes no market call."
+                    if not has_conclusion_data
+                    else "The content below only uses available data; missing blocks are not inferred."
+                )
+                data_gap_banner = (
+                    f"> ⚠️ **Data unavailable**: {missing_text} could not be fetched. {tail}\n\n"
+                )
+            else:
+                tail = (
+                    "以下内容为降级模板，不构成行情判断。"
+                    if not has_conclusion_data
+                    else "以下内容仅基于可用数据，缺失部分不作推断。"
+                )
+                data_gap_banner = f"> ⚠️ **数据缺失**：本轮未能获取{missing_text}，{tail}\n\n"
         
         # 指数行情（简洁格式）
         indices_text = ""
@@ -1741,10 +2039,15 @@ Output the report content directly, no extra commentary.
                 "kr": "Korea Market Recap",
             }
             market_name = market_names.get(self.region, "A-share Market Recap")
+            summary_line = (
+                f"Today's {self._get_market_scope_name(template_language)} showed **{market_mood}**."
+                if has_conclusion_data
+                else f"No reliable {self._get_market_scope_name(template_language)} data was available in this run."
+            )
             report = f"""## {overview.date} {market_name}
 
-### 1. Market Summary
-Today's {self._get_market_scope_name(template_language)} showed **{market_mood}**.
+{data_gap_banner}### 1. Market Summary
+{summary_line}
 
 ### 2. Major Indices
 {indices_text or "- No index data available"}
@@ -1778,7 +2081,7 @@ Market conditions can change quickly. The data above is for reference only and d
             dashboard_block
             if dashboard_block
             else (
-                "暂无市场宽度数据。"
+                "暂无市场宽度数据（本轮接口未返回）。"
                 if self.profile.has_market_stats
                 else "- 当前以主要指数与可用新闻线索评估整体风险状态。"
             )
@@ -1786,7 +2089,7 @@ Market conditions can change quickly. The data above is for reference only and d
         sector_section = (
             f"""
 ### 三、板块主线
-{sector_block or "- 暂无板块涨跌榜数据。"}
+{sector_block or "- 暂无板块涨跌榜数据（本轮接口未返回）。"}
 """
             if self.profile.has_sector_rankings
             else ""
@@ -1796,12 +2099,17 @@ Market conditions can change quickly. The data above is for reference only and d
 ### 四、资金与情绪
 - 结合成交额和涨跌家数看，当前更适合等待确认，避免仅凭单一热点追高。
 """
-            if self.profile.has_market_stats
+            if self.profile.has_market_stats and overview.stats_available
+            else ""
+        )
+        quote_line = (
+            f"> 今日{market_label}市场整体呈现**{market_mood}**态势，优先观察{summary_focus}。"
+            if has_conclusion_data
             else ""
         )
         return f"""## {overview.date} 大盘复盘
 
-> 今日{market_label}市场整体呈现**{market_mood}**态势，优先观察{summary_focus}。
+{data_gap_banner}{quote_line}
 
 ### 一、盘面总览
 {market_summary_block}

@@ -1042,6 +1042,8 @@ class Config:
     paper_fee_enabled: bool = True  # Charge commission/stamp duty on paper-trading fills
     paper_commission_rate: float = 0.00025  # Commission rate applied to every market (broker-negotiable)
     paper_slippage_bps: float = 0.0  # Adverse slippage per fill in basis points (0 = assume no slippage)
+    # A 股最低佣金（元/笔，默认 5）。不少券商已免 5 元；单笔 2 万以下时它完全主导手续费率。
+    paper_min_commission: float = 5.0
     agent_event_alert_rules_json: str = ""  # JSON array of serialized EventMonitor rules
 
     # === 通知配置（可同时配置多个，全部推送）===
@@ -1213,6 +1215,10 @@ class Config:
     # 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、jp(日股)、kr(韩股)、both(全部市场)
     market_review_region: str = "cn"
     market_review_color_scheme: str = "green_up"
+    # 大盘复盘数据抓取与 LLM 生成的单轮时间预算（秒）。
+    # 数据源/模型长时间不返回时按超时降级，避免整轮复盘被单点挂起拖到几十分钟。
+    market_review_data_timeout_seconds: float = 45.0
+    market_review_llm_timeout_seconds: float = 240.0
     # 交易日检查：默认启用，非交易日跳过执行；设为 false 或 --force-run 可强制执行（Issue #373）
     trading_day_check_enabled: bool = True
     # === 运行时自愈 / 故障告警配置 ===
@@ -2041,6 +2047,13 @@ class Config:
                 minimum=0.0,
                 maximum=500.0,
             ),
+            paper_min_commission=parse_env_float(
+                os.getenv('PAPER_MIN_COMMISSION'),
+                5.0,
+                field_name='PAPER_MIN_COMMISSION',
+                minimum=0.0,
+                maximum=100.0,
+            ),
             agent_event_monitor_interval_minutes=parse_env_int(
                 os.getenv('AGENT_EVENT_MONITOR_INTERVAL_MINUTES'),
                 5,
@@ -2220,6 +2233,20 @@ class Config:
             ),
             market_review_color_scheme=cls._parse_market_review_color_scheme(
                 os.getenv('MARKET_REVIEW_COLOR_SCHEME', 'green_up')
+            ),
+            market_review_data_timeout_seconds=parse_env_float(
+                os.getenv('MARKET_REVIEW_DATA_TIMEOUT_SECONDS'),
+                45.0,
+                field_name='MARKET_REVIEW_DATA_TIMEOUT_SECONDS',
+                minimum=5.0,
+                maximum=600.0,
+            ),
+            market_review_llm_timeout_seconds=parse_env_float(
+                os.getenv('MARKET_REVIEW_LLM_TIMEOUT_SECONDS'),
+                240.0,
+                field_name='MARKET_REVIEW_LLM_TIMEOUT_SECONDS',
+                minimum=30.0,
+                maximum=1800.0,
             ),
             trading_day_check_enabled=os.getenv('TRADING_DAY_CHECK_ENABLED', 'true').lower() != 'false',
             runtime_analysis_failure_alert_enabled=(

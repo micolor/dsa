@@ -352,4 +352,48 @@ describe('MarketReviewReportView', () => {
     const sectionButtons = screen.getAllByRole('button');
     expect(sectionButtons.length).toBeGreaterThan(0);
   });
+
+  it('shows a data-quality warning when the payload is degraded', () => {
+    render(
+      <MarketReviewReportView
+        payload={{
+          ...noBreadthMarketReviewPayload,
+          dataQuality: { status: 'unavailable', missing: ['indices', 'stats'] },
+        }}
+        content="# Market Review"
+        reportLanguage="en"
+      />,
+    );
+
+    expect(screen.getByText('Data unavailable')).toBeInTheDocument();
+    expect(screen.getByText('Missing blocks: index quotes / market breadth')).toBeInTheDocument();
+  });
+
+  it('keeps the degraded banner in Chinese and localizes block names', () => {
+    render(
+      <MarketReviewReportView
+        payload={{
+          ...combinedMarketReviewPayload,
+          dataQuality: { status: 'partial', missing: ['cn:sectors'] },
+        }}
+        content="# 大盘复盘"
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(screen.getByText('数据缺失')).toBeInTheDocument();
+    expect(screen.getByText('缺失数据块：行业板块')).toBeInTheDocument();
+  });
+
+  it('does not render the data-quality warning for healthy payloads', () => {
+    render(
+      <MarketReviewReportView
+        payload={combinedMarketReviewPayload}
+        content="# 大盘复盘"
+        reportLanguage="zh"
+      />,
+    );
+
+    expect(screen.queryByText('数据缺失')).not.toBeInTheDocument();
+  });
 });
