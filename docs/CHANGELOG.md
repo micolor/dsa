@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [改进] 大盘复盘 payload 新增 `data_quality`（ok/partial/unavailable + 缺失块列表）与 `degraded` 字段，Web 端展示缺失数据块横幅，多市场合并时会汇总各市场的降级状态
 - [改进] 大盘复盘 LLM 生成加时间预算（新增 `MARKET_REVIEW_LLM_TIMEOUT_SECONDS`，默认 240s），超时回退降级模板并记录 `llm_runs` 失败原因，不再无限等待
 - [改进] 大盘复盘结构化 payload 的 sections 增加稳定的 `order` 序号，避免模型改写标题后章节顺序/标识漂移
+- [修复] 大盘复盘运行流里各数据块的耗时不真实：`_ConcurrentTask` 原来在 `join` 时才统计耗时，串行 join 会让多个块都显示成“最后一个块完成”的时长（实测三个块都记成 29505ms）；改为任务自身结束时记录，并补回归用例
+- [改进] 大盘复盘 `provider_runs` 增加 `records` 数据量，区分“调用成功但返回空”（如概念榜 0 条）与“真的拿到数据”，日志同步输出 `records=N`
 - [改进] Web 大盘复盘轮询上限从 4 分钟放宽到 30 分钟；等待超时改为 warning 提示“服务端可能仍在生成”，不再直接清空现场
 - [修复] 模拟盘会把「复用 id 的新信号」误判为已处理而永久跳过：`decision_signals.id` 在 SQLite 上是 `INTEGER PRIMARY KEY` 且未开 AUTOINCREMENT，删除历史时联动删除决策信号会释放 id，新信号复用同一 id 后，`paper_signals` 按 (account_id, signal_id) 判重就当成「已处理」（本地库里 45 条消费记录中 30 条是孤儿、2 条 action 与现存同 id 信号不一致可复现）。三处修复：①新库 `DecisionSignalRecord` 启用 `sqlite_autoincrement`（老库不重建，靠 ②③ 兜底）；②`delete_analysis_history_records` 级联清理 `paper_signals`，不再留孤儿；③`PaperService` 判重同时比对 `action`，不一致视为新信号并替换旧记录（实时消费与历史回填两条路径共用 `_signal_already_consumed`）。验证：本地重跑模拟盘任务从「处理 0 条，跳过 1 条」变为「处理 1 条，跳过 0 条」，该信号记为 `no_position`（账户无持仓，减仓无仓可减）
 - [修复] 持仓页「AI 建议」列的信号徽标组不再贴左：`PortfolioSignalSummary` 的 flex 行补上 `w-full`（此前 Tooltip 包的是 `inline-flex`，内部 flex 不撑满导致 `justify-end` 是空操作，`持有` 徽标和 `3 日` 靠单元格左边缘，与右对齐的表头及其它数值列错位）
