@@ -46,6 +46,12 @@ os.environ.setdefault("LITELLM_MODE", "PROD")
 # 这一行没有根治它，只是去掉了"网络抖动"这个放大器。
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
+# 模拟盘在本地缺 bar 时会通过 DataFetcherManager 出网补日线（PAPER_BAR_FILL_ENABLED）。
+# 测试进程默认关掉：任何「今天的 bar 还没入库」用例（例如 bar 缓存重载回归）都会
+# 因此去连 akshare/pytdx，把不稳定的外网延迟塞进断言里。需要验证补数逻辑的用例
+# 自己在用例内打开这个开关，并注入假的 DataFetcherManager。
+os.environ.setdefault("PAPER_BAR_FILL_ENABLED", "false")
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolate_default_database(tmp_path_factory):

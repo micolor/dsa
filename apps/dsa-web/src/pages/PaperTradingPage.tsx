@@ -10,6 +10,7 @@ import { PaperRecordsList } from '../components/paper/PaperRecordsList';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { formatUiText } from '../i18n/uiText';
 import { isStockCodeRedundantWithName } from '../utils/stockName';
+import { pnlToneClass } from '../utils/pnlTone';
 import { PAPER_TRADING_TEXT } from '../locales/featureText';
 import type { PaperAccount, PaperPosition, PaperSignalRecord, PaperSnapshot, PaperTrade } from '../types/paper';
 
@@ -172,10 +173,12 @@ export const PaperTradingPage: React.FC = () => {
       const cost = p.avgCost;
       const close = p.currentPrice;
       const qty = p.quantity;
-      const pnl = cost != null && close != null ? (close - cost) * qty : null;
-      const pnlPct = cost != null && close != null && cost !== 0
+      // 已实现盈亏以后端为准（含卖出佣金/印花税）。旧接口/老数据拿不到时退回估计值，
+      // 但 `(close - cost) * qty` 只含买入费，会每笔多算一份卖出费。
+      const pnl = p.realizedPnl ?? (cost != null && close != null ? (close - cost) * qty : null);
+      const pnlPct = p.realizedPnlPct ?? (cost != null && close != null && cost !== 0
         ? ((close - cost) / cost) * 100
-        : null;
+        : null);
       return { ...p, pnl, pnlPct };
     });
     const wins = items.filter((i) => i.pnl != null && i.pnl > 0).length;
@@ -355,7 +358,7 @@ export const PaperTradingPage: React.FC = () => {
                         : null;
                       const pnlTone = pnl == null || pnl === 0
                         ? 'text-secondary-text'
-                        : pnl > 0 ? 'text-success' : 'text-danger';
+                        : pnlToneClass(pnl);
                       const signedPnl = pnl != null
                         ? `${pnl > 0 ? '+' : ''}${pnl.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
                         : '-';
@@ -404,7 +407,7 @@ export const PaperTradingPage: React.FC = () => {
                 </span>
                 <span className="text-xs text-secondary-text">
                   {text.totalRealized}：
-                  <span className={`font-medium tabular-nums ${closedStats.totalRealized > 0 ? 'text-success' : closedStats.totalRealized < 0 ? 'text-danger' : 'text-foreground'}`}>
+                  <span className={`font-medium tabular-nums ${pnlToneClass(closedStats.totalRealized) || 'text-foreground'}`}>
                     {closedStats.totalRealized > 0 ? '+' : ''}{closedStats.totalRealized.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}
                   </span>
                 </span>
@@ -425,7 +428,7 @@ export const PaperTradingPage: React.FC = () => {
                     {closedStats.items.map((p) => {
                       const tone = p.pnl == null || p.pnl === 0
                         ? 'text-secondary-text'
-                        : p.pnl > 0 ? 'text-success' : 'text-danger';
+                        : pnlToneClass(p.pnl);
                       const signedPnl = p.pnl != null
                         ? `${p.pnl > 0 ? '+' : ''}${p.pnl.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
                         : '-';

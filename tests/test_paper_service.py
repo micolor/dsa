@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import date, datetime, timedelta
 from unittest import mock
 
@@ -132,6 +133,110 @@ def test_process_signal_opens_position(isolated_db, service):
 
     snapshot = service.get_snapshot(service.get_or_create_account()["account_id"])
     assert snapshot["cash"] == 1000000.0 - 200000.0 - 52.0
+
+
+def test_same_day_sell_is_blocked_by_t_plus_one(isolated_db, service):
+    """A 股 T+1：当日买入的股份当日不可卖，卖出信号要记成 t_plus_one 而不是成交。"""
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    buy_sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    assert service.process_signal(buy_sig.id)["disposition"] == "opened"
+
+    # 同一天又来一条减仓信号（另一轮分析或回填重放都可能造出来）
+    reduce_sig = _make_signal(isolated_db, action="reduce", created_at=datetime(2026, 1, 5))
+    result = service.process_signal(reduce_sig.id)
+
+    assert result["disposition"] == "t_plus_one"
+    account_id = service.get_or_create_account()["account_id"]
+    open_positions = [p for p in service.get_positions(account_id) if p["status"] == "open"]
+    assert len(open_positions) == 1
+    assert open_positions[0]["quantity"] == 2000, "T+1 被拒后仓位数量不得变化"
+    assert service.get_trades(account_id)["total"] == 1, "不应产生卖单"
+
+    # 次日就可以卖：T+1 只锁当日
+    d2 = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", d2, 100, 100, 100, 100)
+    next_day_sig = _make_signal(isolated_db, action="reduce", created_at=datetime(2026, 1, 6))
+    assert service.process_signal(next_day_sig.id)["disposition"] in {"reduced", "closed"}
+
+
+def test_min_commission_is_configurable(isolated_db, monkeypatch):
+    """A 股最低佣金可由 PAPER_MIN_COMMISSION 覆盖（不少券商已免 5 元）。"""
+    amount = 14098.0
+
+    default_service = PaperService(isolated_db)
+    # 默认：max(14098*0.00025, 5) + 过户费 0.141 = 5.14
+    assert default_service._fee_for(amount, "buy", "cn") == pytest.approx(5.14)
+
+    monkeypatch.setenv("PAPER_MIN_COMMISSION", "0")
+    Config.reset_instance()
+    no_floor_service = PaperService(isolated_db)
+    # 免 5 元：14098*0.00025 + 过户费 0.141 = 3.67
+    assert no_floor_service._fee_for(amount, "buy", "cn") == pytest.approx(3.67)
+    # 港股/美股的最低佣金是各自模板值，不受 A 股配置影响
+    assert no_floor_service._fee_for(amount, "sell", "us") == pytest.approx(round(amount * 0.00025, 2))
+
+
+def test_unavailable_reason_is_reported(isolated_db, service, monkeypatch):
+    """data_unavailable 要带并入 API 的 reason，而不是只给一个计数。"""
+    monkeypatch.setenv("PAPER_BAR_FILL_ENABLED", "true")
+    monkeypatch.setattr(ps, "_BAR_FILL_MAX_AGE_DAYS", 365 * 5)
+    monkeypatch.setattr(ps, "_BAR_FILL_TIMEOUT_SECONDS", 0.2)
+    d1 = date(2026, 1, 5)
+    sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+
+    class _EmptyManager:
+        def get_daily_data(self, **kwargs):
+            return pd.DataFrame(), "EmptySource"
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", _EmptyManager)
+
+    result = service.process_signal(sig.id)
+    assert result["status"] == "data_unavailable"
+    assert result["reason"] == "fill_failed"
+
+    # 自动交易汇总要把成因一起给出来
+    service2 = PaperService(isolated_db)
+    summary = service2.auto_trade_once(now=datetime(2026, 1, 5, 18, 0))
+    assert summary["unavailable"] >= 1
+    assert summary["unavailable_reasons"].get("fill_failed", 0) >= 1
+
+
+def test_closed_position_realized_pnl_deducts_sell_fees(isolated_db, service):
+    """已实现盈亏 = 卖出净回款（扣卖出费）− 买入含费成本，不能只看价差。
+
+    回归场景：前端原来用 `(close - avg_cost) * quantity` 估算，`avg_cost` 含买入费但
+    卖出侧的佣金/印花税没人扣，累计已实现盈亏每笔多算一份卖出费（实测差 38.18 元）。
+    """
+    d1 = date(2026, 1, 5)
+    d2 = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _seed_daily(isolated_db, "600519", d2, 110, 110, 110, 110)
+
+    buy_sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    assert service.process_signal(buy_sig.id)["disposition"] == "opened"
+    sell_sig = _make_signal(isolated_db, action="sell", created_at=datetime(2026, 1, 6))
+    assert service.process_signal(sell_sig.id)["disposition"] == "closed"
+
+    account_id = service.get_or_create_account()["account_id"]
+    closed = [p for p in service.get_positions(account_id) if p["status"] == "closed"]
+    assert len(closed) == 1
+    trades = service.get_trades(account_id)["items"]
+
+    expected = round(
+        sum(t["amount"] - t["fee"] for t in trades if t["side"] == "sell")
+        - sum(t["amount"] + t["fee"] for t in trades if t["side"] == "buy"),
+        2,
+    )
+    assert closed[0]["realized_pnl"] == pytest.approx(expected)
+    assert closed[0]["realized_pnl_pct"] == pytest.approx(
+        round(expected / sum(t["amount"] + t["fee"] for t in trades if t["side"] == "buy") * 100, 2)
+    )
+
+    # 价差口径（不扣卖出费）必然更大：差值就是卖出费
+    price_only = round((closed[0]["current_price"] - closed[0]["avg_cost"]) * closed[0]["quantity"], 2)
+    sell_fee = round(sum(t["fee"] for t in trades if t["side"] == "sell"), 2)
+    assert price_only - expected == pytest.approx(sell_fee, abs=0.01)
 
 
 def test_process_signal_dedup(isolated_db, service):
@@ -843,6 +948,95 @@ def test_bar_cache_reloads_when_the_latest_session_bar_lands_later(isolated_db, 
     bar = service._bar_for("600519", today)
     assert bar is not None, "当天 bar 已入库，缓存不得再返回 None"
     assert bar["close"] == 200.0
+
+
+def test_missing_local_bars_are_fetched_and_persisted_before_filling(isolated_db, service, monkeypatch):
+    """本地没有日线时先补数再成交，而不是永远 data_unavailable。
+
+    场景来自真实问题：选股产出的 buy 信号对应的股票只被「选股」扫过、从没跑过
+    分析，`stock_daily` 里一条日线都没有；而模拟盘只按本地日线定价，于是每次
+    自动交易都返回 data_unavailable，账户永远空仓。
+    """
+    monkeypatch.setenv("PAPER_BAR_FILL_ENABLED", "true")
+    # 用例用固定历史交易日保证与运行日期无关；补数年龄上限放到足够大。
+    monkeypatch.setattr(ps, "_BAR_FILL_MAX_AGE_DAYS", 365 * 5)
+    d1 = date(2026, 1, 5)
+    sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    calls = []
+
+    class _FakeManager:
+        def get_daily_data(self, **kwargs):
+            calls.append(kwargs)
+            df = pd.DataFrame([{
+                "date": d1,
+                "open": 100, "high": 100, "low": 100, "close": 100,
+                "volume": 0, "amount": 0.0, "pct_chg": 0.0,
+                "ma5": 100, "ma10": 100, "ma20": 100, "volume_ratio": 1.0,
+            }])
+            return df, "FakeSource"
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", _FakeManager)
+
+    result = service.process_signal(sig.id)
+
+    assert result["disposition"] == "opened"
+    assert calls and calls[0]["stock_code"] == "600519"
+    # 补到的日线必须落库：否则下一次请求（或下一个进程）又要重新出网。
+    assert isolated_db.get_data_range("600519", d1, d1), "补全日线必须写入 stock_daily"
+
+
+def test_slow_bar_fill_times_out_and_stays_retryable(isolated_db, service, monkeypatch):
+    """补数超时时不写库、不落已消费，信号保持 data_unavailable 等下一轮重试。
+
+    回归场景：数据源链会退到很慢的兜底（实测 YfinanceFetcher 单次挂过 322s），
+    而补数发生在「自动交易」这种同步请求里，不能无限等。
+    """
+    monkeypatch.setenv("PAPER_BAR_FILL_ENABLED", "true")
+    monkeypatch.setattr(ps, "_BAR_FILL_MAX_AGE_DAYS", 365 * 5)
+    monkeypatch.setattr(ps, "_BAR_FILL_TIMEOUT_SECONDS", 0.2)
+    d1 = date(2026, 1, 5)
+    sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    entered = []
+
+    class _SlowManager:
+        def get_daily_data(self, **kwargs):
+            entered.append(kwargs)
+            time.sleep(1.0)
+            return pd.DataFrame([{
+                "date": d1,
+                "open": 100, "high": 100, "low": 100, "close": 100,
+                "volume": 0, "amount": 0.0, "pct_chg": 0.0,
+                "ma5": 100, "ma10": 100, "ma20": 100, "volume_ratio": 1.0,
+            }]), "SlowSource"
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", _SlowManager)
+
+    started_at = time.monotonic()
+    result = service.process_signal(sig.id)
+    elapsed = time.monotonic() - started_at
+
+    assert entered, "应先真的去取数，不能是取数前的路径"
+    assert result["status"] == "data_unavailable"
+    assert 0.2 <= elapsed < 0.9, f"应在上限附近返回，实际 {elapsed:.2f}s"
+    assert isolated_db.get_data_range("600519", d1, d1) == []
+
+
+def test_missing_local_bars_stay_unavailable_when_fill_disabled(isolated_db, service, monkeypatch):
+    """PAPER_BAR_FILL_ENABLED=false 时不补数，行为回退到纯本地定价。"""
+    monkeypatch.setenv("PAPER_BAR_FILL_ENABLED", "false")
+    d1 = date(2026, 1, 5)
+    sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+
+    class _FakeManager:
+        def get_daily_data(self, **kwargs):  # pragma: no cover - 不该被调用
+            raise AssertionError("PAPER_BAR_FILL_ENABLED=false 时不得出网补日线")
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", _FakeManager)
+
+    result = service.process_signal(sig.id)
+
+    assert result["status"] == "data_unavailable"
+    assert isolated_db.get_data_range("600519", d1, d1) == []
 
 
 def test_latest_snapshot_date_after_valuation(isolated_db, service):

@@ -510,3 +510,55 @@
 - `_reduce_position` 不再在缺当日 bar 时回退到 `position.current_price`；与买入侧一致返回 `data_unavailable`，不落已消费，下一次自动交易或手动回填重试。这样卖出价不会停留在几天前的估值价。
 - `resolve_valuation_date` 在账户空仓时改按 A 股交易日历取最近一个已收盘交易日，而不是直接返回自然日，避免周末/节假日写无意义快照。
 - 验证：`tests/test_paper_service.py` 新增“卖出缺 bar 可重试”和“空仓估值日期按交易日历”用例。
+
+## 20. 方向 M：本地缺日线时的按需补数（已实施）
+
+**问题**：模拟盘的成交价只取本地 `stock_daily` 收盘价（`_load_bars` → `db.get_data_range`），但 `stock_daily` 只由分析链路（`src/core/pipeline.py`）落库。选股产出的 buy 信号标的（`PAPER_SCREENING_AUTO_BUY_ENABLED`）只被选股扫过、从没跑过分析，库里一条日线都没有，于是 `_handle_signal` 每次都返回 `data_unavailable`，账户永远空仓。实测：`POST /api/v1/paper/auto-trade` → `signals_seen=5, processed=0, unavailable=3`，三只 buy 信号（300274/300476/603799）在 `stock_daily` 里零行。
+
+**改法**：`_load_bars()` 在「本地最新 bar 日期 < 信号日期」时调用 `_fill_missing_bars()`，经 `DataFetcherManager.get_daily_data()`（多源 fallback，与 `BacktestEngine._try_fill_daily_data` 同一写法）拉一次并 `db.save_daily_data()` 落库，然后重新读库定价。
+
+**护栏**：
+
+- 只对 45 天内的信号日期生效（`_BAR_FILL_MAX_AGE_DAYS`）；更早的历史仍走 `/api/v1/paper/backfill`，避免深度回放变成逐 bar 出网。
+- 单只票每 5 分钟最多尝试一次（`_BAR_FILL_COOLDOWN_SECONDS`，成功失败都计），数据源全挂时点一次「自动交易」只吃一次超时。
+- 已有 bar 覆盖到 `as_of` 及以后时不补数（缺的那天多半是非交易日，补也补不到）。
+- 取数在 `_BAR_CACHE_LOCK` 之外执行：pytdx 连不上时单个源就要 25–30s，持锁出网会连带堵住并发估值和接口请求。
+- 单次补数最多等 20s（`_BAR_FILL_TIMEOUT_SECONDS`）：数据源链会退到很慢的兜底（实测 `YfinanceFetcher` 单次挂过 322s），而补数发生在同步请求里，等太久会超过前端 axios 30s 超时并长时间占着账户锁。超时就不写库，信号保持 `data_unavailable` 等下一轮重试。
+- `PAPER_BAR_FILL_ENABLED=false` 关闭补数，退回纯本地定价（缺数据保持 `data_unavailable`，不出网）。测试进程在 `tests/conftest.py` 默认关闭该开关。
+
+**边界**：补数是「补得上就成交」，不保证一定补得到——数据源全部失败时仍然是 `data_unavailable` 且不落已消费，后续自动交易会重试。盘中当日 bar 可能还没收盘，用它成交等价于按当时价成交（与既有 `_handle_signal` 的语义一致）。
+
+**验证**：`tests/test_paper_service.py` 新增两例——缺 bar 时经假 `DataFetcherManager` 补数并落库后成功开仓；`PAPER_BAR_FILL_ENABLED=false` 时不出网且保持 `data_unavailable`。
+
+## 21. 真实度补齐：T+1、最低佣金可配、缺数据原因（已实施）
+
+### 21.1 A 股 T+1
+
+- **问题**：`_valuate()` 早已用 `is_entry_day` 跳过当日止损/止盈，但信号路径 `_reduce_position()` 没有等价保护——同一天先买后卖能成交。回填重放、同日多轮信号（例如 16:30 自动交易买入 + 18:00 分析产出 reduce）都能造出现实中不可能的同日卖出。
+- **改法**：`_reduce_position()` 在 `position.entry_date == as_of` 时直接返回 `t_plus_one`，不取价、不改仓位。该 disposition 与 `no_cash`/`lot_too_small`/`no_position` 同属「想做但没做成」，照旧被消费（`_PORTFOLIO_CHANGING_DISPOSITIONS` 不含它，不触发重新估值），次日可正常卖出。
+- **Web**：`PaperRecordsList` 的 `dispositionMeta` 新增 `t_plus_one`，`PAPER_TRADING_TEXT` 补 `dispTPlusOne`（zh/en）。`tests/test_paper_disposition_labels.py` 会在漏配时报错。
+
+### 21.2 A 股最低佣金可配
+
+- 新增 `PAPER_MIN_COMMISSION`（默认 5.0，0~100），落在 `Config.paper_min_commission`，由 `PaperService._fee_settings()` 读入 `self.min_commission`，只作用于 `cn`；港股/美股仍用 `_MARKET_FEE_PROFILE` 的模板值（均 0）。
+- **为什么值得配**：单笔 ≤2 万时（`5 / 0.00025` 的临界金额）佣金完全由 5 元底线决定，万1 / 万1.5 / 万2.5 收的是同一个数；想对账免 5 元券商就必须能关掉底线。
+
+### 21.3 `data_unavailable` 带原因
+
+- `_fill_missing_bars()` 的失败原因写进模块级 `_BAR_FILL_LAST_ERROR`，由 `_unavailable_reason()` 归一成稳定取值：`no_local_bar` / `fill_disabled` / `fill_timeout` / `fill_failed` / `save_failed` / `non_trading_day`。
+- `process_signal()` 的 `data_unavailable` 返回值带 `reason`；`auto_trade_once()` 每条结果带 `reason`，响应新增 `unavailable_reasons` 计数分布（`api/v1/schemas/paper.py` + 重新生成的 `docs/architecture/api_spec.json`）。
+- 这些取值不落库，因此不需要 Web 标签（`tests/test_paper_disposition_labels.py` 的 `_NOT_PERSISTED` 逻辑不受影响）。
+
+## 22. 已实现盈亏口径与涨跌配色（已实施）
+
+### 22.1 已实现盈亏必须扣卖出费
+
+- **问题**：`PaperTradingPage` 原来在浏览器里用 `(currentPrice - avgCost) * quantity` 估算已平仓收益。`avgCost` 由 `_open_or_add` 把**买入**佣金摊进成本，但**卖出**侧的佣金 + 印花税没人扣，于是「累计已实现盈亏」每笔多算一份卖出费。实测账户 2：页面显示 +1,138.56，按 `paper_trades` 真实净收益是 1,100.38，差额 38.18 正好等于三笔卖出费（12.13 + 11.86 + 14.19）。
+- **改法**：`PaperRepository.trade_totals_by_code()` 按股票聚合「买入含费成本」与「卖出净回款」，`PaperService._realized_pnl_by_code()` 得到 `realized_pnl = sell_net - buy_cost` 与百分比，随 `GET /api/v1/paper/positions` 的 `realized_pnl` / `realized_pnl_pct` 返回（仅 `status="closed"`）。Web 优先用后端值，老接口/老数据才退回原估值。
+- **口径**：同一只票的多笔买入（加仓）与卖出（减仓/清仓）按累计口径合并；该票全部平仓后 `sell_net - buy_cost` 即完整已实现盈亏，与账户 `cash - 初始资金` 对齐。
+
+### 22.2 涨跌配色统一为红涨绿跌
+
+- 此前 `PortfolioPositionsTable` 是「红涨绿跌」、`PaperTradingPage` 是「绿涨红跌」，两页硬编码方向相反。
+- 新增 `apps/dsa-web/src/utils/pnlTone.ts` 的 `pnlToneClass()`，两页共用；0 与空值返回空串，由调用方给中性色。
+- `MARKET_REVIEW_COLOR_SCHEME` 目前仍只作用于后端渲染的大盘报告；前端要接线时只改 `pnlTone.ts` 一处。

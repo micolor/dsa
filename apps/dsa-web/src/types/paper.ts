@@ -37,6 +37,9 @@ export interface PaperPosition {
   stopLoss: number | null;
   targetPrice: number | null;
   status: string;
+  /** 后端算好的已实现盈亏（已扣卖出费），只有 status === 'closed' 时才有值。 */
+  realizedPnl?: number | null;
+  realizedPnlPct?: number | null;
 }
 
 export interface PaperTrade {

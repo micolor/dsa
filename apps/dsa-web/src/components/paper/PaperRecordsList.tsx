@@ -57,6 +57,8 @@ export const PaperRecordsList: React.FC<Props> = ({
     no_cash: { label: text.dispNoCash, variant: 'warning' },
     lot_too_small: { label: text.dispLotTooSmall, variant: 'warning' },
     no_position: { label: text.dispNoPosition, variant: 'default' },
+    // A 股 T+1：当日买入的股份当日不可卖，卖出信号被拒（信号已消费，不再重试）。
+    t_plus_one: { label: text.dispTPlusOne, variant: 'warning' },
   };
   // 成交流水 reason：区分「主动跟单」与「被动风控退出」，用徽章+颜色一眼可辨。
   // 未知值回退为原样文本，避免丢信息。

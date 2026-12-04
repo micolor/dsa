@@ -213,6 +213,40 @@ class PaperRepository:
                 ).scalar_one()
             )
 
+    def trade_totals_by_code(self, account_id: int) -> Dict[str, Dict[str, float]]:
+        """Per-stock 买入总成本（含买入费）与卖出净回款（已扣卖出费）。
+
+        已实现盈亏必须把**卖出费**从回款里扣掉。前端此前用
+        `(close - avg_cost) * quantity` 自行估算：`avg_cost` 已含买入费，但卖出侧
+        的佣金/印花税没人扣，于是累计已实现盈亏每笔多算一份卖出费。
+        """
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(
+                    PaperTradeRecord.stock_code,
+                    func.coalesce(
+                        func.sum(
+                            func.coalesce(PaperTradeRecord.amount, 0)
+                            + func.coalesce(PaperTradeRecord.fee, 0)
+                        ).filter(PaperTradeRecord.side == "buy"),
+                        0.0,
+                    ).label("buy_cost"),
+                    func.coalesce(
+                        func.sum(
+                            func.coalesce(PaperTradeRecord.amount, 0)
+                            - func.coalesce(PaperTradeRecord.fee, 0)
+                        ).filter(PaperTradeRecord.side == "sell"),
+                        0.0,
+                    ).label("sell_net"),
+                )
+                .where(PaperTradeRecord.account_id == account_id)
+                .group_by(PaperTradeRecord.stock_code)
+            ).all()
+        return {
+            str(code): {"buy_cost": float(buy_cost or 0.0), "sell_net": float(sell_net or 0.0)}
+            for code, buy_cost, sell_net in rows
+        }
+
     # ------------------------------------------------------------------
     # Signal consumption records
     # ------------------------------------------------------------------

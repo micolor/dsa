@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -18,6 +19,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from src.core.trading_calendar import (
     get_effective_trading_date,
     get_market_for_stock,
+    is_market_open,
     resolve_fill_session,
 )
 from src.repositories.decision_signal_repo import DecisionSignalRepository
@@ -43,6 +45,9 @@ COMMISSION_RATE = 0.00025
 # assumption about execution quality, not an observable fee, so the simulation
 # does not invent it unless the user asks for it.
 SLIPPAGE_BPS = 0.0
+# A 股最低佣金（元/笔），除非 `PAPER_MIN_COMMISSION` 覆盖。很多券商已免 5 元，而单笔
+# 2 万以下时它完全主导手续费率，所以必须可配。港股/美股模板各自为 0，不受此影响。
+MIN_COMMISSION = 5.0
 # Fixed risk bracket for screening-driven buys. Screening candidates carry a
 # reference price but no plan, so the paper account needs an exit rule of its
 # own; 5%/10% keeps the simulated trade from becoming a buy-and-forget position.
@@ -56,7 +61,7 @@ _SCREENING_TAKE_PROFIT_PCT = 0.10
 # is the account's home market — assuming zero statutory cost would understate.
 _MARKET_FEE_PROFILE: Dict[str, Dict[str, Any]] = {
     "cn": {
-        "min_commission": 5.0,
+        "min_commission": MIN_COMMISSION,
         "stamp_duty_rate": 0.0005,
         "stamp_duty_sell_only": True,
         "transfer_fee_rate": 0.00001,
@@ -90,6 +95,16 @@ _PORTFOLIO_CHANGING_DISPOSITIONS = ("opened", "added", "reduced", "closed")
 # than being permanently dropped (single data-source failures must not silently
 # discard a trade that should have filled).
 _DATA_UNAVAILABLE = "data_unavailable"
+
+# `data_unavailable` 的成因。三者对用户意味着完全不同的下一步（等下一轮 / 去查数据源 /
+# 去改配置），所以随 API 一起返回，而不是只给一个 ``unavailable: N`` 的计数。
+_UNAVAILABLE_NO_LOCAL_BAR = "no_local_bar"  # 本地没有当日 bar，且本次未触发补数
+_UNAVAILABLE_FILL_DISABLED = "fill_disabled"  # PAPER_BAR_FILL_ENABLED=false
+_UNAVAILABLE_FILL_TIMEOUT = "fill_timeout"  # 补数超过 _BAR_FILL_TIMEOUT_SECONDS
+_UNAVAILABLE_FILL_FAILED = "fill_failed"  # 数据源链全部失败 / 返回空
+_UNAVAILABLE_SAVE_FAILED = "save_failed"  # 取到了但写入 stock_daily 失败
+_UNAVAILABLE_NON_TRADING_DAY = "non_trading_day"  # 信号日不是交易日，本来就不会有 bar
+_T_PLUS_ONE = "t_plus_one"  # A 股 T+1：当日买入的股份当日不可卖
 
 # Disposition recorded when the session's range never reached the plan's limit
 # price. The order is consumed (it is not a data gap), but no position is opened.
@@ -165,11 +180,34 @@ _BAR_CACHE: Dict[str, Tuple[date, date, Dict[date, Dict[str, float]]]] = {}
 _BAR_CACHE_LOCK = threading.Lock()
 _BAR_CACHE_MAX_ENTRIES = 1024
 
+# Paper fills are priced off the local ``stock_daily`` table only, so a code that
+# was never analysed (e.g. a screening pick) has no bar at all and its buy signal
+# would stay ``data_unavailable`` forever. When the local window is behind the
+# signal date we fetch once through DataFetcherManager (multi-source fallback,
+# same as backtest) and persist. Guard rails:
+#   - only for recent signal dates, so a deep backfill replay cannot turn into a
+#     per-bar network storm;
+#   - one attempt per code per cooldown (success or failure), so a clicked
+#     auto-trade with every source down costs one timeout, not one per loop;
+#   - ``PAPER_BAR_FILL_ENABLED=false`` turns the fetch off entirely.
+_BAR_FILL_MAX_AGE_DAYS = 45
+_BAR_FILL_WINDOW_DAYS = 15
+_BAR_FILL_COOLDOWN_SECONDS = 300.0
+# 单次补数的等待上限：数据源链会退到很慢的兜底（实测 YfinanceFetcher 单次挂过 322s），
+# 而补数发生在同步请求/盘后估值里，等太久会超前端 30s 超时并长时间占着账户锁。
+_BAR_FILL_TIMEOUT_SECONDS = 20.0
+_BAR_FILL_ATTEMPTS: Dict[str, float] = {}
+_BAR_FILL_ATTEMPTS_MAX_ENTRIES = 2048
+# 最近一次补数失败的原因（code -> reason），供 `_unavailable_reason` 回显。
+_BAR_FILL_LAST_ERROR: Dict[str, str] = {}
+
 
 def clear_bar_cache_for_tests() -> None:
     """Clear the shared module-level bar cache (test isolation)."""
     with _BAR_CACHE_LOCK:
         _BAR_CACHE.clear()
+        _BAR_FILL_ATTEMPTS.clear()
+        _BAR_FILL_LAST_ERROR.clear()
 
 
 class PaperService:
@@ -188,10 +226,13 @@ class PaperService:
         # Position weight as a fraction of total assets (e.g. 0.20 == 20%).
         self.position_weight = position_weight if position_weight is not None else self._default_position_weight()
         # Cost model: charging nothing books every fill at an unreachable price.
-        fee_enabled, commission_rate, slippage_bps = self._fee_settings()
+        fee_enabled, commission_rate, slippage_bps, min_commission = self._fee_settings()
         self.fee_enabled = fee_enabled
         self.commission_rate = commission_rate
         self.slippage_bps = slippage_bps
+        # A 股最低佣金（默认 5 元）。单笔金额小时它完全主导成本（2 万以下万1/万1.5/万2.5
+        # 收的是同一个数），而当下很多券商免 5，所以它必须可配。
+        self.min_commission = min_commission
 
     @staticmethod
     def _default_position_weight() -> float:
@@ -223,19 +264,21 @@ class PaperService:
             return INITIAL_CAPITAL
 
     @staticmethod
-    def _fee_settings() -> Tuple[bool, float, float]:
-        """Resolve (fee_enabled, commission_rate, slippage_bps) from config."""
+    def _fee_settings() -> Tuple[bool, float, float, float]:
+        """Resolve (fee_enabled, commission_rate, slippage_bps, min_commission)."""
         try:
             from src.config import Config
 
             cfg = Config.get_instance()
+            min_commission = getattr(cfg, "paper_min_commission", MIN_COMMISSION)
             return (
                 bool(getattr(cfg, "paper_fee_enabled", True)),
                 float(getattr(cfg, "paper_commission_rate", COMMISSION_RATE) or 0.0),
                 float(getattr(cfg, "paper_slippage_bps", SLIPPAGE_BPS) or 0.0),
+                float(MIN_COMMISSION if min_commission is None else min_commission),
             )
         except Exception:  # pragma: no cover - defensive fallback
-            return True, COMMISSION_RATE, SLIPPAGE_BPS
+            return True, COMMISSION_RATE, SLIPPAGE_BPS, MIN_COMMISSION
 
     def _account_lock_path(self, account_id: int) -> Optional[str]:
         """Return the per-account lock file, or None when the DB has no file.
@@ -436,6 +479,7 @@ class PaperService:
                     "signal_id": signal.id,
                     "action": signal.action,
                     "disposition": disposition,
+                    "reason": self._unavailable_reason(signal.stock_code, as_of),
                 }
 
             self.paper_repo.add_signal_record(account.id, signal.id, signal.action, disposition)
@@ -637,6 +681,7 @@ class PaperService:
         skipped = 0
         unavailable = 0
         errors = 0
+        unavailable_reasons: Dict[str, int] = {}
         results: List[Dict[str, Any]] = []
         for signal in ordered:
             try:
@@ -681,7 +726,11 @@ class PaperService:
                 "action": signal.action,
                 "status": status,
                 "disposition": outcome.get("disposition"),
+                "reason": outcome.get("reason"),
             })
+            reason = outcome.get("reason")
+            if status == _DATA_UNAVAILABLE and reason:
+                unavailable_reasons[reason] = unavailable_reasons.get(reason, 0) + 1
 
         return {
             "status": "ok",
@@ -692,6 +741,7 @@ class PaperService:
             "processed": processed,
             "skipped": skipped,
             "unavailable": unavailable,
+            "unavailable_reasons": unavailable_reasons,
             "errors": errors,
             "results": results,
         }
@@ -951,6 +1001,8 @@ class PaperService:
         ]
 
     def get_positions(self, account_id: int, limit: int = 200) -> List[Dict[str, Any]]:
+        positions = self.paper_repo.list_positions(account_id, limit=limit)
+        realized = self._realized_pnl_by_code(account_id)
         return [
             {
                 "stock_code": p.stock_code,
@@ -964,9 +1016,32 @@ class PaperService:
                 "stop_loss": p.stop_loss,
                 "target_price": p.target_price,
                 "status": p.status,
+                "realized_pnl": realized.get(p.stock_code, (None, None))[0]
+                if p.status == "closed"
+                else None,
+                "realized_pnl_pct": realized.get(p.stock_code, (None, None))[1]
+                if p.status == "closed"
+                else None,
             }
-            for p in self.paper_repo.list_positions(account_id, limit=limit)
+            for p in positions
         ]
+
+    def _realized_pnl_by_code(
+        self, account_id: int
+    ) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
+        """已实现盈亏（含卖出费）= 卖出净回款 − 买入含费成本，按股票聚合。
+
+        卖出侧的佣金/印花税必须从回款里扣掉：`avg_cost` 只含买入费，只看
+        `(close - avg_cost) * quantity` 会每笔多算一份卖出费。
+        """
+        realized: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        for code, totals in self.paper_repo.trade_totals_by_code(account_id).items():
+            buy_cost = float(totals.get("buy_cost") or 0.0)
+            sell_net = float(totals.get("sell_net") or 0.0)
+            pnl = round(sell_net - buy_cost, 2)
+            pct = round(pnl / buy_cost * 100, 2) if buy_cost > 0 else None
+            realized[code] = (pnl, pct)
+        return realized
 
     def get_trades(self, account_id: int, page: int = 1, limit: int = 50) -> Dict[str, Any]:
         trades = self.paper_repo.list_trades(account_id, page=page, limit=limit)
@@ -1176,6 +1251,12 @@ class PaperService:
         position = self.paper_repo.get_open_position(account.id, code)
         if position is None:
             return _NO_POSITION
+
+        # A 股 T+1：当日买入的股份当日不可卖。卖出信号可能来自同日的另一轮分析/
+        # 回填重放，真实券商必然拒单，模拟盘也不能造出 T+0 成交。
+        # （收盘估值侧的当日止损/止盈已由 `_valuate` 的 `is_entry_day` 跳过。）
+        if position.entry_date is not None and position.entry_date == as_of:
+            return _T_PLUS_ONE
 
         # 卖出与买入使用同一套行情可用性口径：拿不到当日 bar 就留给后续
         # 自动交易/回填重试，而不是用上一次估值价“凭空”成交。
@@ -1459,8 +1540,12 @@ class PaperService:
         """
         if not self.fee_enabled or amount <= 0:
             return 0.0
-        profile = _MARKET_FEE_PROFILE.get(market or "", _MARKET_FEE_PROFILE["cn"])
-        fee = max(amount * self.commission_rate, float(profile["min_commission"]))
+        market_key = market or "cn"
+        profile = _MARKET_FEE_PROFILE.get(market_key, _MARKET_FEE_PROFILE["cn"])
+        # A 股最低佣金可由 PAPER_MIN_COMMISSION 覆盖（不少券商免 5 元）；港/美各自的
+        # 模板值不动。
+        min_commission = self.min_commission if market_key == "cn" else float(profile["min_commission"])
+        fee = max(amount * self.commission_rate, min_commission)
         if side == "sell" or not profile["stamp_duty_sell_only"]:
             fee += amount * float(profile["stamp_duty_rate"])
         fee += amount * float(profile["transfer_fee_rate"])
@@ -1620,35 +1705,164 @@ class PaperService:
                     _BAR_CACHE[code] = entry  # re-insert as most-recently-used
                     return bars
 
-            start = as_of - timedelta(days=DEFAULT_LOOKBACK_DAYS)
-            rows = self.db.get_data_range(code, start, end)
-            bars: Dict[date, Dict[str, float]] = {}
-            for row in rows:
-                d = getattr(row, "date", None)
-                if isinstance(d, datetime):
-                    d = d.date()
-                if d is None:
-                    continue
-                bars[d] = {
-                    "open": getattr(row, "open", None),
-                    "high": getattr(row, "high", None),
-                    "low": getattr(row, "low", None),
-                    "close": getattr(row, "close", None),
-                }
-            # Only cache a non-empty window. An empty (no price yet) result must not
-            # be cached: a retryable signal waits for bars that may arrive later (e.g.
-            # after a data fetch), and a fresh instance re-querying must see them.
-            if bars:
-                # 上界记 bars 里真实存在的最新日期，而不是查询用的 ``end``（今天）：
-                # 盘中当天 bar 还没入库时，用 ``end`` 会把「没取到当天」缓存成
-                # 「已覆盖当天」，之后同一进程里每次请求当天 bar 都命中并返回 None
-                # ——当天止损/止盈不判定、快照按上一交易日市值落库且调度器视为
-                # 「该日已算」不再重试，用户点刷新（force=True）也救不回来。
+        start = as_of - timedelta(days=DEFAULT_LOOKBACK_DAYS)
+        bars = self._bars_from_rows(self.db.get_data_range(code, start, end))
+        # 本地存量只覆盖到 as_of 之前时补一次日线：模拟盘只按 stock_daily 定价，
+        # 只看过选股、从没跑过分析的股票库里一条日线都没有，其买入信号会永远
+        # data_unavailable。取数不放在 _BAR_CACHE_LOCK 里 —— 数据源慢（pytdx 连不上
+        # 时单个源就要 25–30s），持锁出网会把并发估值和接口请求一起堵住。
+        if as_of not in bars and self._should_fill_bars(code, as_of, bars):
+            if self._fill_missing_bars(code, as_of, end):
+                bars = self._bars_from_rows(self.db.get_data_range(code, start, end))
+
+        # Only cache a non-empty window. An empty (no price yet) result must not
+        # be cached: a retryable signal waits for bars that may arrive later (e.g.
+        # after a data fetch), and a fresh instance re-querying must see them.
+        if bars:
+            # 上界记 bars 里真实存在的最新日期，而不是查询用的 ``end``（今天）：
+            # 盘中当天 bar 还没入库时，用 ``end`` 会把「没取到当天」缓存成
+            # 「已覆盖当天」，之后同一进程里每次请求当天 bar 都命中并返回 None
+            # ——当天止损/止盈不判定、快照按上一交易日市值落库且调度器视为
+            # 「该日已算」不再重试，用户点刷新（force=True）也救不回来。
+            with _BAR_CACHE_LOCK:
                 _BAR_CACHE[code] = (start, max(bars), bars)
                 # Bound memory: evict the least-recently-used entry on overflow.
                 while len(_BAR_CACHE) > _BAR_CACHE_MAX_ENTRIES:
                     _BAR_CACHE.pop(next(iter(_BAR_CACHE)))
-            return bars
+        return bars
+
+    @staticmethod
+    def _bars_from_rows(rows) -> Dict[date, Dict[str, float]]:
+        bars: Dict[date, Dict[str, float]] = {}
+        for row in rows:
+            d = getattr(row, "date", None)
+            if isinstance(d, datetime):
+                d = d.date()
+            if d is None:
+                continue
+            bars[d] = {
+                "open": getattr(row, "open", None),
+                "high": getattr(row, "high", None),
+                "low": getattr(row, "low", None),
+                "close": getattr(row, "close", None),
+            }
+        return bars
+
+    @staticmethod
+    def _bar_fill_enabled() -> bool:
+        """Whether a missing local bar may be fetched from the data sources."""
+        return (os.getenv("PAPER_BAR_FILL_ENABLED", "true") or "true").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+
+    def _should_fill_bars(self, code: str, as_of: date, bars: Dict[date, Dict[str, float]]) -> bool:
+        """Decide whether a missing bar for ``as_of`` is worth one network fetch."""
+        if not self._bar_fill_enabled():
+            return False
+        if (date.today() - as_of).days > _BAR_FILL_MAX_AGE_DAYS:
+            # 深度回放交给 /paper/backfill，别在这里逐 bar 出网。
+            return False
+        if bars and max(bars) >= as_of:
+            # 库里已有 as_of 当天或更新的 bar：缺的这一天多半是非交易日，补也补不到。
+            return False
+        with _BAR_CACHE_LOCK:
+            last_attempt = _BAR_FILL_ATTEMPTS.get(code)
+        return last_attempt is None or (time.monotonic() - last_attempt) >= _BAR_FILL_COOLDOWN_SECONDS
+
+    def _fill_missing_bars(self, code: str, as_of: date, end: date) -> bool:
+        """Fetch bars around ``as_of`` from the data-source chain and persist them.
+
+        取数在守护线程里跑并只等 ``_BAR_FILL_TIMEOUT_SECONDS``：数据源链会退到很慢的
+        兜底（实测 YfinanceFetcher 单次挂过 322s），而这条路径是同步的（点「自动交易」、
+        盘后估值），持账户锁等几分钟会连带堵住其它账户操作、并超过前端 axios 30s 超时。
+        超时就不写库，信号保持 ``data_unavailable``，下一轮再试；后台线程会把这次取数
+        跑完（非必需，但也不白撞）。
+        """
+        with _BAR_CACHE_LOCK:
+            if len(_BAR_FILL_ATTEMPTS) > _BAR_FILL_ATTEMPTS_MAX_ENTRIES:
+                _BAR_FILL_ATTEMPTS.clear()
+            _BAR_FILL_ATTEMPTS[code] = time.monotonic()
+
+        fetch_start = as_of - timedelta(days=_BAR_FILL_WINDOW_DAYS)
+        if fetch_start > end:
+            return False
+
+        outcome: Dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                from data_provider.base import DataFetcherManager
+
+                df, source = DataFetcherManager().get_daily_data(
+                    stock_code=code,
+                    start_date=fetch_start.strftime("%Y-%m-%d"),
+                    end_date=end.strftime("%Y-%m-%d"),
+                    days=_BAR_FILL_WINDOW_DAYS + 5,
+                )
+            except Exception as exc:  # noqa: BLE001 - a price fetch must not break the paper run
+                outcome["error"] = f"{type(exc).__name__}: {exc}"
+                outcome["reason"] = _UNAVAILABLE_FILL_FAILED
+                return
+            if df is None or getattr(df, "empty", True):
+                outcome["error"] = "empty result"
+                outcome["reason"] = _UNAVAILABLE_FILL_FAILED
+                return
+            try:
+                saved = self.db.save_daily_data(df, code=code, data_source=source or "Unknown")
+            except Exception as exc:  # noqa: BLE001 - same as above
+                outcome["error"] = f"save failed: {type(exc).__name__}: {exc}"
+                outcome["reason"] = _UNAVAILABLE_SAVE_FAILED
+                return
+            logger.info(f"[paper] 已补全日线 {code} {fetch_start}~{end}: {len(df)} 行(save={saved}, source={source})")
+            outcome["ok"] = True
+
+        worker = threading.Thread(target=_worker, name=f"paper-bar-fill-{code}", daemon=True)
+        worker.start()
+        worker.join(_BAR_FILL_TIMEOUT_SECONDS)
+        if worker.is_alive():
+            logger.warning(
+                f"[paper] 补全日线超时 {code} {fetch_start}~{end}（>{_BAR_FILL_TIMEOUT_SECONDS}s），"
+                "本次不成交，等待后续重试"
+            )
+            self._remember_fill_error(code, _UNAVAILABLE_FILL_TIMEOUT)
+            return False
+        if outcome.get("error"):
+            logger.warning(f"[paper] 补全日线失败 {code} {fetch_start}~{end}: {outcome['error']}")
+            self._remember_fill_error(code, str(outcome.get("reason") or _UNAVAILABLE_FILL_FAILED))
+            return False
+        if not outcome.get("ok"):
+            self._remember_fill_error(code, _UNAVAILABLE_FILL_FAILED)
+            return False
+        with _BAR_CACHE_LOCK:
+            _BAR_FILL_LAST_ERROR.pop(code, None)
+        return True
+
+    @staticmethod
+    def _remember_fill_error(code: str, reason: str) -> None:
+        with _BAR_CACHE_LOCK:
+            if len(_BAR_FILL_LAST_ERROR) > _BAR_FILL_ATTEMPTS_MAX_ENTRIES:
+                _BAR_FILL_LAST_ERROR.clear()
+            _BAR_FILL_LAST_ERROR[code] = reason
+
+    def _unavailable_reason(self, code: str, as_of: date) -> str:
+        """Why ``code`` has no bar for ``as_of`` — as a stable, user-facing code.
+
+        同一个 `data_unavailable` 可能是“等到下一轮就好”也可能是“数据源都挂了 / 配置
+        把补数关了”，不区分就只能抓日志猜。
+        """
+        market = get_market_for_stock(code) or "cn"
+        if as_of.weekday() >= 5 or not is_market_open(market, as_of):
+            return _UNAVAILABLE_NON_TRADING_DAY
+        with _BAR_CACHE_LOCK:
+            reason = _BAR_FILL_LAST_ERROR.get(code)
+        if reason:
+            return reason
+        if not self._bar_fill_enabled():
+            return _UNAVAILABLE_FILL_DISABLED
+        return _UNAVAILABLE_NO_LOCAL_BAR
 
     def _signals_in_range(self, from_date: date, to_date: date) -> List[DecisionSignalRecord]:
         """Fetch *all* signals in the date range, paginating past the repo's page cap."""

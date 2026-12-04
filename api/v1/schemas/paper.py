@@ -46,6 +46,10 @@ class PaperPositionItem(BaseModel):
     stop_loss: Optional[float] = None
     target_price: Optional[float] = None
     status: str = "open"
+    # 已平仓持仓的已实现盈亏（卖出净回款 − 买入含费成本，已扣卖出佣金/印花税）。
+    # 前端不要再自己用 `(close - avg_cost) * quantity` 估：avg_cost 只含买入费。
+    realized_pnl: Optional[float] = None
+    realized_pnl_pct: Optional[float] = None
 
 
 class PaperTradeItem(BaseModel):
@@ -119,6 +123,9 @@ class PaperAutoTradeResponse(BaseModel):
     processed: int = 0
     skipped: int = 0
     unavailable: int = 0
+    # data_unavailable 的成因分布：no_local_bar / fill_disabled / fill_timeout /
+    # fill_failed / save_failed / non_trading_day，便于区分“等下一轮”与“去查数据源”。
+    unavailable_reasons: Dict[str, int] = Field(default_factory=dict)
     errors: int = 0
     results: List[Dict[str, Any]] = Field(default_factory=list)
 
