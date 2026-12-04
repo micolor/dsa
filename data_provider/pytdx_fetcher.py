@@ -29,6 +29,7 @@ from tenacity import (
     before_sleep_log,
 )
 
+from .call_guard import call_with_deadline
 from .base import (
     BaseFetcher,
     DataFetchError,
@@ -93,6 +94,10 @@ def _is_us_code(stock_code: str) -> bool:
     """
     code = stock_code.strip().upper()
     return bool(re.match(r'^[A-Z]{1,5}(\.[A-Z])?$', code))
+
+
+# pytdx 的读取调用没有超时：连接建好不代表读取一定返回，对端挂住时线程会一直阻塞。
+_PYTDX_READ_TIMEOUT_SECONDS = 15.0
 
 
 class PytdxFetcher(BaseFetcher):
@@ -348,12 +353,15 @@ class PytdxFetcher(BaseFetcher):
             try:
                 # 获取日 K 线数据
                 # category: 9-日线, 0-5分钟, 1-15分钟, 2-30分钟, 3-1小时
-                data = api.get_security_bars(
+                data = call_with_deadline(
+                    api.get_security_bars,
                     category=9,  # 日线
                     market=market,
                     code=code,
                     start=0,  # 从最新开始
-                    count=count
+                    count=count,
+                    timeout_seconds=_PYTDX_READ_TIMEOUT_SECONDS,
+                    description=f"pytdx.get_security_bars({code})",
                 )
                 
                 if data is None or len(data) == 0:
@@ -470,7 +478,12 @@ class PytdxFetcher(BaseFetcher):
             market, code = self._get_market_code(stock_code)
             
             with self._pytdx_session() as api:
-                data = api.get_security_quotes([(market, code)])
+                data = call_with_deadline(
+                    api.get_security_quotes,
+                    [(market, code)],
+                    timeout_seconds=_PYTDX_READ_TIMEOUT_SECONDS,
+                    description=f"pytdx.get_security_quotes({code})",
+                )
                 
                 if data and len(data) > 0:
                     quote = data[0]

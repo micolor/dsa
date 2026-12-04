@@ -14,6 +14,7 @@
 3. 指数退避重试机制
 """
 
+import copy
 import logging
 import random
 import time
@@ -830,6 +831,12 @@ class DataFetcherManager:
                 )
                 cls._daily_source_health_config_sig = sig
             return cls._daily_source_health
+
+    # 大盘快照（指数/涨跌统计/板块榜）缓存：一轮复盘里这几块各要 10~25s，
+    # 而复盘本身是分钟级触发的，60s 内复用不会影响判断，却能省掉重复取数。
+    _MARKET_SNAPSHOT_CACHE_TTL_SECONDS = 60.0
+    _market_snapshot_cache: Dict[Any, Tuple[float, Any]] = {}
+    _market_snapshot_cache_lock = RLock()
 
     _CONCEPT_RANKINGS_CACHE_TTL_SECONDS = 300.0
     _CONCEPT_RANKINGS_EMPTY_CACHE_TTL_SECONDS = 30.0
@@ -2899,6 +2906,12 @@ class DataFetcherManager:
 
     def get_main_indices(self, region: str = "cn") -> List[Dict[str, Any]]:
         """获取主要指数实时行情（自动切换数据源）"""
+        cache_key = ("main_indices", region)
+        cached = self._market_snapshot_get(cache_key)
+        if cached is not None:
+            logger.debug("[指数行情] 命中共享缓存 region=%s", region)
+            return cached
+
         if region == "cn":
             tickflow_fetcher = self._get_tickflow_fetcher()
             if tickflow_fetcher is not None:
@@ -2906,6 +2919,7 @@ class DataFetcherManager:
                     data = tickflow_fetcher.get_main_indices(region=region)
                     if data:
                         logger.info("[TickFlowFetcher] 获取指数行情成功")
+                        self._market_snapshot_put(cache_key, data)
                         return data
                 except Exception as e:
                     logger.warning(f"[TickFlowFetcher] 获取指数行情失败: {e}")
@@ -2917,6 +2931,7 @@ class DataFetcherManager:
                 data = fetcher.get_main_indices(region=region)
                 if data:
                     logger.info(f"[{fetcher.name}] 获取指数行情成功")
+                    self._market_snapshot_put(cache_key, data)
                     return data
             except Exception as e:
                 logger.warning(f"[{fetcher.name}] 获取指数行情失败: {e}")
@@ -2925,6 +2940,12 @@ class DataFetcherManager:
 
     def get_market_stats(self, *, purpose: str = "unspecified") -> Dict[str, Any]:
         """获取市场涨跌统计（自动切换数据源）"""
+        cache_key = ("market_stats",)
+        cached = self._market_snapshot_get(cache_key)
+        if cached is not None:
+            logger.debug("[MarketStats] 命中共享缓存 purpose=%s", purpose)
+            return cached
+
         logger.info("[MarketStats] component=market_stats action=start purpose=%s", purpose)
         tickflow_fetcher = self._get_tickflow_fetcher()
         if tickflow_fetcher is not None:
@@ -2939,6 +2960,7 @@ class DataFetcherManager:
                         purpose,
                         elapsed,
                     )
+                    self._market_snapshot_put(cache_key, data)
                     return data
                 logger.info(
                     "[MarketStats] component=market_stats action=provider_empty "
@@ -2971,6 +2993,7 @@ class DataFetcherManager:
                         fetcher.name,
                         elapsed,
                     )
+                    self._market_snapshot_put(cache_key, data)
                     return data
                 logger.info(
                     "[MarketStats] component=market_stats action=provider_empty "
@@ -4114,9 +4137,23 @@ class DataFetcherManager:
 
     def get_sector_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
         """获取板块涨跌榜（自动切换数据源）"""
+        try:
+            normalized_n = int(n)
+        except (TypeError, ValueError):
+            normalized_n = 5
+        if normalized_n <= 0:
+            normalized_n = 5
+
+        cache_key = ("sector_rankings", normalized_n)
+        cached = self._market_snapshot_get(cache_key)
+        if cached is not None:
+            logger.debug("[板块排行] 命中共享缓存 n=%s", normalized_n)
+            return cached[0], cached[1]
+
         # 按需求固定回退顺序：Akshare(EM) -> Akshare(Sina) -> Tushare -> Efinance
-        top, bottom, _, last_error = self._get_sector_rankings_with_meta(n)
+        top, bottom, _, last_error = self._get_sector_rankings_with_meta(normalized_n)
         if top or bottom:
+            self._market_snapshot_put(cache_key, (top, bottom))
             return top, bottom
         logger.warning(f"[板块排行] 所有数据源均失败，最终错误: {last_error}")
         return [], []
@@ -4124,6 +4161,32 @@ class DataFetcherManager:
     @staticmethod
     def _copy_ranking_rows(rows: List[Dict]) -> List[Dict]:
         return [dict(row) if isinstance(row, dict) else row for row in rows or []]
+
+    @classmethod
+    def clear_market_snapshot_cache_for_tests(cls) -> None:
+        with cls._market_snapshot_cache_lock:
+            cls._market_snapshot_cache.clear()
+
+    @classmethod
+    def _market_snapshot_get(cls, key: Any) -> Any:
+        with cls._market_snapshot_cache_lock:
+            entry = cls._market_snapshot_cache.get(key)
+            if not entry:
+                return None
+            expires_at, value = entry
+            if expires_at <= time.monotonic():
+                cls._market_snapshot_cache.pop(key, None)
+                return None
+            return copy.deepcopy(value)
+
+    @classmethod
+    def _market_snapshot_put(cls, key: Any, value: Any) -> None:
+        ttl = float(cls._MARKET_SNAPSHOT_CACHE_TTL_SECONDS or 0)
+        if ttl <= 0 or not value:
+            # 空结果不进缓存：一次抖动不该把后面 60s 的复盘都变成“没数据”。
+            return
+        with cls._market_snapshot_cache_lock:
+            cls._market_snapshot_cache[key] = (time.monotonic() + ttl, copy.deepcopy(value))
 
     @classmethod
     def clear_concept_rankings_cache_for_tests(cls) -> None:

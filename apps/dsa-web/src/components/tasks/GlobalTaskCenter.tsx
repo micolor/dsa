@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { FloatingTaskPanel } from './FloatingTaskPanel';
@@ -14,6 +14,11 @@ import type { TaskInfo } from '../../types/analysis';
 
 /** 与分析任务共享的轮询间隔：补齐在途任务、修剪已完成任务。 */
 const ACTIVE_TASK_POLL_INTERVAL_MS = 30_000;
+/**
+ * 同一次首屏里，SSE 握手回调和挂载 effect 都会触发一次「补齐在途任务」，
+ * 两次请求的 URL 完全一样。用一个很短的合并窗口把它们并掉。
+ */
+const ACTIVE_TASK_REFRESH_COALESCE_MS = 1_000;
 /** 选股任务轮询：页面卸载后仍保持图标进度准确，完成/失败时清除。 */
 const SCREEN_TASK_POLL_INTERVAL_MS = 3_000;
 /**
@@ -40,6 +45,17 @@ export const GlobalTaskCenter: React.FC = () => {
   );
   const activeScreenTask = useScreeningTaskStore((state) => state.activeScreenTask);
   const screenTaskId = activeScreenTask?.taskId ?? null;
+
+  // 首屏合并窗口：SSE onConnected 与挂载 effect 都会补一次在途任务，避免重复请求。
+  const lastActiveTaskRefreshAtRef = useRef(0);
+  const refreshActiveTasks = useCallback(() => {
+    const now = Date.now();
+    if (now - lastActiveTaskRefreshAtRef.current < ACTIVE_TASK_REFRESH_COALESCE_MS) {
+      return;
+    }
+    lastActiveTaskRefreshAtRef.current = now;
+    void useStockPoolStore.getState().refreshActiveTasks();
+  }, []);
 
   // 选股任务轮询：即使选股页已卸载，也保持图标进度准确，并在完成/失败时清除。
   useEffect(() => {
@@ -109,21 +125,21 @@ export const GlobalTaskCenter: React.FC = () => {
     onTaskCompleted: (task) => useStockPoolStore.getState().syncTaskUpdated(task),
     onTaskFailed: (task) => useStockPoolStore.getState().syncTaskFailed(task),
     onConnected: () => {
-      void useStockPoolStore.getState().refreshActiveTasks();
+      refreshActiveTasks();
     },
   });
 
   // 挂载 + 定期 + 页面重新可见时补齐在途任务、修剪已完成任务。
   useEffect(() => {
-    void useStockPoolStore.getState().refreshActiveTasks();
+    refreshActiveTasks();
 
     const intervalId = window.setInterval(() => {
-      void useStockPoolStore.getState().refreshActiveTasks();
+      refreshActiveTasks();
     }, ACTIVE_TASK_POLL_INTERVAL_MS);
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void useStockPoolStore.getState().refreshActiveTasks();
+        refreshActiveTasks();
       }
     };
 
@@ -132,7 +148,7 @@ export const GlobalTaskCenter: React.FC = () => {
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, []);
+  }, [refreshActiveTasks]);
 
   const mergedTasks = useMemo<TaskInfo[]>(() => {
     if (!activeScreenTask) {

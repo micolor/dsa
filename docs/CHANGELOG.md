@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - [修复] 启动前的端口探测与 uvicorn 一致开启 `SO_REUSEADDR`：上一进程被 kill 后若仍有 keep-alive 连接（如 Vite dev 代理），端口会落在 TIME_WAIT，旧探测会误报「端口不可用」，进程退化成只跑定时任务、不监听 HTTP
+- [修复] 实时行情失败时把空数据缓存 20 分钟（`_realtime_cache` 的 1200s TTL 对失败结果同样生效）：一次接口抖动会让后续所有分析都取不到行情。失败改为 30s 负缓存，成功仍保留 20 分钟
+- [改进] 大盘快照（指数 / 涨跌统计 / 板块榜）加 60s 进程内共享缓存：一轮复盘里这几块各要 10~25s，重复触发会整体重拉；空结果不进缓存，避免抖动被放大成「没数据」
+- [改进] akshare 与 pytdx 的关键调用加硬截止时间（`data_provider/call_guard.py`）：`ak.stock_zh_a_spot_em` / `ak.stock_zh_a_hist` / `pytdx.get_security_bars` / `get_security_quotes` 底层没有 timeout 参数，对端挂住会把线程永久阻塞；现在超时（15~25s）即放弃本次结果并告警，不再拖死整轮分析
 - [修复] 大盘复盘可能被单一数据源拖到 30–60 分钟甚至更久：`MarketAnalyzer.get_market_overview` 改为指数/涨跌统计/行业榜/概念榜四块并行拉取，整轮共用一个时间预算（新增 `MARKET_REVIEW_DATA_TIMEOUT_SECONDS`，默认 45s），超时的数据块按缺失降级并写入运行流 `provider_runs`，不再串行阻塞整轮复盘
 - [修复] 大盘复盘把“没取到数据”写成“0 家 / 震荡整理”：`MarketOverview` 新增 `stats_available` 标记，Prompt 对缺失的涨跌统计与板块榜输出“未知/获取失败”而不是 0 值；模板复盘在无指数时不再给出行情结论，改为显式数据缺失横幅
 - [改进] 大盘复盘 payload 新增 `data_quality`（ok/partial/unavailable + 缺失块列表）与 `degraded` 字段，Web 端展示缺失数据块横幅，多市场合并时会汇总各市场的降级状态

@@ -52,6 +52,13 @@ class _DummyTickFlowFetcher:
 
 
 class TestTickFlowMarketReviewFallback(unittest.TestCase):
+    def setUp(self):
+        # 大盘快照缓存是类级共享的，用例之间必须清掉，否则会互相看到对方的结果。
+        DataFetcherManager.clear_market_snapshot_cache_for_tests()
+
+    def tearDown(self):
+        DataFetcherManager.clear_market_snapshot_cache_for_tests()
+
     def test_manager_prefers_tickflow_indices_when_available(self):
         manager = DataFetcherManager.__new__(DataFetcherManager)
         fallback = _DummyFetcher("AkshareFetcher", indices=[{"code": "fallback"}])

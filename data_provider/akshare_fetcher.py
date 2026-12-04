@@ -53,6 +53,7 @@ from .realtime_types import (
     safe_float, safe_int,  # 使用统一的类型转换函数
     EM_VOLUME_LOT_SIZE, em_lots_to_shares,  # 东财成交量「手」→「股」
 )
+from .call_guard import call_with_deadline
 from .us_index_mapping import is_us_index_code, is_us_stock_code
 
 
@@ -84,10 +85,18 @@ USER_AGENTS = [
 # - 批量分析场景：通常 30 只股票在 5 分钟内分析完，20 分钟足够覆盖
 # - 实时性要求：股票分析不需要秒级实时数据，20 分钟延迟可接受
 # - 防封禁：减少 API 调用频率
+_REALTIME_CACHE_TTL_SECONDS = 1200
+# 抓取失败时只留一个很短的负缓存：接口抖动十几秒是常态，用 20 分钟的空数据
+# 把后续所有分析都变成「取不到行情」，比完全不缓存更糟。
+_REALTIME_CACHE_FAILURE_TTL_SECONDS = 30
+# akshare 的底层请求没有 timeout 参数，用硬截止时间兜底（超时即放弃本次结果）。
+_REALTIME_CALL_TIMEOUT_SECONDS = 25.0
+_DAILY_CALL_TIMEOUT_SECONDS = 20.0
+
 _realtime_cache: Dict[str, Any] = {
     'data': None,
     'timestamp': 0,
-    'ttl': 1200  # 20分钟缓存有效期
+    'ttl': _REALTIME_CACHE_TTL_SECONDS,
 }
 
 # ETF 实时行情缓存
@@ -552,13 +561,18 @@ class AkshareFetcher(BaseFetcher):
             import time as _time
             api_start = _time.time()
 
-            df = ak.stock_zh_a_hist(
+            df = call_with_deadline(
+                ak.stock_zh_a_hist,
                 symbol=stock_code,
                 period="daily",
                 start_date=start_date.replace('-', ''),
                 end_date=end_date.replace('-', ''),
-                adjust="qfq"
+                adjust="qfq",
+                timeout_seconds=_DAILY_CALL_TIMEOUT_SECONDS,
+                description="ak.stock_zh_a_hist",
             )
+            if df is None:
+                raise DataFetchError("ak.stock_zh_a_hist 超时未返回")
 
             api_elapsed = _time.time() - api_start
 
@@ -1016,7 +1030,13 @@ class AkshareFetcher(BaseFetcher):
                         import time as _time
                         api_start = _time.time()
 
-                        df = ak.stock_zh_a_spot_em()
+                        df = call_with_deadline(
+                            ak.stock_zh_a_spot_em,
+                            timeout_seconds=_REALTIME_CALL_TIMEOUT_SECONDS,
+                            description="ak.stock_zh_a_spot_em",
+                        )
+                        if df is None:
+                            raise DataFetchError("ak.stock_zh_a_spot_em 超时未返回")
 
                         api_elapsed = _time.time() - api_start
                         logger.info(f"[API返回] ak.stock_zh_a_spot_em 成功: 返回 {len(df)} 只股票, 耗时 {api_elapsed:.2f}s")
@@ -1028,10 +1048,14 @@ class AkshareFetcher(BaseFetcher):
                         time.sleep(min(2 ** attempt, 5))
 
                 # 更新缓存：成功缓存数据；失败也缓存空数据，避免同一轮任务对同一接口反复请求
-                if df is None:
+                if df is None or df.empty:
                     logger.info(f"[API错误] ak.stock_zh_a_spot_em 最终失败: {last_error}")
                     circuit_breaker.record_failure(source_key, str(last_error))
                     df = pd.DataFrame()
+                    # 失败只做 30s 负缓存，避免一次抖动把行情空掉 20 分钟。
+                    _realtime_cache['ttl'] = _REALTIME_CACHE_FAILURE_TTL_SECONDS
+                else:
+                    _realtime_cache['ttl'] = _REALTIME_CACHE_TTL_SECONDS
                 _realtime_cache['data'] = df
                 _realtime_cache['timestamp'] = current_time
                 logger.info(f"[缓存更新] A股实时行情(东财) 缓存已刷新，TTL={_realtime_cache['ttl']}s")
@@ -1885,7 +1909,11 @@ class AkshareFetcher(BaseFetcher):
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
                 "api=ak.stock_zh_a_spot_em action=request_start"
             )
-            df = ak.stock_zh_a_spot_em()
+            df = call_with_deadline(
+                ak.stock_zh_a_spot_em,
+                timeout_seconds=_REALTIME_CALL_TIMEOUT_SECONDS,
+                description="ak.stock_zh_a_spot_em(market_stats)",
+            )
             elapsed = time.monotonic() - started_at
             logger.info(
                 "[MarketStats] component=market_stats provider=AkshareFetcher "
