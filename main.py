@@ -1133,6 +1133,10 @@ def start_api_server(host: str, port: int, config: Config) -> None:
 
     probe = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
+        # 与 uvicorn 保持一致：它监听时带 SO_REUSEADDR，探测也必须带。否则上一进程被
+        # kill 时若还有 keep-alive 连接（如 Vite dev 代理），端口落在 TIME_WAIT，不带
+        # SO_REUSEADDR 的探测会误报“端口不可用”，进程退化成只跑定时任务、不监听 HTTP。
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind((host, port))
     except OSError as exc:
         raise RuntimeError(f"FastAPI port is not available: {host}:{port}") from exc

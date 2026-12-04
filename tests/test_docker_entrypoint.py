@@ -29,7 +29,9 @@ def test_dockerfile_bundles_builtin_screening_engine() -> None:
     requirements = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
 
     assert "screening.git" not in requirements.lower()
-    assert "pip install -r requirements.txt" in dockerfile
+    # Dockerfile 在 pip install 与 -r 之间可能带 --retries/--timeout 等加固参数，
+    # 断言只约束「从 requirements.txt 安装」这一契约，别绑死具体 flag。
+    assert re.search(r"pip install [^\n]*-r requirements\.txt", dockerfile)
     assert "--mount=type=cache,target=/root/.cache/pip" in dockerfile
     assert "import src.services.screening.pipeline" in dockerfile
 

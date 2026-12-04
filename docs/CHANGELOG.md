@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 启动前的端口探测与 uvicorn 一致开启 `SO_REUSEADDR`：上一进程被 kill 后若仍有 keep-alive 连接（如 Vite dev 代理），端口会落在 TIME_WAIT，旧探测会误报「端口不可用」，进程退化成只跑定时任务、不监听 HTTP
 - [修复] 大盘复盘可能被单一数据源拖到 30–60 分钟甚至更久：`MarketAnalyzer.get_market_overview` 改为指数/涨跌统计/行业榜/概念榜四块并行拉取，整轮共用一个时间预算（新增 `MARKET_REVIEW_DATA_TIMEOUT_SECONDS`，默认 45s），超时的数据块按缺失降级并写入运行流 `provider_runs`，不再串行阻塞整轮复盘
 - [修复] 大盘复盘把“没取到数据”写成“0 家 / 震荡整理”：`MarketOverview` 新增 `stats_available` 标记，Prompt 对缺失的涨跌统计与板块榜输出“未知/获取失败”而不是 0 值；模板复盘在无指数时不再给出行情结论，改为显式数据缺失横幅
 - [改进] 大盘复盘 payload 新增 `data_quality`（ok/partial/unavailable + 缺失块列表）与 `degraded` 字段，Web 端展示缺失数据块横幅，多市场合并时会汇总各市场的降级状态
