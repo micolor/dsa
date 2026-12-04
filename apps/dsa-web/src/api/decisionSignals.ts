@@ -397,6 +397,30 @@ export const decisionSignalsApi = {
     return toDecisionSignalListResponse(response.data);
   },
 
+  /**
+   * Batch form of {@link getLatest}: one request for many holdings.
+   *
+   * The portfolio page used to issue one `/latest/{code}` request per position, so
+   * a 20-holding account made 20 round-trips. The backend groups by stock code and
+   * returns each stock's newest active signals, which is what that loop computed.
+   */
+  async getLatestBatch(
+    stockCodes: string[],
+    params: DecisionSignalLatestParams = {},
+  ): Promise<DecisionSignalListResponse> {
+    const codes = Array.from(
+      new Set(stockCodes.map((code) => String(code || '').trim()).filter(Boolean)),
+    );
+    if (codes.length === 0) {
+      return { items: [], total: 0, page: 1, pageSize: params.limit ?? 1 };
+    }
+    const response = await apiClient.get<Record<string, unknown>>(
+      '/api/v1/decision-signals/latest',
+      { params: { ...toLatestParams(params), stock_codes: codes.join(',') } },
+    );
+    return toDecisionSignalListResponse(response.data);
+  },
+
   async reassess(payload: DecisionSignalReassessRequest): Promise<DecisionSignalReassessResponse> {
     const response = await apiClient.post<Record<string, unknown>>(
       '/api/v1/decision-signals/reassess',

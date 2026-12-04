@@ -31,6 +31,7 @@ const {
   analyzePosition,
   listDecisionSignals,
   getLatestDecisionSignals,
+  getLatestDecisionSignalsBatch,
   getQuote,
   listFundNavReviews,
   getFundNavReviewStats,
@@ -56,6 +57,7 @@ const {
   analyzePosition: vi.fn(),
   listDecisionSignals: vi.fn(),
   getLatestDecisionSignals: vi.fn(),
+  getLatestDecisionSignalsBatch: vi.fn(),
   getQuote: vi.fn(),
   listFundNavReviews: vi.fn(),
   getFundNavReviewStats: vi.fn(),
@@ -65,6 +67,7 @@ vi.mock('../../api/decisionSignals', () => ({
   decisionSignalsApi: {
     list: listDecisionSignals,
     getLatest: getLatestDecisionSignals,
+    getLatestBatch: getLatestDecisionSignalsBatch,
   },
 }));
 
@@ -342,7 +345,7 @@ async function waitForInitialLoad() {
   await waitFor(() => expect(getAccounts).toHaveBeenCalledTimes(1));
   await waitFor(() => expect(getSnapshot).toHaveBeenCalledTimes(1));
   await waitFor(() => expect(getRisk).toHaveBeenCalledTimes(1));
-  await waitFor(() => expect(listTrades).toHaveBeenCalledTimes(1));
+  // 事件流水改成弹窗内懒加载后，首屏不再请求；需要断言的测试自己打开弹窗再等。
 }
 
 /**
@@ -449,6 +452,7 @@ describe('PortfolioPage FX refresh', () => {
       analysisPhase: 'auto',
     });
     getLatestDecisionSignals.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 1 });
+    getLatestDecisionSignalsBatch.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 1 });
     listFundNavReviews.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 10 });
     getFundNavReviewStats.mockResolvedValue({
       engineVersion: 'fund-nav-v1',
@@ -470,22 +474,22 @@ describe('PortfolioPage FX refresh', () => {
     window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
     render(
       <UiLanguageProvider>
-        <PortfolioPage />
+        <PortfolioPage realtimeRefresh={false} />
       </UiLanguageProvider>,
     );
   }
 
   it('uses fast portfolio valuation for page snapshot and risk loads', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
-    expect(getSnapshot).toHaveBeenCalledWith({ accountId: undefined, costMethod: 'fifo', includeRealtime: true });
-    expect(getRisk).toHaveBeenCalledWith({ accountId: undefined, costMethod: 'fifo', includeRealtime: true });
+    expect(getSnapshot).toHaveBeenCalledWith({ accountId: undefined, costMethod: 'fifo', includeRealtime: false });
+    expect(getRisk).toHaveBeenCalledWith({ accountId: undefined, costMethod: 'fifo', includeRealtime: false });
   });
 
   it('renders stale FX status with a manual refresh button', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -494,7 +498,7 @@ describe('PortfolioPage FX refresh', () => {
   });
 
   it('mounts the fund NAV review panel collapsed without loading it', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -510,7 +514,7 @@ describe('PortfolioPage FX refresh', () => {
       limitations: ['realtime_quote_best_effort', 'fx_and_cost_basis_partial'],
     }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -557,7 +561,7 @@ describe('PortfolioPage FX refresh', () => {
       },
     }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -610,7 +614,7 @@ describe('PortfolioPage FX refresh', () => {
       },
     }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -629,7 +633,7 @@ describe('PortfolioPage FX refresh', () => {
       },
     }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -642,7 +646,7 @@ describe('PortfolioPage FX refresh', () => {
     // 行业与个股集中度都为空时，不应误用「当前展示个股集中度」降级标题，改为「暂无集中度数据」。
     getRisk.mockResolvedValueOnce(makeRisk());
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -656,14 +660,14 @@ describe('PortfolioPage FX refresh', () => {
       .mockResolvedValueOnce(makeSnapshot({ accountId: 1, fxStale: true }))
       .mockResolvedValueOnce(makeSnapshot({ accountId: 1, fxStale: false }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
 
     await waitFor(() => {
-      expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true });
+      expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false });
     });
 
     const snapshotCallsBeforeRefresh = getSnapshot.mock.calls.length;
@@ -694,7 +698,7 @@ describe('PortfolioPage FX refresh', () => {
       errorCount: 0,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -715,7 +719,7 @@ describe('PortfolioPage FX refresh', () => {
       errorCount: 0,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -730,7 +734,7 @@ describe('PortfolioPage FX refresh', () => {
       { symbol: 'AAPL', market: 'us', currency: 'USD', quantity: 5, avgCost: 100, totalCost: 500, lastPrice: 0, marketValueBase: 0, unrealizedPnlBase: 0, unrealizedPnlPct: null, valuationCurrency: 'USD', priceSource: 'missing', priceDate: null, priceStale: true, priceAvailable: false },
     ] }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -763,23 +767,25 @@ describe('PortfolioPage FX refresh', () => {
       riskSummary: '分页后的风险摘要',
       watchConditions: '分页后的观察条件',
     });
-    getLatestDecisionSignals.mockResolvedValueOnce({ items: [latestSignal], total: 1, page: 1, pageSize: 1 });
+    getLatestDecisionSignalsBatch.mockResolvedValueOnce({ items: [latestSignal], total: 1, page: 1, pageSize: 1 });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     expect(await screen.findByText('600519')).toBeInTheDocument();
     await expectSignalAdvice('600519', /分页后的风险摘要/);
-    expect(decisionSignalsApi.getLatest).toHaveBeenCalledWith('600519', {
+    // 批量接口：一次请求带全部代码，不再逐只打 /latest/{code}
+    expect(decisionSignalsApi.getLatestBatch).toHaveBeenCalledWith(['600519'], {
       market: 'cn',
       limit: 1,
     });
+    expect(decisionSignalsApi.getLatest).not.toHaveBeenCalled();
     expect(decisionSignalsApi.list).not.toHaveBeenCalled();
   });
 
   it('refreshes holding signals when manually refreshing unchanged portfolio data', async () => {
     const position = { symbol: '600519', market: 'cn', currency: 'CNY', quantity: 1, avgCost: 1500, totalCost: 1500, lastPrice: 1600, marketValueBase: 1600, unrealizedPnlBase: 100, unrealizedPnlPct: 6.67, valuationCurrency: 'CNY', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true };
     getSnapshot.mockResolvedValue(makeSnapshot({ positions: [position] }));
-    getLatestDecisionSignals
+    getLatestDecisionSignalsBatch
       .mockResolvedValueOnce({
         items: [makeDecisionSignal({ stockCode: '600519', riskSummary: '旧 AI 风险' })],
         total: 1,
@@ -793,13 +799,13 @@ describe('PortfolioPage FX refresh', () => {
         pageSize: 1,
       });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await expectSignalAdvice('600519', /旧 AI 风险/);
     fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
 
     await expectSignalAdvice('600519', /新 AI 风险/);
-    await waitFor(() => expect(getLatestDecisionSignals).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getLatestDecisionSignalsBatch).toHaveBeenCalledTimes(2));
     // 刷新后 Tooltip 承载最新建议，旧风险摘要不应再出现
     const refreshedTooltip = await revealSignalAdvice('600519');
     expect(refreshedTooltip).not.toHaveTextContent(/旧 AI 风险/);
@@ -819,26 +825,26 @@ describe('PortfolioPage FX refresh', () => {
         ],
       }))
       .mockReturnValueOnce(accountTwoSnapshot.promise);
-    getLatestDecisionSignals.mockResolvedValue({
+    getLatestDecisionSignalsBatch.mockResolvedValue({
       items: [makeDecisionSignal({ stockCode: '600519', riskSummary: '账号信号' })],
       total: 1,
       page: 1,
       pageSize: 1,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await expectSignalAdvice('600519', /账号信号/);
-    const signalCallsBeforeSwitch = getLatestDecisionSignals.mock.calls.length;
+    const signalCallsBeforeSwitch = getLatestDecisionSignalsBatch.mock.calls.length;
 
     await changeSelect(0, 'Alt (#2)');
 
     await waitFor(() => {
-      expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 2, costMethod: 'fifo', includeRealtime: true });
+      expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 2, costMethod: 'fifo', includeRealtime: false });
     });
     // 切换到尚未加载的账户后，信号区应清空，不应有展开的 Tooltip
     expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
-    expect(getLatestDecisionSignals).toHaveBeenCalledTimes(signalCallsBeforeSwitch);
+    expect(getLatestDecisionSignalsBatch).toHaveBeenCalledTimes(signalCallsBeforeSwitch);
 
     await act(async () => {
       accountTwoSnapshot.resolve(makeSnapshot({
@@ -851,7 +857,7 @@ describe('PortfolioPage FX refresh', () => {
     });
 
     await waitFor(() => {
-      expect(getLatestDecisionSignals).toHaveBeenLastCalledWith('600519', {
+      expect(getLatestDecisionSignalsBatch).toHaveBeenLastCalledWith(['600519'], {
         market: 'cn',
         limit: 1,
       });
@@ -882,7 +888,7 @@ describe('PortfolioPage FX refresh', () => {
       page: number;
       pageSize: number;
     }>();
-    getLatestDecisionSignals
+    getLatestDecisionSignalsBatch
       .mockReturnValueOnce(oldSignals.promise)
       .mockResolvedValueOnce({
         items: [makeDecisionSignal({ stockCode: '600519', riskSummary: '新账号信号' })],
@@ -891,7 +897,7 @@ describe('PortfolioPage FX refresh', () => {
         pageSize: 1,
       });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     expect(await screen.findByText('600519')).toBeInTheDocument();
 
@@ -922,8 +928,9 @@ describe('PortfolioPage FX refresh', () => {
       { symbol: '00700.HK', market: 'hk', currency: 'HKD', quantity: 10, avgCost: 400, totalCost: 4000, lastPrice: 420, marketValueBase: 4200, unrealizedPnlBase: 200, unrealizedPnlPct: 5, valuationCurrency: 'HKD', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
       { symbol: 'AAPL', market: 'us', currency: 'USD', quantity: 2, avgCost: 180, totalCost: 360, lastPrice: 190, marketValueBase: 380, unrealizedPnlBase: 20, unrealizedPnlPct: 5.56, valuationCurrency: 'USD', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
     ] }));
-    getLatestDecisionSignals.mockImplementation(async (stockCode: string) => {
-      if (stockCode.includes('600519')) {
+    getLatestDecisionSignalsBatch.mockImplementation(async (stockCodes: string[]) => {
+      const joined = stockCodes.join(',');
+      if (joined.includes('600519')) {
         return {
           items: [makeDecisionSignal({ id: 1, stockCode: '600519', market: 'cn', riskSummary: 'A 股风险' })],
           total: 1,
@@ -931,7 +938,7 @@ describe('PortfolioPage FX refresh', () => {
           pageSize: 1,
         };
       }
-      if (stockCode.includes('00700')) {
+      if (joined.includes('00700')) {
         return {
           items: [makeDecisionSignal({ id: 2, stockCode: 'HK00700', market: 'hk', riskSummary: '港股风险', watchConditions: '观察回购' })],
           total: 1,
@@ -942,16 +949,17 @@ describe('PortfolioPage FX refresh', () => {
       return { items: [], total: 0, page: 1, pageSize: 1 };
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     // 同一信号经股票代码等价匹配挂在 600519 与 SH600519 两行上，各自悬停应均能揭示 A 股风险
     await expectSignalAdvice('600519', /A 股风险/);
     await expectSignalAdvice('SH600519', /A 股风险/);
     await expectSignalAdvice('00700.HK', /港股风险/);
-    const latestLookupSymbols = getLatestDecisionSignals.mock.calls.map(([stockCode]) => String(stockCode));
-    expect(latestLookupSymbols.filter((stockCode) => stockCode.includes('600519'))).toEqual(['600519']);
-    expect(getLatestDecisionSignals).toHaveBeenCalledTimes(3);
-    expect(getLatestDecisionSignals).toHaveBeenCalledWith('00700.HK', {
+    // 按 market 分组后最多 3 次批量请求（cn / hk / us），同一只股票只出现一次
+    const batchCallCodes = getLatestDecisionSignalsBatch.mock.calls.map(([codes]) => codes as string[]);
+    expect(batchCallCodes).toHaveLength(3);
+    expect(batchCallCodes.filter((codes) => codes.join(',') === '600519')).toHaveLength(1);
+    expect(getLatestDecisionSignalsBatch).toHaveBeenCalledWith(['00700.HK'], {
       market: 'hk',
       limit: 1,
     });
@@ -965,16 +973,19 @@ describe('PortfolioPage FX refresh', () => {
       { symbol: '600519', market: 'cn', currency: 'CNY', quantity: 1, avgCost: 1500, totalCost: 1500, lastPrice: 1600, marketValueBase: 1600, unrealizedPnlBase: 100, unrealizedPnlPct: 6.67, valuationCurrency: 'CNY', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
       { symbol: 'AAPL', market: 'us', currency: 'USD', quantity: 2, avgCost: 180, totalCost: 360, lastPrice: 190, marketValueBase: 380, unrealizedPnlBase: 20, unrealizedPnlPct: 5.56, valuationCurrency: 'USD', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
     ] }));
-    getLatestDecisionSignals
-      .mockResolvedValueOnce({
+    getLatestDecisionSignalsBatch.mockImplementation(async (_codes: string[], params: { market?: string }) => {
+      if (params?.market === 'us') {
+        throw new Error('latest AAPL failed');
+      }
+      return {
         items: [makeDecisionSignal({ stockCode: '600519', riskSummary: '已加载风险' })],
         total: 1,
         page: 1,
         pageSize: 1,
-      })
-      .mockRejectedValueOnce(new Error('latest AAPL failed'));
+      };
+    });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await expectSignalAdvice('600519', /已加载风险/);
     expect(await screen.findByText('AI 建议降级')).toBeInTheDocument();
@@ -986,23 +997,27 @@ describe('PortfolioPage FX refresh', () => {
       { symbol: '600519', market: 'cn', currency: 'CNY', quantity: 1, avgCost: 1500, totalCost: 1500, lastPrice: 1600, marketValueBase: 1600, unrealizedPnlBase: 100, unrealizedPnlPct: 6.67, valuationCurrency: 'CNY', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
       { symbol: '600519', market: 'cn', currency: 'CNY', quantity: 2, avgCost: 1500, totalCost: 3000, lastPrice: 1600, marketValueBase: 3200, unrealizedPnlBase: 200, unrealizedPnlPct: 6.67, valuationCurrency: 'CNY', priceSource: 'history_close', priceDate: '2026-06-17', priceStale: false, priceAvailable: true },
     ] }));
-    getLatestDecisionSignals.mockResolvedValueOnce({
+    getLatestDecisionSignalsBatch.mockResolvedValueOnce({
       items: [makeDecisionSignal({ stockCode: '600519', riskSummary: '唯一 latest 风险' })],
       total: 1,
       page: 1,
       pageSize: 1,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     // 单条 latest 信号经代码等价匹配挂在两行 600519 上，各自悬停均应能揭示
     await expectSignalAdvice('600519', /唯一 latest 风险/, 0);
     await expectSignalAdvice('600519', /唯一 latest 风险/, 1);
-    expect(getLatestDecisionSignals).toHaveBeenCalledTimes(1);
+    expect(getLatestDecisionSignalsBatch).toHaveBeenCalledTimes(1);
+    expect(getLatestDecisionSignalsBatch).toHaveBeenCalledWith(['600519'], {
+      market: 'cn',
+      limit: 1,
+    });
     expect(decisionSignalsApi.list).not.toHaveBeenCalled();
   });
 
-  it('limits concurrent latest lookups for large portfolios', async () => {
+  it('sends one batch request per market instead of one request per holding', async () => {
     const positions = Array.from({ length: 10 }, (_, index) => makePosition({
       symbol: `AAPL${index}`,
       market: 'us',
@@ -1011,22 +1026,16 @@ describe('PortfolioPage FX refresh', () => {
       marketValueBase: 120 + index,
     }));
     getSnapshot.mockResolvedValueOnce(makeSnapshot({ positions }));
-    let inFlight = 0;
-    let maxInFlight = 0;
-    getLatestDecisionSignals.mockImplementation(async () => {
-      inFlight += 1;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      inFlight -= 1;
-      return { items: [], total: 0, page: 1, pageSize: 1 };
-    });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     expect(await screen.findByText('AAPL0')).toBeInTheDocument();
-    await waitFor(() => expect(getLatestDecisionSignals).toHaveBeenCalledTimes(10));
-    await waitFor(() => expect(inFlight).toBe(0));
-    expect(maxInFlight).toBeLessThanOrEqual(6);
+    // 10 只美股持仓 = 1 次批量请求（旧实现是 10 次 /latest/{code}）
+    await waitFor(() => expect(getLatestDecisionSignalsBatch).toHaveBeenCalledTimes(1));
+    const [codes] = getLatestDecisionSignalsBatch.mock.calls[0];
+    expect(codes).toHaveLength(10);
+    expect(new Set(codes)).toEqual(new Set(positions.map((position) => position.symbol)));
+    expect(getLatestDecisionSignals).not.toHaveBeenCalled();
   });
 
   it('submits manual analysis for a held position without exposing portfolio details in the UI call', async () => {
@@ -1034,7 +1043,7 @@ describe('PortfolioPage FX refresh', () => {
       { symbol: 'HK00700', market: 'hk', currency: 'HKD', quantity: 10, avgCost: 400, totalCost: 4000, lastPrice: 420, marketValueBase: 4200, unrealizedPnlBase: 200, unrealizedPnlPct: 5, valuationCurrency: 'HKD', priceSource: 'history_close', priceDate: '2026-03-18', priceStale: true, priceAvailable: true },
     ] }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1059,7 +1068,7 @@ describe('PortfolioPage FX refresh', () => {
     ] }));
     analyzePosition.mockImplementation(() => new Promise(() => {}));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1090,7 +1099,7 @@ describe('PortfolioPage FX refresh', () => {
       errorCount: 0,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1110,7 +1119,7 @@ describe('PortfolioPage FX refresh', () => {
       errorCount: 0,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1129,7 +1138,7 @@ describe('PortfolioPage FX refresh', () => {
       errorCount: 1,
     });
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1157,7 +1166,7 @@ describe('PortfolioPage FX refresh', () => {
       ),
     );
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1181,7 +1190,7 @@ describe('PortfolioPage FX refresh', () => {
         ),
       );
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1212,18 +1221,18 @@ describe('PortfolioPage FX refresh', () => {
     }>();
     refreshFx.mockImplementationOnce(() => pendingRefresh.promise);
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
 
     fireEvent.click(screen.getByRole('button', { name: '刷新汇率' }));
     expect(await screen.findByRole('button', { name: '刷新中...' })).toBeDisabled();
 
     await changeSelect(0, 'Alt (#2)');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 2, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 2, costMethod: 'fifo', includeRealtime: false }));
     await waitFor(() => expect(screen.getByRole('button', { name: '刷新汇率' })).not.toBeDisabled());
 
     const snapshotCallsAfterSwitch = getSnapshot.mock.calls.length;
@@ -1257,7 +1266,7 @@ describe('PortfolioPage FX refresh', () => {
     }>();
     refreshFx.mockImplementationOnce(() => pendingRefresh.promise);
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
@@ -1265,7 +1274,7 @@ describe('PortfolioPage FX refresh', () => {
     expect(await screen.findByRole('button', { name: '刷新中...' })).toBeDisabled();
 
     await changeSelect(1, '均价成本（AVG）');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: undefined, costMethod: 'avg', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: undefined, costMethod: 'avg', includeRealtime: false }));
     await waitFor(() => expect(screen.getByRole('button', { name: '刷新汇率' })).not.toBeDisabled());
 
     const snapshotCallsAfterSwitch = getSnapshot.mock.calls.length;
@@ -1293,13 +1302,13 @@ describe('PortfolioPage FX refresh', () => {
       .mockResolvedValueOnce(makeAccounts([{ id: 1, name: 'Main' }, { id: 2, name: 'Alt' }]))
       .mockResolvedValueOnce(makeAccounts([{ id: 2, name: 'Alt' }]));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
 
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
 
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
     fireEvent.click(screen.getByRole('button', { name: '删除账户' }));
 
     const dialog = await screen.findByText('删除持仓账户');
@@ -1315,11 +1324,11 @@ describe('PortfolioPage FX refresh', () => {
   });
 
   it('录入交易时选中股票自动带出代码与当前价格作为默认', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
 
     fireEvent.click(screen.getByRole('button', { name: '录入交易' }));
     await screen.findByRole('dialog', { name: '录入交易' });
@@ -1337,11 +1346,11 @@ describe('PortfolioPage FX refresh', () => {
 
   it('选中股票但行情获取失败时保留空价格，不阻塞录入', async () => {
     getQuote.mockRejectedValueOnce(new Error('network'));
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
 
     fireEvent.click(screen.getByRole('button', { name: '录入交易' }));
     await screen.findByRole('dialog', { name: '录入交易' });
@@ -1356,11 +1365,11 @@ describe('PortfolioPage FX refresh', () => {
   });
 
   it('录入交易时在已填表单里按回车可直接提交（不再被选股吞掉）', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
 
     fireEvent.click(screen.getByRole('button', { name: '录入交易' }));
     const dialog = await screen.findByRole('dialog', { name: '录入交易' });
@@ -1383,11 +1392,11 @@ describe('PortfolioPage FX refresh', () => {
     // 所以双击（或在选股输入框里连按回车）会把同一笔交易发两次。
     createTrade.mockImplementation(() => new Promise(() => {}));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
-    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: true }));
+    await waitFor(() => expect(getSnapshot).toHaveBeenLastCalledWith({ accountId: 1, costMethod: 'fifo', includeRealtime: false }));
 
     fireEvent.click(screen.getByRole('button', { name: '录入交易' }));
     const dialog = await screen.findByRole('dialog', { name: '录入交易' });
@@ -1410,7 +1419,7 @@ describe('PortfolioPage FX refresh', () => {
    * 想收起日历。与决策信号页详情抽屉、首页窄屏历史抽屉同一类问题。
    */
   it('keeps the trade dialog open when Escape closes the date picker above it', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
@@ -1432,7 +1441,7 @@ describe('PortfolioPage FX refresh', () => {
    * 监听 Esc，弹窗那份注册更早，一次 Esc 会把下拉和整个表单一起关掉。
    */
   it('keeps the trade dialog open when Escape closes the direction dropdown above it', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
@@ -1455,7 +1464,7 @@ describe('PortfolioPage FX refresh', () => {
    * 想从下拉里退出来，却连刚翻到那个月的日历也没了。
    */
   it('peels three stacked layers one Escape at a time from the top', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
@@ -1485,7 +1494,7 @@ describe('PortfolioPage FX refresh', () => {
    * 键盘上 Shift+Tab 同样能回到日历触发按钮），这次该让位的是下拉，而关掉的只能是日历。
    */
   it('keeps the direction dropdown open when Escape closes the date picker above it', async () => {
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     await changeSelect(0, 'Main (#1)');
@@ -1507,7 +1516,7 @@ describe('PortfolioPage FX refresh', () => {
   it('点击持仓行可在事件记录聚焦该股票的交易事件', async () => {
     getSnapshot.mockResolvedValueOnce(makeSnapshot({ fxStale: true, positions: [makePosition({ symbol: 'HK00700' })] }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     fireEvent.click(screen.getByText('HK00700').closest('tr') as HTMLTableRowElement);
@@ -1523,7 +1532,7 @@ describe('PortfolioPage FX refresh', () => {
   it('清空持仓行聚焦后的股票筛选可恢复全部事件', async () => {
     getSnapshot.mockResolvedValueOnce(makeSnapshot({ fxStale: true, positions: [makePosition({ symbol: 'HK00700' })] }));
 
-    render(<PortfolioPage />);
+    render(<PortfolioPage realtimeRefresh={false} />);
     await waitForInitialLoad();
 
     fireEvent.click(screen.getByText('HK00700').closest('tr') as HTMLTableRowElement);
@@ -1537,5 +1546,115 @@ describe('PortfolioPage FX refresh', () => {
     await waitFor(() => expect(listTrades).toHaveBeenCalledTimes(callsAfterFocus + 1));
     expect(listTrades).toHaveBeenLastCalledWith(expect.objectContaining({ symbol: undefined }));
     expect(screen.getByLabelText('股票代码筛选')).toHaveValue('');
+  });
+
+  it('defers the event ledger request until the events dialog opens', async () => {
+    render(<PortfolioPage realtimeRefresh={false} />);
+    await waitForInitialLoad();
+
+    // 首屏不再预取事件流水（它只在「事件记录」弹窗里可见）
+    expect(listTrades).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '事件记录' }));
+    await screen.findByRole('dialog', { name: '事件记录' });
+
+    await waitFor(() => expect(listTrades).toHaveBeenCalledTimes(1));
+  });
+
+  it('renders from local closes first, then upgrades to realtime quotes', async () => {
+    const realtimeSnapshot = makeSnapshot({
+      positions: [makePosition({ symbol: '600519', lastPrice: 1650, marketValueBase: 1650 })],
+    });
+    getSnapshot
+      .mockResolvedValueOnce(makeSnapshot({
+        positions: [makePosition({ symbol: '600519', lastPrice: 1600, marketValueBase: 1600 })],
+      }))
+      .mockResolvedValueOnce(realtimeSnapshot);
+    getRisk.mockResolvedValue(makeRisk());
+
+    render(<PortfolioPage />);
+
+    // 第一段：不碰外部行情源（include_realtime=false）先出列表
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalledWith({
+      accountId: undefined,
+      costMethod: 'fifo',
+      includeRealtime: false,
+    }));
+    expect(await screen.findByText('600519')).toBeInTheDocument();
+
+    // 第二段：带着实时行情再拉一次，价格被覆盖
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalledWith({
+      accountId: undefined,
+      costMethod: 'fifo',
+      includeRealtime: true,
+    }));
+    await waitFor(() => expect(getRisk).toHaveBeenCalledTimes(2));
+    // 现价用 formatPositionPrice 渲染（去尾零，所以 1650 显示为 1650）
+    await waitFor(() => expect(screen.getByText('1650')).toBeInTheDocument());
+  });
+
+  it('does not re-query holding signals just because the realtime phase replaced prices', async () => {
+    getSnapshot
+      .mockResolvedValueOnce(makeSnapshot({
+        positions: [makePosition({ symbol: '600519', lastPrice: 1600, marketValueBase: 1600 })],
+      }))
+      .mockResolvedValueOnce(makeSnapshot({
+        positions: [makePosition({ symbol: '600519', lastPrice: 1601, marketValueBase: 1601 })],
+      }));
+
+    render(<PortfolioPage />);
+
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(decisionSignalsApi.getLatestBatch).toHaveBeenCalled());
+    // 同一批代码只查一次：实时价覆盖快照不应触发第二次批量查询
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(getLatestDecisionSignalsBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders the holdings list without waiting for the slow risk panel', async () => {
+    const slowRisk = deferredPromise<ReturnType<typeof makeRisk>>();
+    getSnapshot.mockResolvedValueOnce(makeSnapshot({
+      positions: [makePosition({ symbol: '600519', lastPrice: 1600, marketValueBase: 1600 })],
+    }));
+    getRisk.mockReturnValueOnce(slowRisk.promise);
+
+    render(<PortfolioPage realtimeRefresh={false} />);
+
+    // 风险接口还挂着，持仓列表已经可读
+    expect(await screen.findByText('600519')).toBeInTheDocument();
+    expect(getSnapshot).toHaveBeenCalledTimes(1);
+    expect(getRisk).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the fallback prices when the realtime upgrade fails', async () => {
+    getSnapshot
+      .mockResolvedValueOnce(makeSnapshot({
+        positions: [makePosition({ symbol: '600519', lastPrice: 1600, marketValueBase: 1600 })],
+      }))
+      .mockRejectedValueOnce(new Error('realtime quote source down'));
+
+    render(<PortfolioPage />);
+
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalledTimes(2));
+    // 实时行情失败只影响价格新鲜度：列表与收盘价继续展示，不落回错误态
+    expect(screen.getByText('600519')).toBeInTheDocument();
+    expect(screen.getAllByText('1600').length).toBeGreaterThan(0);
+    expect(screen.queryByText(/实时行情/)).not.toBeInTheDocument();
+  });
+
+  it('does not keep the page in a loading state while realtime quotes are slow', async () => {
+    const hangingRealtime = deferredPromise<ReturnType<typeof makeSnapshot>>();
+    getSnapshot
+      .mockResolvedValueOnce(makeSnapshot({
+        positions: [makePosition({ symbol: '600519', lastPrice: 1600, marketValueBase: 1600 })],
+      }))
+      .mockReturnValueOnce(hangingRealtime.promise);
+
+    render(<PortfolioPage />);
+
+    // 实时行情还没回来，列表已经渲染出来且 loading 占位已消失
+    expect(await screen.findByText('600519')).toBeInTheDocument();
+    expect(screen.queryByText(/正在获取实时行情/)).toBeInTheDocument();
+    expect(screen.queryByRole('status')).toBeInTheDocument();
   });
 });

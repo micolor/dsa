@@ -219,6 +219,36 @@ class DecisionSignalRepository:
             ).scalars().all()
             return list(rows), int(total)
 
+    def list_active_for_codes(
+        self,
+        *,
+        stock_codes: List[str],
+        market: Optional[str] = None,
+        max_rows: int = 2000,
+    ) -> List[DecisionSignalRecord]:
+        """Return every active signal for the given codes (newest first).
+
+        供「一次查询多只持仓的最新信号」使用：``get_latest_active`` 的 limit 是全局
+        截断，批量场景会把部分股票的结果挤掉，所以这里取全量后在服务层按代码分组。
+        """
+        if not stock_codes:
+            return []
+        self.expire_due_signals()
+        conditions = [
+            DecisionSignalRecord.status == "active",
+            DecisionSignalRecord.stock_code.in_(stock_codes),
+        ]
+        if market:
+            conditions.append(DecisionSignalRecord.market == market)
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(DecisionSignalRecord)
+                .where(and_(*conditions))
+                .order_by(desc(DecisionSignalRecord.created_at), desc(DecisionSignalRecord.id))
+                .limit(max(1, min(int(max_rows), 5000)))
+            ).scalars().all()
+            return list(rows)
+
     def get_latest_active(
         self,
         *,

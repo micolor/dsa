@@ -232,7 +232,8 @@ export default defineConfig({
     port: 5173,       // 默认端口
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8000',
+        // 默认代理到本地后端 8000；后端换了端口时用 DSA_API_PROXY 覆盖，避免改配置。
+        target: process.env.DSA_API_PROXY || 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
     },

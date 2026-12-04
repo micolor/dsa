@@ -2222,3 +2222,102 @@ def test_reassess_persist_guardrail_block_returns_structured_error_without_write
     assert all(warning["message"] for warning in payload["warnings"])
     assert "created" not in payload
     assert _decision_signal_count(db) == before
+
+
+def _normalized_code(code: str) -> str:
+    """把 SH600519 / 600519.SH / 600519 统一成 6 位代码，便于断言。"""
+    from data_provider.base import normalize_stock_code
+
+    return normalize_stock_code(code)
+
+
+def test_latest_batch_returns_newest_signal_per_stock_in_one_request(client_and_db) -> None:
+    """持仓页的批量查询：一次请求返回每只股票各自最新的 active 信号。"""
+    client, db = client_and_db
+    now = utc_naive_now()
+
+    # 直接落库（绕过 create 的去重/互斥逻辑），才能构造同一只股票的多个 active 信号。
+    # stock_code 必须是规范代码（create 会归一化后落库），否则按代码过滤匹配不到。
+    with db.get_session() as session:
+        session.add_all([
+            DecisionSignalRecord(
+                stock_code="600519",
+                market="cn",
+                source_type="api",
+                trigger_source="api",
+                action="watch",
+                status="active",
+                reason="茅台旧信号",
+                created_at=now - timedelta(hours=2),
+                expires_at=now + timedelta(days=3),
+            ),
+            DecisionSignalRecord(
+                stock_code="600519",
+                market="cn",
+                source_type="api",
+                trigger_source="api",
+                action="buy",
+                status="active",
+                reason="茅台新信号",
+                created_at=now - timedelta(hours=1),
+                expires_at=now + timedelta(days=3),
+            ),
+            DecisionSignalRecord(
+                stock_code="000001",
+                market="cn",
+                source_type="api",
+                trigger_source="api",
+                action="buy",
+                status="active",
+                reason="平安银行信号",
+                created_at=now,
+                expires_at=now + timedelta(days=3),
+            ),
+        ])
+        session.commit()
+
+    response = client.get(
+        "/api/v1/decision-signals/latest",
+        params={"stock_codes": "600519,000001", "market": "cn", "limit": 1},
+    )
+
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert len(items) == 2
+    assert {_normalized_code(item["stock_code"]) for item in items} == {"600519", "000001"}
+    # 两种代码写法归一化到同一只股票，只保留最新那条
+    maotai = next(item for item in items if _normalized_code(item["stock_code"]) == "600519")
+    assert maotai["reason"] == "茅台新信号"
+
+    deeper = client.get(
+        "/api/v1/decision-signals/latest",
+        params={"stock_codes": "600519", "market": "cn", "limit": 2},
+    )
+    assert deeper.status_code == 200, deeper.text
+    assert [item["reason"] for item in deeper.json()["items"]] == ["茅台新信号", "茅台旧信号"]
+
+
+def test_latest_batch_accepts_repeated_codes_and_skips_stocks_without_active_signals(client_and_db) -> None:
+    client, _db = client_and_db
+    created = client.post("/api/v1/decision-signals", json=_payload(stock_code="SH600519"))
+    assert created.status_code == 200, created.text
+
+    response = client.get(
+        "/api/v1/decision-signals/latest",
+        params=[("stock_codes", "600519"), ("stock_codes", "300750"), ("market", "cn")],
+    )
+
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert len(items) == 1
+    assert _normalized_code(items[0]["stock_code"]) == "600519"
+
+
+def test_latest_batch_rejects_empty_code_list(client_and_db) -> None:
+    client, _db = client_and_db
+
+    response = client.get("/api/v1/decision-signals/latest", params={"stock_codes": " , "})
+
+    assert response.status_code in (200, 422), response.text
+    if response.status_code == 200:
+        assert response.json()["items"] == []

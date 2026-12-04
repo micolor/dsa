@@ -429,6 +429,34 @@ describe('decisionSignalsApi', () => {
     expect(response.pageSize).toBe(2);
   });
 
+  it('gets latest signals for many stocks in a single batch request', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        items: [],
+        total: 0,
+        page: 1,
+        page_size: 1,
+      },
+    });
+
+    await decisionSignalsApi.getLatestBatch(['600519', ' 000001 ', '600519', ''], {
+      market: 'cn',
+      limit: 1,
+    });
+
+    // 去重 + 去空白后逗号拼接，避免 URL 里出现重复代码
+    expect(get).toHaveBeenCalledWith('/api/v1/decision-signals/latest', {
+      params: { market: 'cn', limit: 1, stock_codes: '600519,000001' },
+    });
+  });
+
+  it('skips the batch request entirely when there is no stock code to look up', async () => {
+    const response = await decisionSignalsApi.getLatestBatch([], { market: 'cn', limit: 1 });
+
+    expect(get).not.toHaveBeenCalled();
+    expect(response.items).toEqual([]);
+  });
+
   it('rejects slash-containing latest stock codes before calling an unsupported backend path', async () => {
     await expect(decisionSignalsApi.getLatest('HK/00700', { market: 'hk' })).rejects.toThrow(
       'DecisionSignal latest stockCode cannot contain "/"',

@@ -366,6 +366,56 @@ class DecisionSignalService:
             "page_size": max(1, min(int(limit), 100)),
         }
 
+    def get_latest_active_batch(
+        self,
+        *,
+        stock_codes: List[str],
+        market: Optional[str] = None,
+        limit: int = 1,
+        max_codes: int = 200,
+    ) -> Dict[str, Any]:
+        """Return the newest active signal per stock code in one query.
+
+        持仓页原本对每只持仓单独请求 ``/latest/{stock_code}``（N 只持仓 = N 次请求）。
+        这里一次性取回所有代码的 active 信号，再按「归一化代码 + market」分组取最新
+        ``limit`` 条，语义等价于逐只调用 ``get_latest_active``，但只有一次数据库查询。
+        """
+        requested = [str(code).strip() for code in (stock_codes or []) if str(code).strip()]
+        if not requested:
+            return {"items": [], "total": 0, "page": 1, "page_size": max(1, min(int(limit), 100))}
+        if len(requested) > max_codes:
+            raise ValueError(f"too many stock codes: {len(requested)} > {max_codes}")
+
+        market_norm = self._normalize_optional_market(market)
+        filter_codes: List[str] = []
+        for code in requested:
+            filter_codes.extend(
+                self._stock_filter_codes(code, market=market_norm) or [self._normalize_stock_code(code)]
+            )
+        filter_codes = list(dict.fromkeys(filter_codes))
+
+        rows = self.repo.list_active_for_codes(
+            stock_codes=filter_codes,
+            market=market_norm,
+        )
+
+        safe_limit = max(1, min(int(limit), 100))
+        grouped: Dict[Any, List[Any]] = {}
+        for row in rows:
+            key = (self._normalize_stock_code(row.stock_code, market=row.market), row.market)
+            bucket = grouped.setdefault(key, [])
+            if len(bucket) < safe_limit:
+                bucket.append(row)
+
+        flattened = [row for bucket in grouped.values() for row in bucket]
+        flattened.sort(key=lambda item: (item.created_at or datetime.min, item.id), reverse=True)
+        return {
+            "items": [self._serialize(row) for row in flattened],
+            "total": len(flattened),
+            "page": 1,
+            "page_size": safe_limit,
+        }
+
     def update_status(
         self,
         signal_id: int,

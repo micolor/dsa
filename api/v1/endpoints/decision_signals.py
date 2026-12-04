@@ -414,6 +414,51 @@ def get_latest_active(
     except Exception as exc:
         raise _internal_error("Get latest decision signals failed", exc)
 
+@router.get(
+    "/latest",
+    response_model=DecisionSignalListResponse,
+    responses={
+        **AUTH_RESPONSE,
+        400: {"model": ErrorResponse, "description": "请求参数非法"},
+        422: {"model": ErrorResponse, "description": "路径或查询参数校验失败"},
+        500: {"model": ErrorResponse, "description": "查询失败"},
+    },
+    summary="批量查询多只股票的最新 active 决策信号",
+    description="一次返回多只股票各自最新的 active 信号；持仓页用它替代逐只请求 /latest/{stock_code}。",
+    operation_id="getLatestDecisionSignalsBatch",
+)
+def get_latest_active_batch(
+    stock_codes: List[str] = Query(
+        ...,
+        description="股票代码，可重复传参或写成逗号分隔（最多 200 只）",
+    ),
+    market: Optional[str] = Query(None, description="Optional market filter: cn/hk/us/jp/kr/tw"),
+    limit: int = Query(1, ge=1, le=100, description="每只股票最多返回多少条最新信号"),
+) -> DecisionSignalListResponse:
+    # 兼容 `?stock_codes=600519,000001` 与重复传参两种写法。
+    codes = [
+        part.strip()
+        for value in stock_codes
+        for part in str(value).split(",")
+        if part.strip()
+    ]
+    service = DecisionSignalService()
+    try:
+        return DecisionSignalListResponse(
+            **service.get_latest_active_batch(
+                stock_codes=codes,
+                market=market,
+                limit=limit,
+            )
+        )
+    except DecisionSignalStorageError as exc:
+        raise _internal_error("Get latest decision signals failed", exc)
+    except ValueError as exc:
+        raise _bad_request(exc)
+    except Exception as exc:
+        raise _internal_error("Get latest decision signals failed", exc)
+
+
 
 @router.get(
     "/{signal_id}",

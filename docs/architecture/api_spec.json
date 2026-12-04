@@ -9047,6 +9047,121 @@
         }
       }
     },
+    "/api/v1/decision-signals/latest": {
+      "get": {
+        "tags": [
+          "DecisionSignals"
+        ],
+        "summary": "批量查询多只股票的最新 active 决策信号",
+        "description": "一次返回多只股票各自最新的 active 信号；持仓页用它替代逐只请求 /latest/{stock_code}。",
+        "operationId": "getLatestDecisionSignalsBatch",
+        "security": [
+          {
+            "AdminSessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "stock_codes",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "股票代码，可重复传参或写成逗号分隔（最多 200 只）",
+              "title": "Stock Codes"
+            },
+            "description": "股票代码，可重复传参或写成逗号分隔（最多 200 只）"
+          },
+          {
+            "name": "market",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional market filter: cn/hk/us/jp/kr/tw",
+              "title": "Market"
+            },
+            "description": "Optional market filter: cn/hk/us/jp/kr/tw"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "每只股票最多返回多少条最新信号",
+              "default": 1,
+              "title": "Limit"
+            },
+            "description": "每只股票最多返回多少条最新信号"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionSignalListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或管理员会话无效（ADMIN_AUTH_ENABLED=true 时）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数非法",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "路径或查询参数校验失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "查询失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/decision-signals/{signal_id}": {
       "get": {
         "tags": [
@@ -20548,6 +20663,13 @@
             "title": "Unavailable",
             "default": 0
           },
+          "unavailable_reasons": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Unavailable Reasons"
+          },
           "errors": {
             "type": "integer",
             "title": "Errors",
@@ -20671,6 +20793,28 @@
             "type": "string",
             "title": "Status",
             "default": "open"
+          },
+          "realized_pnl": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl"
+          },
+          "realized_pnl_pct": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realized Pnl Pct"
           }
         },
         "type": "object",
@@ -20865,6 +21009,17 @@
           "trade_date": {
             "type": "string",
             "title": "Trade Date"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
           },
           "reason": {
             "anyOf": [
