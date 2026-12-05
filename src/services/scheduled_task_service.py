@@ -430,15 +430,17 @@ class ScheduledTaskService:
             if result.get("status") == "account_not_found":
                 return "failed", "模拟盘账户不存在或已归档"
             unavailable = int(result.get("unavailable") or 0)
+            deferred = int(result.get("deferred") or 0)
             errors = int(result.get("errors") or 0)
             message = (
                 f"模拟盘自动交易：处理 {int(result.get('processed') or 0)} 条，"
                 f"跳过 {int(result.get('skipped') or 0)} 条，"
-                f"缺行情 {unavailable} 条，错误 {errors} 条"
+                f"缺行情 {unavailable} 条，顺延 {deferred} 条，错误 {errors} 条"
             )
-            if unavailable or errors:
+            if unavailable or deferred or errors:
                 # Keep the run visibly failed so the next scheduled occurrence
-                # retries; signals whose bar was missing are not consumed.
+                # retries; signals whose bar was missing or that ran out of the
+                # pass budget are not consumed.
                 return "failed", message
             return "success", message
         if task_type == "backtest":

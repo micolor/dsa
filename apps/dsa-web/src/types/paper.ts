@@ -97,12 +97,16 @@ export interface PaperAutoTradeResult {
   processed: number;
   skipped: number;
   unavailable: number;
+  unavailableReasons?: Record<string, number>;
+  /** 整轮时间预算用完、本轮未消费的信号数，下一轮会自动重试。 */
+  deferred: number;
   results: Array<{
     signalId: number;
     stockCode: string;
     action: string;
     status: string;
     disposition?: string | null;
+    reason?: string | null;
   }>;
 }
 

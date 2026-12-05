@@ -1021,6 +1021,85 @@ def test_slow_bar_fill_times_out_and_stays_retryable(isolated_db, service, monke
     assert isolated_db.get_data_range("600519", d1, d1) == []
 
 
+def test_auto_trade_defers_signals_after_the_pass_budget(isolated_db, service, monkeypatch):
+    """整轮预算用完后的信号不消费、记 deferred，避免同步请求超过前端超时。"""
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _seed_daily(isolated_db, "000001", d1, 10, 10, 10, 10)
+    first = _make_signal(
+        isolated_db, action="buy", code="600519", entry_high=100.0,
+        created_at=datetime(2026, 1, 5, 1, 0), score=90,
+    )
+    second = _make_signal(
+        isolated_db, action="buy", code="000001", entry_high=10.0,
+        created_at=datetime(2026, 1, 5, 1, 0), score=80,
+    )
+    monkeypatch.setattr(ps, "_AUTO_TRADE_BUDGET_SECONDS", 0.05)
+    original = service.process_signal
+
+    def slow(signal_id: int, account_id=None):
+        time.sleep(0.1)
+        return original(signal_id, account_id=account_id)
+
+    monkeypatch.setattr(service, "process_signal", slow)
+
+    result = service.auto_trade_once(
+        service.get_or_create_account()["account_id"],
+        lookback_days=7,
+        now=datetime(2026, 1, 5, 9, 0),
+    )
+
+    assert result["processed"] == 1
+    assert result["deferred"] == 1
+    assert [item["signal_id"] for item in result["results"]] == [first.id, second.id]
+    assert result["results"][1]["status"] == "deferred"
+    assert result["results"][1]["reason"] == "budget_exhausted"
+    # 顺延的信号不能被记成已消费，下一轮必须还能处理。
+    assert service.paper_repo.get_signal_record(result["account_id"], second.id) is None
+
+
+def test_auto_trade_budget_clamps_the_bar_fill_wait(isolated_db, service, monkeypatch):
+    """单次补数等待不得超过整轮剩余预算，否则预算保护形同虚设。"""
+    monkeypatch.setenv("PAPER_BAR_FILL_ENABLED", "true")
+    monkeypatch.setattr(ps, "_BAR_FILL_MAX_AGE_DAYS", 365 * 5)
+    monkeypatch.setattr(ps, "_BAR_FILL_TIMEOUT_SECONDS", 5.0)
+    monkeypatch.setattr(ps, "_AUTO_TRADE_BUDGET_SECONDS", 0.25)
+    d1 = date(2026, 1, 5)
+    _make_signal(
+        isolated_db, action="buy", entry_high=100.0,
+        created_at=datetime(2026, 1, 5), score=90,
+    )
+    entered = []
+
+    class _SlowManager:
+        def get_daily_data(self, **kwargs):
+            entered.append(kwargs)
+            time.sleep(1.0)
+            return pd.DataFrame([{
+                "date": d1,
+                "open": 100, "high": 100, "low": 100, "close": 100,
+                "volume": 0, "amount": 0.0, "pct_chg": 0.0,
+                "ma5": 100, "ma10": 100, "ma20": 100, "volume_ratio": 1.0,
+            }]), "SlowSource"
+
+    monkeypatch.setattr("data_provider.base.DataFetcherManager", _SlowManager)
+
+    started_at = time.monotonic()
+    result = service.auto_trade_once(
+        service.get_or_create_account()["account_id"],
+        lookback_days=7,
+        now=datetime(2026, 1, 5, 9, 0),
+    )
+    elapsed = time.monotonic() - started_at
+
+    assert entered, "应真的发起补数，而不是走取数前的路径"
+    assert elapsed < 0.8, f"补数应被预算压到 0.25s 附近，实际 {elapsed:.2f}s"
+    assert result["processed"] == 0
+    assert result["unavailable"] == 1
+    assert result["results"][0]["reason"] == "fill_timeout"
+    assert isolated_db.get_data_range("600519", d1, d1) == []
+
+
 def test_missing_local_bars_stay_unavailable_when_fill_disabled(isolated_db, service, monkeypatch):
     """PAPER_BAR_FILL_ENABLED=false 时不补数，行为回退到纯本地定价。"""
     monkeypatch.setenv("PAPER_BAR_FILL_ENABLED", "false")

@@ -569,15 +569,21 @@ class RuntimeSchedulerService:
                         ),
                     )
                     # Do not mark the day done while any fill is still waiting
-                    # for data; the next 30-minute tick retries it.
-                    if result.get("unavailable", 0) == 0 and result.get("errors", 0) == 0:
+                    # for data or the pass ran out of its time budget; the next
+                    # 30-minute tick retries it.
+                    if (
+                        result.get("unavailable", 0) == 0
+                        and result.get("deferred", 0) == 0
+                        and result.get("errors", 0) == 0
+                    ):
                         _paper_auto_trade_last_date = now.date()
                     logger.info(
-                        "paper auto trade: account=%s seen=%s processed=%s unavailable=%s",
+                        "paper auto trade: account=%s seen=%s processed=%s unavailable=%s deferred=%s",
                         result.get("account_id"),
                         result.get("signals_seen"),
                         result.get("processed"),
                         result.get("unavailable"),
+                        result.get("deferred"),
                     )
                 except Exception as exc:  # pragma: no cover - defensive branch
                     logger.warning("paper auto trade failed: %s", exc)

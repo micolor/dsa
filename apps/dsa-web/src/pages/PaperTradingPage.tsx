@@ -156,7 +156,12 @@ export const PaperTradingPage: React.FC = () => {
     setError(null);
     try {
       const result = await paperApi.autoTrade();
-      setToast(formatUiText(text.autoTradeDone, { count: result.processed }));
+      const doneText = formatUiText(text.autoTradeDone, { count: result.processed });
+      setToast(
+        result.deferred > 0
+          ? `${doneText}；${formatUiText(text.autoTradeDeferred, { count: result.deferred })}`
+          : doneText,
+      );
       await loadStatic();
       await loadList(activeSection, page);
     } catch (err) {
@@ -164,7 +169,7 @@ export const PaperTradingPage: React.FC = () => {
     } finally {
       setIsActioning(false);
     }
-  }, [loadStatic, loadList, activeSection, page, text.autoTradeDone]);
+  }, [loadStatic, loadList, activeSection, page, text.autoTradeDone, text.autoTradeDeferred]);
 
   const openPositions = positions.filter((p) => p.status === 'open');
   const closedPositions = positions.filter((p) => p.status === 'closed');

@@ -241,6 +241,42 @@ def test_paper_auto_trade_dispatch_reports_retryable_failure(tmp_path, monkeypat
     assert calls == [7]
 
 
+def test_paper_auto_trade_dispatch_retries_when_pass_budget_defers(tmp_path, monkeypatch):
+    """整轮预算顺延的信号也算未完成，下一次计划执行必须继续消费。"""
+    service, _ = _service(tmp_path)
+    task = service.create_task(
+        {
+            "name": "模拟盘执行",
+            "task_type": "paper_auto_trade",
+            "time_of_day": "16:30",
+            "weekdays": [0, 1, 2, 3, 4],
+            "payload": {"lookback_days": 7},
+            "trading_day_only": False,
+        }
+    )
+
+    class FakePaper:
+        def __init__(self, db):
+            self.db = db
+
+        def auto_trade_once(self, *, lookback_days):
+            return {
+                "status": "ok",
+                "processed": 1,
+                "skipped": 0,
+                "unavailable": 0,
+                "deferred": 2,
+                "errors": 0,
+            }
+
+    monkeypatch.setattr("src.services.paper_service.PaperService", FakePaper)
+
+    status, message = service._dispatch(task)
+
+    assert status == "failed"
+    assert "顺延 2 条" in message
+
+
 def test_calendar_returns_weekday_occurrences(tmp_path):
     service, _ = _service(tmp_path)
     service.create_task(

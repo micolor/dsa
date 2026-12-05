@@ -13,6 +13,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
@@ -100,11 +101,16 @@ _DATA_UNAVAILABLE = "data_unavailable"
 # 去改配置），所以随 API 一起返回，而不是只给一个 ``unavailable: N`` 的计数。
 _UNAVAILABLE_NO_LOCAL_BAR = "no_local_bar"  # 本地没有当日 bar，且本次未触发补数
 _UNAVAILABLE_FILL_DISABLED = "fill_disabled"  # PAPER_BAR_FILL_ENABLED=false
-_UNAVAILABLE_FILL_TIMEOUT = "fill_timeout"  # 补数超过 _BAR_FILL_TIMEOUT_SECONDS
+_UNAVAILABLE_FILL_TIMEOUT = "fill_timeout"  # 补数超过单次上限或整轮预算
 _UNAVAILABLE_FILL_FAILED = "fill_failed"  # 数据源链全部失败 / 返回空
 _UNAVAILABLE_SAVE_FAILED = "save_failed"  # 取到了但写入 stock_daily 失败
 _UNAVAILABLE_NON_TRADING_DAY = "non_trading_day"  # 信号日不是交易日，本来就不会有 bar
+_UNAVAILABLE_BUDGET_EXHAUSTED = "budget_exhausted"  # 整轮时间预算用完，信号留到下一轮
 _T_PLUS_ONE = "t_plus_one"  # A 股 T+1：当日买入的股份当日不可卖
+
+# 整轮预算用完、本轮没有尝试消费的信号。与 `_DATA_UNAVAILABLE` 一样不落已消费，
+# 但单独计数，避免把「没排上队」误报成「行情缺失」。
+_DEFERRED = "deferred"
 
 # Disposition recorded when the session's range never reached the plan's limit
 # price. The order is consumed (it is not a data gap), but no position is opened.
@@ -196,10 +202,16 @@ _BAR_FILL_COOLDOWN_SECONDS = 300.0
 # 单次补数的等待上限：数据源链会退到很慢的兜底（实测 YfinanceFetcher 单次挂过 322s），
 # 而补数发生在同步请求/盘后估值里，等太久会超前端 30s 超时并长时间占着账户锁。
 _BAR_FILL_TIMEOUT_SECONDS = 20.0
+# 手动「自动交易」是同步 HTTP 请求（前端 axios 默认 30s）。整轮只给 25s，
+# 预算耗尽后剩余信号不消费、记为 deferred，交给下一轮/定时任务重试。
+_AUTO_TRADE_BUDGET_SECONDS = 25.0
 _BAR_FILL_ATTEMPTS: Dict[str, float] = {}
 _BAR_FILL_ATTEMPTS_MAX_ENTRIES = 2048
 # 最近一次补数失败的原因（code -> reason），供 `_unavailable_reason` 回显。
 _BAR_FILL_LAST_ERROR: Dict[str, str] = {}
+# 当前自动交易这一轮的截止时间（monotonic）。补数会把单次等待压到剩余预算内，
+# 避免「预算还够就再等 20s」把总时长拖出前端超时。
+_FILL_DEADLINE: ContextVar[Optional[float]] = ContextVar("paper_fill_deadline", default=None)
 
 
 def clear_bar_cache_for_tests() -> None:
@@ -680,10 +692,30 @@ class PaperService:
         processed = 0
         skipped = 0
         unavailable = 0
+        deferred = 0
         errors = 0
         unavailable_reasons: Dict[str, int] = {}
         results: List[Dict[str, Any]] = []
+        # 整轮预算：手动触发是同步请求，必须在 axios 超时前返回；预算用完的信号
+        # 不消费、记为 deferred，由下一轮自动交易/定时任务继续。
+        deadline = (
+            time.monotonic() + _AUTO_TRADE_BUDGET_SECONDS
+            if _AUTO_TRADE_BUDGET_SECONDS and _AUTO_TRADE_BUDGET_SECONDS > 0
+            else None
+        )
         for signal in ordered:
+            if deadline is not None and time.monotonic() >= deadline:
+                deferred += 1
+                results.append({
+                    "signal_id": signal.id,
+                    "stock_code": signal.stock_code,
+                    "action": signal.action,
+                    "status": _DEFERRED,
+                    "disposition": None,
+                    "reason": _UNAVAILABLE_BUDGET_EXHAUSTED,
+                })
+                continue
+            token = _FILL_DEADLINE.set(deadline) if deadline is not None else None
             try:
                 # Pin the resolved account: without it process_signal falls back
                 # to the lowest-id active account, which may differ from the one
@@ -707,6 +739,9 @@ class PaperService:
                     "error": str(exc),
                 })
                 continue
+            finally:
+                if token is not None:
+                    _FILL_DEADLINE.reset(token)
             status = str(outcome.get("status") or "")
             if status == "processed":
                 processed += 1
@@ -742,6 +777,7 @@ class PaperService:
             "skipped": skipped,
             "unavailable": unavailable,
             "unavailable_reasons": unavailable_reasons,
+            "deferred": deferred,
             "errors": errors,
             "results": results,
         }
@@ -1780,7 +1816,19 @@ class PaperService:
         盘后估值），持账户锁等几分钟会连带堵住其它账户操作、并超过前端 axios 30s 超时。
         超时就不写库，信号保持 ``data_unavailable``，下一轮再试；后台线程会把这次取数
         跑完（非必需，但也不白撞）。
+
+        自动交易设有整轮预算时，这里只等到轮次截止时间：预算用完就不再发起补数，
+        避免一只票把整轮拖出前端超时。
         """
+        timeout_seconds = _BAR_FILL_TIMEOUT_SECONDS
+        deadline = _FILL_DEADLINE.get()
+        if deadline is not None:
+            timeout_seconds = min(timeout_seconds, deadline - time.monotonic())
+        if timeout_seconds <= 0:
+            # 不占用 5 分钟冷却：本轮只是没排上，下一轮应立刻可以重试。
+            self._remember_fill_error(code, _UNAVAILABLE_FILL_TIMEOUT)
+            return False
+
         with _BAR_CACHE_LOCK:
             if len(_BAR_FILL_ATTEMPTS) > _BAR_FILL_ATTEMPTS_MAX_ENTRIES:
                 _BAR_FILL_ATTEMPTS.clear()
@@ -1821,10 +1869,10 @@ class PaperService:
 
         worker = threading.Thread(target=_worker, name=f"paper-bar-fill-{code}", daemon=True)
         worker.start()
-        worker.join(_BAR_FILL_TIMEOUT_SECONDS)
+        worker.join(timeout_seconds)
         if worker.is_alive():
             logger.warning(
-                f"[paper] 补全日线超时 {code} {fetch_start}~{end}（>{_BAR_FILL_TIMEOUT_SECONDS}s），"
+                f"[paper] 补全日线超时 {code} {fetch_start}~{end}（>{timeout_seconds:.1f}s），"
                 "本次不成交，等待后续重试"
             )
             self._remember_fill_error(code, _UNAVAILABLE_FILL_TIMEOUT)

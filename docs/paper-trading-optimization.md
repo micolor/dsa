@@ -562,3 +562,11 @@
 - 此前 `PortfolioPositionsTable` 是「红涨绿跌」、`PaperTradingPage` 是「绿涨红跌」，两页硬编码方向相反。
 - 新增 `apps/dsa-web/src/utils/pnlTone.ts` 的 `pnlToneClass()`，两页共用；0 与空值返回空串，由调用方给中性色。
 - `MARKET_REVIEW_COLOR_SCHEME` 目前仍只作用于后端渲染的大盘报告；前端要接线时只改 `pnlTone.ts` 一处。
+
+## 23. 自动交易整轮时间预算（已实施）
+
+- **问题**：手动「自动交易」是同步 HTTP 请求（前端 axios 默认 30s），而每只缺 bar 的票补数最多等 20s（`_BAR_FILL_TIMEOUT_SECONDS`）。多只缺 bar 时请求必然超时，后端却还在继续跑，并逐个信号占着账户写锁。
+- **改法**：`auto_trade_once()` 新增整轮预算 `_AUTO_TRADE_BUDGET_SECONDS = 25s`。预算用完后的剩余信号不调用 `process_signal`，结果记 `status="deferred"` / `reason="budget_exhausted"`，响应新增 `deferred` 计数；这些信号不落已消费，下一轮自动交易或定时任务会继续。
+- **补数也受预算约束**：`_fill_missing_bars()` 通过 `ContextVar` 读取本轮截止时间，把单次 `join` 压到 `min(20s, 剩余预算)`；预算已耗尽时直接返回 `fill_timeout`，不发起取数，也不占用 5 分钟补数冷却。
+- **调度语义**：`runtime_scheduler` 的当日完成标记与 `scheduled_task_service` 的 run 状态都把 `deferred > 0` 视为未完成，下一 tick 会重试；手动按钮的 toast 会额外提示顺延条数。
+- **边界**：预算只约束「是否开始下一只票」和「单次补数等多久」，不会中断正在执行的一只票；最坏情况约 25s + 单次操作开销，仍在前端 30s 之内。

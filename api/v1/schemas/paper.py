@@ -126,6 +126,8 @@ class PaperAutoTradeResponse(BaseModel):
     # data_unavailable 的成因分布：no_local_bar / fill_disabled / fill_timeout /
     # fill_failed / save_failed / non_trading_day，便于区分“等下一轮”与“去查数据源”。
     unavailable_reasons: Dict[str, int] = Field(default_factory=dict)
+    # 整轮时间预算用完、本轮未尝试消费的信号；不落已消费，下一轮自动交易会继续。
+    deferred: int = 0
     errors: int = 0
     results: List[Dict[str, Any]] = Field(default_factory=list)
 
