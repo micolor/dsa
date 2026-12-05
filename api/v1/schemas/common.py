@@ -9,7 +9,7 @@
 2. 提供统一的响应格式
 """
 
-from typing import Optional, Any
+from typing import Dict, Optional, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -40,6 +40,24 @@ class HealthResponse(BaseModel):
             "timestamp": "2024-01-01T12:00:00"
         }
     })
+
+
+class HealthComponent(BaseModel):
+    """One readiness component (database, queue, scheduler, data sources)."""
+
+    status: str = Field(..., description="ok / degraded / failed / disabled")
+    detail: Dict[str, Any] = Field(default_factory=dict, description="Component-specific diagnostics")
+
+
+class HealthReadyResponse(BaseModel):
+    """Readiness response: liveness plus dependency diagnostics."""
+
+    status: str = Field(..., description="ok / degraded / failed")
+    timestamp: str = Field(..., description="Timestamp of this check")
+    components: Dict[str, HealthComponent] = Field(
+        default_factory=dict,
+        description="Per-component status; the database decides readiness",
+    )
 
 
 class ErrorResponse(BaseModel):

@@ -832,6 +832,11 @@ class DataFetcherManager:
                 cls._daily_source_health_config_sig = sig
             return cls._daily_source_health
 
+    @classmethod
+    def get_daily_source_health_status(cls) -> Dict[str, str]:
+        """Return the daily-bar circuit breaker state per source (read-only)."""
+        return cls._get_daily_source_health().get_status()
+
     # 大盘快照（指数/涨跌统计/板块榜）缓存：一轮复盘里这几块各要 10~25s，
     # 而复盘本身是分钟级触发的，60s 内复用不会影响判断，却能省掉重复取数。
     _MARKET_SNAPSHOT_CACHE_TTL_SECONDS = 60.0

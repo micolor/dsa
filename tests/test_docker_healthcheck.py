@@ -15,7 +15,7 @@ import socket
 import subprocess
 import threading
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -127,6 +127,73 @@ def test_service_container_is_healthy_when_the_api_answers(
         )
     assert result.returncode == 0, result.stderr
     assert "/api/health" in result.stdout
+
+
+class _StatusDocs:
+    """可按路径返回不同状态码的 HTTP 服务，用于验证 readiness 优先级。"""
+
+    def __init__(self, port: int, statuses: dict[str, int]) -> None:
+        self.port = port
+        self._statuses = statuses
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+                status = statuses.get(self.path, 404)
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *_args) -> None:
+                return None
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_StatusDocs":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def test_readiness_endpoint_takes_precedence_over_shallow_probe(tmp_path: Path) -> None:
+    """ready 2xx 应直接判健康，即使浅探针路径返回 500。"""
+    port = _free_port()
+    with _StatusDocs(port, {"/api/v1/health/ready": 200, "/api/health": 500}):
+        result = _run_healthcheck(
+            tmp_path,
+            ["python", "main.py", "--serve-only", "--port", str(port)],
+            env_port=str(port),
+        )
+    assert result.returncode == 0, result.stderr
+    assert "/api/v1/health/ready" in result.stdout
+
+
+def test_readiness_503_is_unhealthy_even_when_the_shallow_probe_answers(
+    tmp_path: Path,
+) -> None:
+    """DB/依赖不可用时 ready 返回 503，不能回退到只证明进程活着的浅探针。"""
+    port = _free_port()
+    with _StatusDocs(
+        port,
+        {
+            "/api/v1/health/ready": 503,
+            "/api/health": 200,
+            "/api/v1/health": 200,
+            "/health": 200,
+        },
+    ):
+        result = _run_healthcheck(
+            tmp_path,
+            ["python", "main.py", "--serve-only", "--port", str(port)],
+            env_port=str(port),
+        )
+    assert result.returncode != 0
+    assert "健康检查失败" in result.stderr
+    assert "503" in result.stderr
 
 
 def test_probe_port_follows_api_port_when_the_command_omits_it(

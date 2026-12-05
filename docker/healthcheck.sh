@@ -59,12 +59,31 @@ if [ -z "${port}" ]; then
     port="${API_PORT:-8000}"
 fi
 
-for path in /api/health /health; do
+# readiness 探针会检查数据库；它一旦应答（2xx 或 503）就以它为准，
+# 不能再回退到只证明进程活着的浅探针，否则 DB 挂死时仍会报 healthy。
+# 404/000 表示旧版本或端口还没起来，才回退到浅探针。
+ready_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+    "http://127.0.0.1:${port}/api/v1/health/ready" 2>/dev/null || true)"
+case "${ready_code}" in
+    2??)
+        echo "服务模式健康检查通过: http://127.0.0.1:${port}/api/v1/health/ready"
+        exit 0
+        ;;
+    000|404)
+        # 旧版本没有 readiness 端点，继续用浅探针。
+        ;;
+    *)
+        echo "服务模式健康检查失败: http://127.0.0.1:${port}/api/v1/health/ready 返回 HTTP ${ready_code}（命令: ${app_args}）" >&2
+        exit 1
+        ;;
+esac
+
+for path in /api/v1/health /api/health /health; do
     if curl -fsS --max-time 5 "http://127.0.0.1:${port}${path}" >/dev/null 2>&1; then
         echo "服务模式健康检查通过: http://127.0.0.1:${port}${path}"
         exit 0
     fi
 done
 
-echo "服务模式健康检查失败：http://127.0.0.1:${port}/api/health 与 /health 均无应答（命令: ${app_args}）" >&2
+echo "服务模式健康检查失败：http://127.0.0.1:${port}/api/v1/health/ready、/api/v1/health、/api/health 与 /health 均无应答（命令: ${app_args}）" >&2
 exit 1

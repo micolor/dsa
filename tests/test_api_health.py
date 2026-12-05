@@ -48,6 +48,35 @@ class HealthEndpointTestCase(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertIn("timestamp", body)
 
+    def test_api_v1_health_live_returns_200(self):
+        resp = self.client.get("/api/v1/health/live")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "ok")
+
+    def test_api_v1_health_ready_reports_components(self):
+        with patch("api.v1.endpoints.health._check_database_ready", return_value=True):
+            resp = self.client.get("/api/v1/health/ready")
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["components"]["database"]["status"], "ok")
+        self.assertIn("task_queue", body["components"])
+        self.assertIn("scheduler", body["components"])
+        self.assertIn("data_sources", body["components"])
+
+    def test_api_v1_health_ready_returns_503_when_database_fails(self):
+        with patch(
+            "api.v1.endpoints.health._check_database_ready",
+            side_effect=RuntimeError("db down"),
+        ):
+            resp = self.client.get("/api/v1/health/ready")
+
+        self.assertEqual(resp.status_code, 503)
+        body = resp.json()
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["components"]["database"]["status"], "failed")
+
     def test_root_health_is_not_handled_by_spa_fallback(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             static_dir = Path(temp_dir)
@@ -90,6 +119,14 @@ class HealthEndpointAuthEnabledTestCase(unittest.TestCase):
         resp = self.client.get("/api/v1/health")
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["status"], "ok")
+
+    def test_api_v1_health_live_and_ready_are_exempt_when_auth_enabled(self):
+        live = self.client.get("/api/v1/health/live")
+        self.assertEqual(live.status_code, 200)
+
+        with patch("api.v1.endpoints.health._check_database_ready", return_value=True):
+            ready = self.client.get("/api/v1/health/ready")
+        self.assertEqual(ready.status_code, 200)
 
 
 if __name__ == "__main__":
