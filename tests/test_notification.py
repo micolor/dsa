@@ -16,6 +16,8 @@ TODO:
 """
 import os
 import sys
+import threading
+import time
 import unittest
 from datetime import date
 from unittest import mock
@@ -652,7 +654,9 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
 
         service = NotificationService()
 
-        with mock.patch.object(service, "send_to_custom", side_effect=[False, True]) as mock_custom:
+        # 编排层现在会对失败渠道重试一次：第一次 dispatch 的两次尝试都失败后
+        # 才释放噪声预留，第二次 dispatch 才成功。
+        with mock.patch.object(service, "send_to_custom", side_effect=[False, False, True]) as mock_custom:
             self.assertFalse(
                 service.send(
                     "content at 12:00",
@@ -668,7 +672,7 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(mock_custom.call_count, 2)
+        self.assertEqual(mock_custom.call_count, 3)
 
     @mock.patch("src.notification.get_config")
     def test_send_to_context_is_not_limited_by_noise_controls(self, mock_get_config: mock.MagicMock):
@@ -760,6 +764,78 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertAlmostEqual(mock_post.call_count, 4, delta=1)
+
+    @mock.patch("src.notification.get_config")
+    def test_static_channels_are_dispatched_concurrently_and_keep_order(
+        self, mock_get_config: mock.MagicMock
+    ):
+        cfg = _make_config(
+            wechat_webhook_url="https://wechat.example/hook",
+            custom_webhook_urls=["https://example.com/webhook"],
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+
+        # 两个渠道必须同时在途；串行调度时第一个会等 barrier 超时并失败。
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        def _gate(*_args, **_kwargs):
+            barrier.wait()
+            return True
+
+        with mock.patch.object(service, "send_to_wechat", side_effect=_gate), \
+             mock.patch.object(service, "send_to_custom", side_effect=_gate):
+            result = service.send_with_results("content")
+
+        self.assertTrue(result.success)
+        self.assertEqual(
+            [item.channel for item in result.channel_results],
+            ["wechat", "custom"],
+        )
+
+    @mock.patch("src.notification.get_config")
+    def test_failed_channel_is_retried_once(
+        self, mock_get_config: mock.MagicMock
+    ):
+        cfg = _make_config(custom_webhook_urls=["https://example.com/webhook"])
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        attempts = []
+
+        def _flaky(*_args, **_kwargs):
+            attempts.append(time.monotonic())
+            return len(attempts) >= 2
+
+        with mock.patch.object(service, "send_to_custom", side_effect=_flaky), \
+             mock.patch("src.notification._STATIC_CHANNEL_RETRY_BACKOFF_SECONDS", 0):
+            result = service.send_with_results("content")
+
+        self.assertTrue(result.success)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual([item.channel for item in result.channel_results], ["custom"])
+
+    @mock.patch("src.notification.get_config")
+    def test_permanently_failed_channel_stops_after_one_retry(
+        self, mock_get_config: mock.MagicMock
+    ):
+        cfg = _make_config(custom_webhook_urls=["https://example.com/webhook"])
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        attempts = []
+
+        def _fail(*_args, **_kwargs):
+            attempts.append(1)
+            return False
+
+        with mock.patch.object(service, "send_to_custom", side_effect=_fail), \
+             mock.patch("src.notification._STATIC_CHANNEL_RETRY_BACKOFF_SECONDS", 0):
+            result = service.send_with_results("content")
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.status, "all_failed")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(result.channel_results[0].error_code, "send_failed")
+        self.assertTrue(result.channel_results[0].retryable)
 
 
 class TestNotificationServiceReportGeneration(unittest.TestCase):

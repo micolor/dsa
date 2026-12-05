@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
@@ -90,6 +91,13 @@ from src.notification_sender import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 静态渠道之间互不依赖：串行发送时，一个超时渠道会把后面的渠道全部拖慢。
+# 4 个 worker 足以覆盖常见配置，又能避免一次性打爆第三方限流；失败只重试一次，
+# 避免死渠道把整轮发送拖成多倍时长。
+_STATIC_CHANNEL_MAX_WORKERS = 4
+_STATIC_CHANNEL_MAX_ATTEMPTS = 2
+_STATIC_CHANNEL_RETRY_BACKOFF_SECONDS = 0.5
 
 
 def _safe_float(value: Any) -> Optional[float]:
@@ -2701,6 +2709,110 @@ class NotificationService(
         logger.warning(f"不支持的通知渠道: {channel}")
         return False
 
+    def _send_static_channel_with_retry(
+        self,
+        channel: NotificationChannel,
+        content: str,
+        *,
+        image_bytes: Optional[bytes],
+        email_stock_codes: Optional[List[str]],
+        email_send_to_all: bool,
+        route_type: Optional[str],
+    ) -> ChannelAttemptResult:
+        """Send one static channel, retrying once on failure.
+
+        Sender methods only expose a bool, so both ``False`` and exceptions are
+        treated as retryable. The retry is intentionally capped at one extra
+        attempt: noise control already suppressed repeats at the dispatch level,
+        and a permanently dead endpoint should not multiply the request latency.
+        """
+        channel_name = ChannelDetector.get_channel_name(channel)
+        started_at = time.monotonic()
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, _STATIC_CHANNEL_MAX_ATTEMPTS + 1):
+            try:
+                if self._send_to_static_channel(
+                    channel,
+                    content,
+                    image_bytes=image_bytes,
+                    email_stock_codes=email_stock_codes,
+                    email_send_to_all=email_send_to_all,
+                    route_type=route_type,
+                ):
+                    return ChannelAttemptResult(
+                        channel=channel.value,
+                        success=True,
+                        latency_ms=int((time.monotonic() - started_at) * 1000),
+                    )
+                last_exc = None
+            except Exception as exc:  # noqa: BLE001 - one channel must not break the pass
+                last_exc = exc
+            if attempt < _STATIC_CHANNEL_MAX_ATTEMPTS:
+                logger.info(
+                    "通知渠道 %s 发送失败（第 %s 次），%.1fs 后重试",
+                    channel_name,
+                    attempt,
+                    _STATIC_CHANNEL_RETRY_BACKOFF_SECONDS,
+                )
+                time.sleep(_STATIC_CHANNEL_RETRY_BACKOFF_SECONDS)
+
+        latency_ms = int((time.monotonic() - started_at) * 1000)
+        if last_exc is not None:
+            logger.error(f"{channel_name} 发送失败: {last_exc}")
+            return ChannelAttemptResult(
+                channel=channel.value,
+                success=False,
+                error_code="exception",
+                retryable=True,
+                latency_ms=latency_ms,
+                diagnostics=self._sanitize_notification_diagnostics(str(last_exc)),
+            )
+        logger.warning(f"{channel_name} 发送失败（已重试 {_STATIC_CHANNEL_MAX_ATTEMPTS - 1} 次）")
+        return ChannelAttemptResult(
+            channel=channel.value,
+            success=False,
+            error_code="send_failed",
+            retryable=True,
+            latency_ms=latency_ms,
+        )
+
+    def _dispatch_static_channels(
+        self,
+        channels: List[NotificationChannel],
+        content: str,
+        *,
+        image_bytes: Optional[bytes],
+        email_stock_codes: Optional[List[str]],
+        email_send_to_all: bool,
+        route_type: Optional[str],
+    ) -> List[ChannelAttemptResult]:
+        """Send static channels concurrently and preserve the configured order."""
+        if not channels:
+            return []
+        kwargs = {
+            "image_bytes": image_bytes,
+            "email_stock_codes": email_stock_codes,
+            "email_send_to_all": email_send_to_all,
+            "route_type": route_type,
+        }
+        workers = min(_STATIC_CHANNEL_MAX_WORKERS, len(channels))
+        if workers <= 1:
+            return [
+                self._send_static_channel_with_retry(channel, content, **kwargs)
+                for channel in channels
+            ]
+        results: List[Optional[ChannelAttemptResult]] = [None] * len(channels)
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="notification"
+        ) as pool:
+            futures = [
+                pool.submit(self._send_static_channel_with_retry, channel, content, **kwargs)
+                for channel in channels
+            ]
+            for index, future in enumerate(futures):
+                results[index] = future.result()
+        return [item for item in results if item is not None]
+
     def send_with_results(
         self,
         content: str,
@@ -2866,51 +2978,16 @@ class NotificationService(
         channel_names = ', '.join(ChannelDetector.get_channel_name(ch) for ch in target_channels)
         logger.info(f"正在向 {len(target_channels)} 个渠道发送通知：{channel_names}")
 
-        success_count = 0
-        fail_count = 0
-        channel_results: List[ChannelAttemptResult] = []
-
-        for channel in target_channels:
-            channel_name = ChannelDetector.get_channel_name(channel)
-            started_at = time.monotonic()
-            try:
-                result = self._send_to_static_channel(
-                    channel,
-                    content,
-                    image_bytes=image_bytes,
-                    email_stock_codes=email_stock_codes,
-                    email_send_to_all=email_send_to_all,
-                    route_type=route_type,
-                )
-                latency_ms = int((time.monotonic() - started_at) * 1000)
-
-                if result:
-                    success_count += 1
-                else:
-                    fail_count += 1
-                channel_results.append(
-                    ChannelAttemptResult(
-                        channel=channel.value,
-                        success=bool(result),
-                        error_code=None if result else "send_failed",
-                        retryable=not bool(result),
-                        latency_ms=latency_ms,
-                    )
-                )
-
-            except Exception as e:
-                logger.error(f"{channel_name} 发送失败: {e}")
-                fail_count += 1
-                channel_results.append(
-                    ChannelAttemptResult(
-                        channel=channel.value,
-                        success=False,
-                        error_code="exception",
-                        retryable=True,
-                        latency_ms=int((time.monotonic() - started_at) * 1000),
-                        diagnostics=self._sanitize_notification_diagnostics(str(e)),
-                    )
-                )
+        channel_results = self._dispatch_static_channels(
+            target_channels,
+            content,
+            image_bytes=image_bytes,
+            email_stock_codes=email_stock_codes,
+            email_send_to_all=email_send_to_all,
+            route_type=route_type,
+        )
+        success_count = sum(1 for item in channel_results if item.success)
+        fail_count = len(channel_results) - success_count
 
         logger.info(f"通知发送完成：成功 {success_count} 个，失败 {fail_count} 个")
         if success_count > 0:

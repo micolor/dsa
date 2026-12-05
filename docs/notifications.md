@@ -1,6 +1,6 @@
 # 通知能力基线
 
-本文档记录通知能力 P0-P7 终态：渠道、配置 key、GitHub Actions 映射、Web 设置元数据、CLI 诊断口径、Web 一键测试、自定义 Webhook Body 模板语义、通知路由策略、降噪机制、聚合报告失败隔离、ntfy / Gotify 一等渠道、WebPush / Apprise 评估，以及本地 / Docker / GitHub Actions / Desktop 场景化配置说明。P0 只做基线与只读诊断；P1 增加 Web 单渠道真实测试；P2 产品化现有 Body 模板；P3 增加 report / alert / system_error 路由；P4 增加进程内降噪；P5 强化测试诊断和聚合报告逐渠道失败隔离；P6-A 新增 ntfy；P6-C 新增 Gotify；P6-D 只评估 WebPush / Apprise；P7 收口文档与 Actions env 对照表自动化，不新增运行时依赖、配置入口、per-URL 模板或真实每日摘要。需按实际实现放宽“无持久化 / 无重试”的语义：投递回执已落地（告警回执写 `alert_notifications`，通用投递回执写 `notification_deliveries`），且 Discord / Telegram / Feishu 在 sender 内部有限重试；详见下文“通知投递回执”章节。
+本文档记录通知能力 P0-P7 终态：渠道、配置 key、GitHub Actions 映射、Web 设置元数据、CLI 诊断口径、Web 一键测试、自定义 Webhook Body 模板语义、通知路由策略、降噪机制、聚合报告失败隔离、ntfy / Gotify 一等渠道、WebPush / Apprise 评估，以及本地 / Docker / GitHub Actions / Desktop 场景化配置说明。P0 只做基线与只读诊断；P1 增加 Web 单渠道真实测试；P2 产品化现有 Body 模板；P3 增加 report / alert / system_error 路由；P4 增加进程内降噪；P5 强化测试诊断和聚合报告逐渠道失败隔离；P6-A 新增 ntfy；P6-C 新增 Gotify；P6-D 只评估 WebPush / Apprise；P7 收口文档与 Actions env 对照表自动化，不新增运行时依赖、配置入口、per-URL 模板或真实每日摘要。需按实际实现放宽“无持久化 / 无重试”的语义：投递回执已落地（告警回执写 `alert_notifications`，通用投递回执写 `notification_deliveries`），编排层对每个静态渠道做一次有界重试，且 Discord / Telegram / Feishu 在 sender 内部另有有限重试；详见下文“通知投递回执”章节。
 
 ## 渠道基线
 
@@ -262,9 +262,13 @@ P3 新增四类通知路由配置（与 `src/notification_routing.py` 的 `NOTIF
 
 ### 重试边界
 
-- 编排层不做重试：`send_with_results()` 对每个渠道只发送一次，失败即记录回执，不启动重试循环，以避免重复发送。
-- 部分 sender 内部有限重试：Discord（按 `retry_after` / `Retry-After`）、Telegram（指数退避 `max_retries`）、Feishu（lark-oapi 重试循环）。这些属于渠道内部行为，不构成编排层通用重试机制。
-- 因此不存在“整体重试循环”；回执记录的是每次 dispatch 的最终结果。
+- 编排层对每个静态渠道做**一次**有界重试（最多 2 次尝试，间隔 0.5s）。sender 只返回 `bool`，编排层无法区分 429/5xx 与业务拒绝，因此所有失败都会重试一次；用「只重试一次」限制重复投递和额外时延。回执记录的是重试后的最终结果与总耗时。
+- 部分 sender 内部仍保留自己的有限重试：Discord（按 `retry_after` / `Retry-After`）、Telegram（指数退避 `max_retries`）、Feishu（lark-oapi 重试循环）。这些属于渠道内部行为，与编排层的一轮重试叠加。
+- 因此不存在无限重试循环；如果某渠道在两次尝试后仍失败，回执保留失败状态，等待下一次 dispatch（例如下一轮告警/报告）。
+
+### 并发发送
+
+`send_with_results()` 对静态渠道使用最多 4 个 worker 并发发送，避免一个 10~30s 超时的渠道拖慢后面的渠道。`channel_results` 仍按配置顺序返回，回执与路由语义不变；单渠道发送失败不影响其它渠道。
 
 ## 聚合报告失败隔离
 
