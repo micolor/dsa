@@ -173,7 +173,7 @@ overview 只扩展现有公开面：`analysis_context_pack_overview.data_quality
 
 ## P6 文档、迁移与回滚
 
-P6 不改变 P1-P5 的运行时行为，只把已经落地的契约、可见性、配置、迁移和回滚边界写成稳定文档。它不新增 pack enable/disable feature flag，不升级 `PACK_VERSION = "1.0"`，不新增 API 参数，不改变报告 JSON schema，也不做数据库迁移。
+P6 不改变 P1-P5 的运行时行为，只把已经落地的契约、可见性、配置、迁移和回滚边界写成稳定文档。它不新增 pack enable/disable feature flag，不升级 `PACK_VERSION = "1.0"`，不新增 API 参数，不改变报告 JSON schema，也不做数据库迁移。（后续补充的 `ANALYSIS_CONTEXT_PACK_ENABLED` 是运行时总开关，见「迁移边界」与「回滚方式」。）
 
 四个数据面必须分开理解：
 
@@ -211,6 +211,7 @@ P6 不改变 P1-P5 的运行时行为，只把已经落地的契约、可见性�
 - `SAVE_CONTEXT_SNAPSHOT=true` 是默认行为，会继续把 `analysis_history.context_snapshot` 作为历史透明度和诊断来源持久化。
 - `SAVE_CONTEXT_SNAPSHOT=false` 或 CLI `--no-context-snapshot` 会停止持久化整份 `analysis_history.context_snapshot`；换言之，新历史不持久化整份 `analysis_history.context_snapshot`，包括 `enhanced_context`、`market_phase_summary`、`analysis_context_pack_overview`、`diagnostics`、`realtime_quote_raw` 和其他 raw snapshot 字段。
 - 关闭持久化不影响当次 `AnalysisContextPack` 构建、`analysis_context_pack_summary` 注入 Prompt，也不影响内存中的 `result.diagnostic_context_snapshot`。
+- `ANALYSIS_CONTEXT_PACK_ENABLED` 默认 `true`。设为 `false` 后新分析不再构建 pack、不注入 prompt summary、不输出 overview；已保存的历史 overview 与快照读取保持兼容，重新开启只影响之后的分析。
 
 回滚方式：
 
@@ -218,7 +219,7 @@ P6 不改变 P1-P5 的运行时行为，只把已经落地的契约、可见性�
 | --- | --- | --- |
 | 发布或代码回滚 P3-P5 相关改动 | 移除 pack prompt summary、overview 和数据质量接入 | - |
 | `SAVE_CONTEXT_SNAPSHOT=false` 或 `--no-context-snapshot` | 停止保存新的历史 `context_snapshot`，从而不再从新历史公开 overview / phase summary / raw snapshot | 不能关闭当次 pack 构建或 LLM Prompt 中的低敏 summary |
-| 运行时 pack 总开关 | 当前不存在 | 不能通过 env 一键关闭 P3-P5 pack 接入；需要代码回滚或后续单独设计 |
+| `ANALYSIS_CONTEXT_PACK_ENABLED=false` | 关闭当次 `AnalysisContextPack` 构建、`analysis_context_pack_summary` Prompt 注入和 `analysis_context_pack_overview` 输出，只保留其它分析通道 | 不删除或回填已保存的历史 overview，历史详情仍按原快照展示；也不关闭 `DAILY_MARKET_CONTEXT_ENABLED` 等其它通道 |
 
 ## 字段质量状态
 

@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
+import src.llm.env_defaults  # noqa: F401  (must precede ``import litellm``)
+
 import litellm
 from json_repair import repair_json
 from litellm import Router

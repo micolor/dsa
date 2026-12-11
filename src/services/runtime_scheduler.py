@@ -455,6 +455,18 @@ class RuntimeSchedulerService:
             self._run_lock.release()
         return True
 
+    def _dispatch_analysis_task(self) -> None:
+        """Run the daily analysis off the scheduler loop.
+
+        ``schedule.run_pending()`` invokes callbacks synchronously on the
+        scheduler thread, so a multi-minute analysis also stops the periodic
+        ``_run_background_tasks()`` tick. User scheduled tasks only accept a
+        ±120s window, so a blocked tick can make them miss the slot entirely.
+        ``_run_analysis_once`` already takes a non-blocking lock, which keeps a
+        manual trigger and this dispatch from running concurrently.
+        """
+        self._run_in_background_thread(self._run_analysis_once)
+
     def _current_times(self) -> List[str]:
         config = self._config_provider()
         return normalize_schedule_times(
@@ -1011,9 +1023,9 @@ class RuntimeSchedulerService:
                 register_signals=False,
             )
             if run_immediately and self._run_immediately_in_background:
-                scheduler.set_daily_task(self._run_analysis_once, run_immediately=False)
+                scheduler.set_daily_task(self._dispatch_analysis_task, run_immediately=False)
             else:
-                scheduler.set_daily_task(self._run_analysis_once, run_immediately=run_immediately)
+                scheduler.set_daily_task(self._dispatch_analysis_task, run_immediately=run_immediately)
             for entry in background_tasks:
                 scheduler.add_background_task(
                     entry["task"],

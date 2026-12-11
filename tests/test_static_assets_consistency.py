@@ -200,10 +200,31 @@ def test_existing_asset_is_served_from_explicit_assets_route(tmp_path: Path) -> 
     assert js_response.status_code == 200
     assert js_response.text == "console.log('ok')"
     assert js_response.headers["content-type"].startswith("text/javascript")
+    assert js_response.headers["cache-control"] == "public, max-age=31536000, immutable"
 
     assert css_response.status_code == 200
     assert css_response.text == "body{color:#fff}"
     assert css_response.headers["content-type"].startswith("text/css")
+    assert css_response.headers["cache-control"] == "public, max-age=31536000, immutable"
+
+
+def test_large_asset_responses_are_gzipped(tmp_path: Path) -> None:
+    from api.app import create_app
+
+    static_dir = tmp_path / "static"
+    assets_dir = static_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    payload = "console.log('" + "x" * 4096 + "');"
+    (assets_dir / "index-big.js").write_text(payload, encoding="utf-8")
+    (assets_dir / "index-abc.css").write_text("body{color:#fff}", encoding="utf-8")
+    _write_index(static_dir, _vite_index("index-big.js", "index-abc.css"))
+
+    client = TestClient(create_app(static_dir=static_dir))
+    response = client.get("/assets/index-big.js", headers={"accept-encoding": "gzip"})
+
+    assert response.status_code == 200
+    assert response.headers["content-encoding"] == "gzip"
+    assert response.text == payload
 
 
 def test_existing_js_asset_overrides_bad_system_mime_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,7 +358,7 @@ def test_stock_index_route_serves_newer_remote_cache(tmp_path: Path) -> None:
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/json")
-    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["cache-control"] == "public, max-age=3600"
     assert response.json()[0][2] == "远程缓存"
     schedule.assert_any_call(ANY, "serve-stock-index")
 

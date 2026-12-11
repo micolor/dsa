@@ -535,7 +535,7 @@
 ### 21.1 A 股 T+1
 
 - **问题**：`_valuate()` 早已用 `is_entry_day` 跳过当日止损/止盈，但信号路径 `_reduce_position()` 没有等价保护——同一天先买后卖能成交。回填重放、同日多轮信号（例如 16:30 自动交易买入 + 18:00 分析产出 reduce）都能造出现实中不可能的同日卖出。
-- **改法**：`_reduce_position()` 在 `position.entry_date == as_of` 时直接返回 `t_plus_one`，不取价、不改仓位。该 disposition 与 `no_cash`/`lot_too_small`/`no_position` 同属「想做但没做成」，照旧被消费（`_PORTFOLIO_CHANGING_DISPOSITIONS` 不含它，不触发重新估值），次日可正常卖出。
+- **改法**：`_reduce_position()` 在 `market == "cn"` 且 `position.entry_date == as_of` 时直接返回 `t_plus_one`，不取价、不改仓位。T+1 只适用于 A 股；港股/美股是 T+0 市场，同日买入后卖出是合法成交。该 disposition 与 `no_cash`/`lot_too_small`/`no_position` 同属「想做但没做成」，照旧被消费（`_PORTFOLIO_CHANGING_DISPOSITIONS` 不含它，不触发重新估值），次日可正常卖出。
 - **Web**：`PaperRecordsList` 的 `dispositionMeta` 新增 `t_plus_one`，`PAPER_TRADING_TEXT` 补 `dispTPlusOne`（zh/en）。`tests/test_paper_disposition_labels.py` 会在漏配时报错。
 
 ### 21.2 A 股最低佣金可配

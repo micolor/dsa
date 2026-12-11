@@ -3488,6 +3488,32 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         ],
         "warning_codes": [],
     },
+    "ANALYSIS_CONTEXT_PACK_ENABLED": {
+        "title": "Analysis Context Pack Enabled",
+        "description": "Build the AnalysisContextPack and inject its low-sensitivity summary into analysis prompts. Disable to skip pack construction entirely.",
+        "category": "base",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "true",
+        "options": [],
+        "validation": {},
+        "display_order": 48,
+        "help_key": "settings.base.analysis_context_pack",
+        "examples": [
+            "ANALYSIS_CONTEXT_PACK_ENABLED=true",
+            "ANALYSIS_CONTEXT_PACK_ENABLED=false",
+        ],
+        "docs": [
+            {
+                "label": "完整指南：环境变量完整列表",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/full-guide.md#环境变量完整列表",
+            },
+        ],
+        "warning_codes": [],
+    },
     "MARKET_REVIEW_REGION": {
         "title": "Market Review Region",
         "description": "Market region for review: cn (A-shares), hk (Hong Kong), us (US stocks), jp (Japan), kr (Korea), or both (all markets).",

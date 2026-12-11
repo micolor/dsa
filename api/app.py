@@ -43,6 +43,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -187,8 +188,16 @@ from src.services.stock_index_remote_service import (
 
 
 _STOCK_INDEX_FILENAME = "stocks.index.json"
+# The frontend appends an hourly ``_t`` cache-buster, so a one-hour public
+# cache is safe and avoids re-downloading the 3MB index on every autocomplete.
 _STOCK_INDEX_HEADERS = {
-    "Cache-Control": "no-cache",
+    "Cache-Control": "public, max-age=3600",
+}
+_IMMUTABLE_ASSET_HEADERS = {
+    "Cache-Control": "public, max-age=31536000, immutable",
+}
+_STATIC_FILE_HEADERS = {
+    "Cache-Control": "public, max-age=3600",
 }
 
 
@@ -371,6 +380,9 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Starlette's GZip middleware excludes ``text/event-stream`` by default,
+    # so SSE task/chat streams keep flushing unbuffered.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     add_auth_middleware(app)
     
@@ -380,6 +392,21 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
     
     app.include_router(api_v1_router, prefix="/api/v1")
     add_error_handlers(app)
+
+    # Bot webhook: DingTalk is the only platform with a registered adapter.
+    # The handler verifies the signature and is configured through
+    # DINGTALK_APP_KEY / DINGTALK_APP_SECRET.
+    @app.post("/bot/dingtalk", include_in_schema=False)
+    async def bot_dingtalk_webhook(request: Request):
+        from bot.handler import handle_webhook_async
+
+        body = await request.body()
+        response = await handle_webhook_async("dingtalk", dict(request.headers), body)
+        return JSONResponse(
+            status_code=response.status_code,
+            content=response.body,
+            headers=response.headers or None,
+        )
     
     # ============================================================
     # 根路由和健康检查
@@ -523,7 +550,11 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
                 )
             if file_path.is_file():
                 relative_path = file_path.relative_to(assets_root).as_posix()
-                return await assets_static_files.get_response(relative_path, request.scope)
+                response = await assets_static_files.get_response(relative_path, request.scope)
+                # Vite emits content-hashed filenames under /assets, so they can
+                # be cached forever and never revalidated.
+                response.headers.update(_IMMUTABLE_ASSET_HEADERS)
+                return response
             return Response(
                 content="asset not found",
                 status_code=404,
@@ -552,7 +583,11 @@ def create_app(static_dir: Optional[Path] = None) -> FastAPI:
                 # Issue #520: Explicitly resolve MIME type to avoid
                 # browsers rejecting JS modules served as text/plain.
                 content_type = _frontend_asset_media_type(str(file_path))
-                return FileResponse(file_path, media_type=content_type)
+                return FileResponse(
+                    file_path,
+                    media_type=content_type,
+                    headers=_STATIC_FILE_HEADERS,
+                )
 
             return _frontend_index_response(static_dir)
     

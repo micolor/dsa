@@ -10,7 +10,9 @@
 """
 
 import logging
-from typing import Any, Mapping, Optional
+import threading
+import time
+from typing import Any, Mapping, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Body
 from fastapi.responses import Response
@@ -64,6 +66,50 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 _DELETE_BY_CODE_BATCH_SIZE = 10_000
+
+# /history/stocks is polled by the dashboard every 30s. Building it decodes
+# the latest context snapshot per stock, so cache the serialized response and
+# key it by the cheap (count, max_id) version instead of re-parsing on every
+# poll. A hard TTL keeps deleted/edited rows from lingering too long.
+_STOCK_BAR_CACHE_TTL_SECONDS = 60.0
+_STOCK_BAR_CACHE_MAX_ENTRIES = 16
+_stock_bar_cache: dict[Tuple[Any, ...], Tuple[float, StockBarResponse]] = {}
+_stock_bar_cache_lock = threading.Lock()
+
+
+def _stock_bar_cache_get(key: Tuple[Any, ...]) -> Optional[StockBarResponse]:
+    now = time.monotonic()
+    with _stock_bar_cache_lock:
+        entry = _stock_bar_cache.get(key)
+        if entry is None:
+            return None
+        cached_at, value = entry
+        if now - cached_at >= _STOCK_BAR_CACHE_TTL_SECONDS:
+            _stock_bar_cache.pop(key, None)
+            return None
+        return value
+
+
+def clear_stock_bar_cache_for_tests() -> None:
+    with _stock_bar_cache_lock:
+        _stock_bar_cache.clear()
+
+
+def _stock_bar_cache_put(key: Tuple[Any, ...], value: StockBarResponse) -> None:
+    now = time.monotonic()
+    with _stock_bar_cache_lock:
+        expired = [
+            cache_key
+            for cache_key, (cached_at, _) in _stock_bar_cache.items()
+            if now - cached_at >= _STOCK_BAR_CACHE_TTL_SECONDS
+        ]
+        for cache_key in expired:
+            _stock_bar_cache.pop(cache_key, None)
+        if len(_stock_bar_cache) >= _STOCK_BAR_CACHE_MAX_ENTRIES:
+            oldest_key = min(_stock_bar_cache, key=lambda item: _stock_bar_cache[item][0])
+            _stock_bar_cache.pop(oldest_key, None)
+        _stock_bar_cache[key] = (now, value)
+
 
 
 def _history_share_image_payload(result: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
@@ -376,6 +422,20 @@ def get_stock_bar(
 
         service = HistoryService(db_manager)
 
+        cache_key = (
+            start.isoformat() if start else None,
+            end.isoformat() if end else None,
+            limit,
+        )
+        try:
+            record_count, max_history_id = db_manager.get_analysis_history_stats()
+        except Exception:
+            record_count, max_history_id = -1, None
+        if record_count >= 0:
+            cached = _stock_bar_cache_get(cache_key + (record_count, max_history_id))
+            if cached is not None:
+                return cached
+
         # Fetch more than limit to compensate for normalization dedup shrinkage
         # (e.g. 002460 + 002460.SZ both initially counted but merged to one)
         fetch_limit = min(limit * 3, 500)
@@ -440,6 +500,9 @@ def get_stock_bar(
                 count_by_candidate.get(candidate, 0)
                 for candidate in candidate_map[norm_code]
             )
+            # Parse the snapshot once and pass the mapping through; the phase
+            # helper accepts both strings and mappings.
+            context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
             items.append(
                 StockBarItem(
                     id=record.id,
@@ -455,13 +518,16 @@ def get_stock_bar(
                     model_used=normalize_model_used(model_used),
                     market_phase_summary=service._display_market_phase_summary(
                         record.code,
-                        getattr(record, "context_snapshot", None),
+                        context_snapshot,
                     ),
                 )
             )
 
         items = items[:limit]
-        return StockBarResponse(total=len(items), items=items)
+        response = StockBarResponse(total=len(items), items=items)
+        if record_count >= 0:
+            _stock_bar_cache_put(cache_key + (record_count, max_history_id), response)
+        return response
 
     except Exception as e:
         logger.error(f"查询个股栏失败: {e}", exc_info=True)

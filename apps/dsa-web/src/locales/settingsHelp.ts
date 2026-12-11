@@ -1312,7 +1312,7 @@ const settingsHelpZhCN: SettingsHelpMap = {
       'CLI 的 --no-context-snapshot 与设为 false 的持久化效果一致。',
     ],
     impact: ['影响历史透明度、回测/诊断可用的上下文快照信息和 Web 报告页的数据来源摘要。'],
-    notes: ['若需要完全关闭 P3-P5 pack 接入，需要回滚相关代码；当前没有运行时 pack 总开关。'],
+    notes: ['若需要完全关闭 P3-P5 pack 接入，可设置 ANALYSIS_CONTEXT_PACK_ENABLED=false。'],
   },
   'settings.base.market_review': {
     title: '大盘分析',
@@ -1326,6 +1326,17 @@ const settingsHelpZhCN: SettingsHelpMap = {
     ],
     impact: ['影响分析报告中大盘概览部分的内容和视觉呈现。'],
     notes: ['大盘分析依赖对应市场的指数数据源可用性。'],
+  },
+  'settings.base.analysis_context_pack': {
+    title: '分析上下文包',
+    summary: '控制是否构建 AnalysisContextPack，并将其低敏摘要注入个股分析 Prompt。',
+    usage: '默认开启。关闭后不再构建 pack，也不会把 pack 摘要注入 Prompt；历史快照和报告读取仍兼容旧数据。',
+    valueNotes: [
+      '该开关影响运行时构建，不删除已保存的历史快照。',
+      '关闭后 Web 报告页不再展示本次运行的 pack 数据质量摘要。',
+    ],
+    impact: ['影响个股分析 Prompt、报告数据质量摘要与历史运行诊断。'],
+    notes: ['仅在排查 pack 相关问题时关闭；关闭会降低数据来源透明度。'],
   },
 };
 
@@ -2581,7 +2592,7 @@ const settingsHelpEnUS: SettingsHelpMap = {
       'The CLI --no-context-snapshot flag has the same persistence effect as setting this to false.',
     ],
     impact: ['Affects historical transparency, diagnostics that rely on context snapshots, and Web report data-source summaries.'],
-    notes: ['To disable the P3-P5 pack integration itself, roll back the related code; there is no runtime pack master switch.'],
+    notes: ['To disable the P3-P5 pack integration itself, set ANALYSIS_CONTEXT_PACK_ENABLED=false.'],
   },
   'settings.base.market_review': {
     title: 'Market Review',
@@ -2595,6 +2606,17 @@ const settingsHelpEnUS: SettingsHelpMap = {
     ],
     impact: ['Affects the market overview section in analysis reports.'],
     notes: ['Market review depends on the availability of index data sources for the selected markets.'],
+  },
+  'settings.base.analysis_context_pack': {
+    title: 'Analysis Context Pack',
+    summary: 'Controls whether AnalysisContextPack is built and its low-sensitivity summary is injected into stock-analysis prompts.',
+    usage: 'Enabled by default. Disabling it skips pack construction and prompt injection; saved history snapshots and report reads remain compatible.',
+    valueNotes: [
+      'This is a runtime build switch; it does not delete saved history snapshots.',
+      'When disabled, the Web report no longer shows this run’s pack data-quality summary.',
+    ],
+    impact: ['Affects analysis prompts, report data-quality summaries, and run diagnostics.'],
+    notes: ['Disable only while troubleshooting pack issues; doing so reduces input transparency.'],
   },
 };
 

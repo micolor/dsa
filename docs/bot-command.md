@@ -224,25 +224,29 @@ class CommandDispatcher:
 
 ## 六、Webhook 路由
 
-各平台的 handler 函数都在 `bot/handler.py`。这些路由**尚未挂载**到 FastAPI 应用，需要自行接入。
+各平台的 handler 函数都在 `bot/handler.py`。钉钉 Webhook 已由 `api/app.py` 内建挂载；其余平台仍**尚未挂载**，需要自行接入。
 
 | 路由 | 方法 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| `/bot/dingtalk` | POST | **可用** | `DingtalkPlatform` 已登记在 `ALL_PLATFORMS` |
+| `/bot/dingtalk` | POST | **已内建挂载** | `api/app.py` 暴露 `POST /bot/dingtalk`，`DingtalkPlatform` 已登记在 `ALL_PLATFORMS` |
 | `/bot/feishu` | POST | 仅 Stream | 用 `feishu_stream.py`；`ALL_PLATFORMS` 里没有 Webhook 适配器 |
 | `/bot/wecom` | POST | 未实现 | 有 handler，无平台适配器 |
 | `/bot/telegram` | POST | 未实现 | 有 handler，无平台适配器 |
 
-在 FastAPI 应用里挂载钉钉 Webhook：
+如需接入其它平台，可复用钉钉的挂载方式（`api/app.py::bot_dingtalk_webhook`）：
 
 ```python
-from bot.handler import handle_dingtalk_webhook
+from bot.handler import handle_webhook_async
+from fastapi.responses import JSONResponse
 
-@app.post("/bot/dingtalk")
-async def dingtalk_webhook(request: Request):
-    headers = dict(request.headers)
-    body = await request.body()
-    return handle_dingtalk_webhook(headers, body)
+@app.post("/bot/<platform>")
+async def platform_webhook(request: Request):
+    response = await handle_webhook_async("<platform>", dict(request.headers), await request.body())
+    return JSONResponse(
+        status_code=response.status_code,
+        content=response.body,
+        headers=response.headers or None,
+    )
 ```
 
 ### 钉钉回调的签名校验

@@ -77,6 +77,31 @@ class HealthEndpointTestCase(unittest.TestCase):
         self.assertEqual(body["status"], "failed")
         self.assertEqual(body["components"]["database"]["status"], "failed")
 
+    def test_api_v1_health_ready_marks_open_breakers_degraded(self):
+        class _OpenBreaker:
+            def get_status(self):
+                return {"akshare_em": "open"}
+
+        with (
+            patch("api.v1.endpoints.health._check_database_ready", return_value=True),
+            patch(
+                "data_provider.realtime_types.get_realtime_circuit_breaker",
+                return_value=_OpenBreaker(),
+            ),
+            patch(
+                "data_provider.realtime_types.get_chip_circuit_breaker",
+                return_value=_OpenBreaker(),
+            ),
+        ):
+            resp = self.client.get("/api/v1/health/ready")
+
+        self.assertEqual(resp.status_code, 200)
+        data_sources = resp.json()["components"]["data_sources"]
+        self.assertEqual(data_sources["status"], "degraded")
+        self.assertIn("realtime:akshare_em", data_sources["detail"]["tripped"])
+        # 熔断只影响行情能力，不应把整个 API 判定为不可用。
+        self.assertEqual(resp.json()["status"], "ok")
+
     def test_root_health_is_not_handled_by_spa_fallback(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             static_dir = Path(temp_dir)

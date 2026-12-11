@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Activity, BarChart3, Bell, BriefcaseBusiness, CalendarClock, Home, Inbox, LogOut, MessageSquareQuote, Settings2, TrendingUp } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
-import { INBOX_OPEN_ALL_EVENT, INBOX_UPDATED_EVENT, inboxApi } from '../../api/inbox';
+import { INBOX_OPEN_ALL_EVENT } from '../../api/inbox';
+import { useInboxUnreadCount } from '../../hooks/useInboxUnreadCount';
 import { useAuth } from '../../contexts/AuthContext';
 import { useAgentChatStore } from '../../stores/agentChatStore';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -84,29 +85,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
   const { t } = useUiLanguage();
   const completionBadge = useAgentChatStore((state) => state.completionBadge);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
-  const [inboxUnread, setInboxUnread] = useState(0);
-
-  // 侧栏只在菜单展开时挂载，这里的轮询生命周期很短；复用铃铛的更新事件，
-  // 让「提醒」入口也能看到未读数，而不是只能看顶栏徽标。
-  useEffect(() => {
-    let active = true;
-    const refreshUnread = async () => {
-      try {
-        const result = await inboxApi.list({ pageSize: 1 });
-        if (active) setInboxUnread(result.unreadCount);
-      } catch {
-        // keep the previous count
-      }
-    };
-    void refreshUnread();
-    window.addEventListener(INBOX_UPDATED_EVENT, refreshUnread);
-    const timer = window.setInterval(refreshUnread, 60_000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      window.removeEventListener(INBOX_UPDATED_EVENT, refreshUnread);
-    };
-  }, []);
+  // Shared with the top-bar bell: one 60s poll feeds both badges.
+  const [inboxUnread] = useInboxUnreadCount();
 
   const navGroups = NAV_GROUPS;
   const isRail = variant === 'rail';

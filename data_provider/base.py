@@ -809,6 +809,24 @@ class DataFetcherManager:
     _daily_source_health_lock = RLock()
     _source_quarantine_alert_fired: set = set()  # 每进程每数据源「可用→熔断」只告警一次，reset 时清空
 
+    # A symbol that every source rejects (delisted, wrong market, bare fund
+    # code, typo) used to be retried through the full failover chain on every
+    # analysis cycle. Keep a short negative cache so one bad code cannot keep
+    # hammering six providers or repeatedly push their circuit breakers open.
+    _SYMBOL_FAILURE_CACHE_TTL_SECONDS = 120.0
+    _SYMBOL_FAILURE_CACHE_MAX_ENTRIES = 1024
+    _symbol_failure_cache: Dict[Tuple[str, str], Tuple[float, str]] = {}
+    _symbol_failure_cache_lock = RLock()
+
+    # Stock-name and fundamental lookups use these process-wide caches so a
+    # manager created per request (the common API pattern) still benefits from
+    # earlier network results. Tests reset them through
+    # ``reset_shared_lookup_caches_for_tests``.
+    _shared_stock_name_cache: Dict[str, str] = {}
+    _shared_stock_name_cache_lock = RLock()
+    _shared_fundamental_cache: Dict[str, Dict[str, Any]] = {}
+    _shared_fundamental_cache_lock = RLock()
+
     @classmethod
     def _get_daily_source_health(cls) -> "CircuitBreaker":
         cfg = None
@@ -870,8 +888,8 @@ class DataFetcherManager:
         self._fetchers_by_name: Dict[str, BaseFetcher] = {}
         self._fetcher_call_locks: Dict[int, RLock] = {}
         self._fetcher_call_locks_lock = RLock()
-        self._stock_name_cache: Dict[str, str] = {}
-        self._stock_name_cache_lock = RLock()
+        self._stock_name_cache: Dict[str, str] = DataFetcherManager._shared_stock_name_cache
+        self._stock_name_cache_lock = DataFetcherManager._shared_stock_name_cache_lock
         
         if fetchers:
             # 按优先级排序
@@ -886,8 +904,8 @@ class DataFetcherManager:
         self._tickflow_fetcher = None
         self._tickflow_api_key: Optional[str] = None
         self._tickflow_lock = RLock()
-        self._fundamental_cache: Dict[str, Dict[str, Any]] = {}
-        self._fundamental_cache_lock = RLock()
+        self._fundamental_cache = DataFetcherManager._shared_fundamental_cache
+        self._fundamental_cache_lock = DataFetcherManager._shared_fundamental_cache_lock
         self._fundamental_timeout_worker_limit = 8
         self._fundamental_timeout_slots = BoundedSemaphore(self._fundamental_timeout_worker_limit)
 
@@ -1052,6 +1070,16 @@ class DataFetcherManager:
 
     @classmethod
     def _record_daily_source_failure(cls, fetcher: BaseFetcher, market: str, error: str) -> None:
+        if cls._is_symbol_lookup_error(error):
+            # A bad code says nothing about source health. Counting it would
+            # let one delisted/fund/typo symbol quarantine every provider.
+            logger.info(
+                "[数据源健康] 跳过无效代码失败计数: %s (%s): %s",
+                fetcher.name,
+                market,
+                error,
+            )
+            return
         key = cls._daily_health_key(fetcher, market)
         breaker = cls._get_daily_source_health()
         was_available = breaker.is_available(key)
@@ -1075,6 +1103,124 @@ class DataFetcherManager:
         """Reset daily source health state for tests/admin diagnostics."""
         cls._get_daily_source_health().reset()
         cls._source_quarantine_alert_fired.clear()
+
+    @classmethod
+    def clear_symbol_failure_cache_for_tests(cls) -> None:
+        with cls._symbol_failure_cache_lock:
+            cls._symbol_failure_cache.clear()
+
+    @classmethod
+    def reset_shared_lookup_caches_for_tests(cls) -> None:
+        with cls._shared_stock_name_cache_lock:
+            cls._shared_stock_name_cache.clear()
+        with cls._shared_fundamental_cache_lock:
+            cls._shared_fundamental_cache.clear()
+
+    # Cross-source reconciliation intentionally fetches the fallback source a
+    # second time. The same stock is often analysed repeatedly (dashboard +
+    # scheduled task + agent), so remember recent checks per process.
+    _DAILY_RECONCILIATION_CACHE_TTL_SECONDS = 600.0
+    _daily_reconciliation_cache: Dict[Tuple[Any, ...], float] = {}
+    _daily_reconciliation_cache_lock = RLock()
+
+    @classmethod
+    def _should_reconcile_daily(
+        cls,
+        stock_code: str,
+        market: str,
+        start_date: Optional[str],
+        end_date: Optional[str],
+        days: int,
+        primary_source: str,
+        secondary_source: str,
+    ) -> bool:
+        key = (
+            stock_code,
+            market,
+            start_date or "",
+            end_date or "",
+            int(days),
+            primary_source,
+            secondary_source,
+        )
+        now = time.monotonic()
+        with cls._daily_reconciliation_cache_lock:
+            checked_at = cls._daily_reconciliation_cache.get(key)
+            if checked_at is not None and now - checked_at < cls._DAILY_RECONCILIATION_CACHE_TTL_SECONDS:
+                return False
+            # Opportunistic cleanup keeps the dict bounded.
+            if len(cls._daily_reconciliation_cache) > 2048:
+                expired = [
+                    cache_key
+                    for cache_key, ts in cls._daily_reconciliation_cache.items()
+                    if now - ts >= cls._DAILY_RECONCILIATION_CACHE_TTL_SECONDS
+                ]
+                for cache_key in expired:
+                    cls._daily_reconciliation_cache.pop(cache_key, None)
+            cls._daily_reconciliation_cache[key] = now
+            return True
+
+    @classmethod
+    def clear_daily_reconciliation_cache_for_tests(cls) -> None:
+        with cls._daily_reconciliation_cache_lock:
+            cls._daily_reconciliation_cache.clear()
+
+    @classmethod
+    def _get_cached_symbol_failure(cls, stock_code: str, market: str) -> Optional[str]:
+        key = (stock_code, market)
+        now = time.monotonic()
+        with cls._symbol_failure_cache_lock:
+            entry = cls._symbol_failure_cache.get(key)
+            if entry is None:
+                return None
+            cached_at, message = entry
+            if now - cached_at >= cls._SYMBOL_FAILURE_CACHE_TTL_SECONDS:
+                cls._symbol_failure_cache.pop(key, None)
+                return None
+            return message
+
+    @classmethod
+    def _cache_symbol_failure(cls, stock_code: str, market: str, message: str) -> None:
+        key = (stock_code, market)
+        now = time.monotonic()
+        with cls._symbol_failure_cache_lock:
+            expired = [
+                cache_key
+                for cache_key, (cached_at, _) in cls._symbol_failure_cache.items()
+                if now - cached_at >= cls._SYMBOL_FAILURE_CACHE_TTL_SECONDS
+            ]
+            for cache_key in expired:
+                cls._symbol_failure_cache.pop(cache_key, None)
+            if key not in cls._symbol_failure_cache and len(cls._symbol_failure_cache) >= cls._SYMBOL_FAILURE_CACHE_MAX_ENTRIES:
+                oldest_key = min(
+                    cls._symbol_failure_cache,
+                    key=lambda item: cls._symbol_failure_cache[item][0],
+                )
+                cls._symbol_failure_cache.pop(oldest_key, None)
+            cls._symbol_failure_cache[key] = (now, message)
+
+    @staticmethod
+    def _is_symbol_lookup_error(error: str) -> bool:
+        """Return True for errors that mean the symbol itself is invalid.
+
+        These are per-code failures, not source outages, so they must not push
+        the market-wide circuit breaker open.
+        """
+        text = str(error or "").lower()
+        if not text:
+            return False
+        markers = (
+            "无法确定股票",
+            "股票代码不存在",
+            "不支持的股票代码",
+            "invalid stock code",
+            "invalid symbol",
+            "unknown symbol",
+            "symbol not found",
+            "no such symbol",
+            "security not found",
+        )
+        return any(marker in text for marker in markers)
 
     def _get_cached_stock_name(self, stock_code: str) -> Optional[str]:
         self._ensure_concurrency_guards()
@@ -1535,10 +1681,21 @@ class DataFetcherManager:
         is_kr = (not is_us) and (not is_hk) and _is_kr_market(stock_code)
         is_tw = (not is_us) and (not is_hk) and _is_tw_market(stock_code)
         market = "us" if is_us else "hk" if is_hk else "jp" if is_jp else "kr" if is_kr else "tw" if is_tw else "cn"
+        cached_symbol_failure = self._get_cached_symbol_failure(stock_code, market)
+        if cached_symbol_failure:
+            logger.info(
+                "[数据源] %s 在 %.0fs 内已被判定为无效代码，跳过全源重试（%s）",
+                stock_code,
+                self._SYMBOL_FAILURE_CACHE_TTL_SECONDS,
+                cached_symbol_failure,
+            )
+            raise DataFetchError(cached_symbol_failure)
         if market != "cn":
             fetchers = self._filter_daily_fetchers_for_market(fetchers, market)
         fetchers = self._filter_fetchers_by_capability(fetchers, capability="daily_data")
         total_fetchers = len(fetchers)
+        symbol_lookup_errors = 0
+        non_symbol_errors = 0
 
         if total_fetchers == 0:
             market_label = "美股指数" if is_us_index else "美股" if is_us else "港股" if is_hk else "台股" if is_tw else "A股"
@@ -1571,6 +1728,8 @@ class DataFetcherManager:
                         continue
                     if not self._is_daily_source_available(fetcher, market):
                         errors.append(self._daily_source_unavailable_error(fetcher))
+                        # A cooled-down source never evaluated the symbol.
+                        non_symbol_errors += 1
                         break
                     attempt_start = time.time()
                     try:
@@ -1613,18 +1772,27 @@ class DataFetcherManager:
                             if reconcile and fallback_to:
                                 from src.config import get_config as _get_config
                                 if getattr(_get_config(), "data_quality_reconciliation_enabled", True):
-                                    try:
-                                        cross_df = self._call_fetcher_method(
-                                            self._get_fetcher_by_name(fallback_to, capability="daily_data"),
-                                            "get_daily_data",
-                                            stock_code=stock_code, start_date=start_date, end_date=end_date, days=days,
-                                        )
-                                        self._reconcile_daily_cross_source(
-                                            df, cross_df, market=market, stock_code=stock_code,
-                                            primary_source=fetcher.name, secondary_source=fallback_to,
-                                        )
-                                    except Exception as exc:  # noqa: BLE001
-                                        logger.warning("数据质量日K对账取数异常: %s", exc)
+                                    if self._should_reconcile_daily(
+                                        stock_code,
+                                        market,
+                                        start_date,
+                                        end_date,
+                                        days,
+                                        fetcher.name,
+                                        fallback_to,
+                                    ):
+                                        try:
+                                            cross_df = self._call_fetcher_method(
+                                                self._get_fetcher_by_name(fallback_to, capability="daily_data"),
+                                                "get_daily_data",
+                                                stock_code=stock_code, start_date=start_date, end_date=end_date, days=days,
+                                            )
+                                            self._reconcile_daily_cross_source(
+                                                df, cross_df, market=market, stock_code=stock_code,
+                                                primary_source=fetcher.name, secondary_source=fallback_to,
+                                            )
+                                        except Exception as exc:  # noqa: BLE001
+                                            logger.warning("数据质量日K对账取数异常: %s", exc)
                             return df, fetcher.name
                         duration_ms = int((time.time() - attempt_start) * 1000)
                         record_provider_run(
@@ -1660,16 +1828,26 @@ class DataFetcherManager:
                         )
                         self._record_daily_source_failure(fetcher, market, error_reason)
                         errors.append(error_msg)
+                        if self._is_symbol_lookup_error(error_reason):
+                            symbol_lookup_errors += 1
+                        else:
+                            non_symbol_errors += 1
                     break
 
             error_summary = f"{market_label} {stock_code} 获取失败:\n" + "\n".join(errors)
             elapsed = time.time() - request_start
             logger.error(f"[数据源终止] {stock_code} 获取失败: elapsed={elapsed:.2f}s\n{error_summary}")
+            # Only cache when the failures actually point at the symbol. A
+            # network/timeout outage says nothing about the code and must not
+            # suppress retries for the next two minutes.
+            if symbol_lookup_errors and not non_symbol_errors:
+                self._cache_symbol_failure(stock_code, market, error_summary)
             raise DataFetchError(error_summary)
 
         for attempt, fetcher in enumerate(fetchers, start=1):
             if not self._is_daily_source_available(fetcher, market):
                 errors.append(self._daily_source_unavailable_error(fetcher))
+                non_symbol_errors += 1
                 continue
             attempt_start = time.time()
             fallback_to = fetchers[attempt].name if attempt < total_fetchers else None
@@ -1710,18 +1888,27 @@ class DataFetcherManager:
                     if reconcile and fallback_to:
                         from src.config import get_config as _get_config
                         if getattr(_get_config(), "data_quality_reconciliation_enabled", True):
-                            try:
-                                cross_df = self._call_fetcher_method(
-                                    self._get_fetcher_by_name(fallback_to, capability="daily_data"),
-                                    "get_daily_data",
-                                    stock_code=stock_code, start_date=start_date, end_date=end_date, days=days,
-                                )
-                                self._reconcile_daily_cross_source(
-                                    df, cross_df, market=market, stock_code=stock_code,
-                                    primary_source=fetcher.name, secondary_source=fallback_to,
-                                )
-                            except Exception as exc:  # noqa: BLE001
-                                logger.warning("数据质量日K对账取数异常: %s", exc)
+                            if self._should_reconcile_daily(
+                                stock_code,
+                                market,
+                                start_date,
+                                end_date,
+                                days,
+                                fetcher.name,
+                                fallback_to,
+                            ):
+                                try:
+                                    cross_df = self._call_fetcher_method(
+                                        self._get_fetcher_by_name(fallback_to, capability="daily_data"),
+                                        "get_daily_data",
+                                        stock_code=stock_code, start_date=start_date, end_date=end_date, days=days,
+                                    )
+                                    self._reconcile_daily_cross_source(
+                                        df, cross_df, market=market, stock_code=stock_code,
+                                        primary_source=fetcher.name, secondary_source=fallback_to,
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.warning("数据质量日K对账取数异常: %s", exc)
                     return df, fetcher.name
                 duration_ms = int((time.time() - attempt_start) * 1000)
                 record_provider_run(
@@ -1758,6 +1945,10 @@ class DataFetcherManager:
                 )
                 self._record_daily_source_failure(fetcher, market, error_reason)
                 errors.append(error_msg)
+                if self._is_symbol_lookup_error(error_reason):
+                    symbol_lookup_errors += 1
+                else:
+                    non_symbol_errors += 1
                 if attempt < total_fetchers:
                     next_fetcher = fetchers[attempt]
                     logger.info(f"[数据源切换] {stock_code}: [{fetcher.name}] -> [{next_fetcher.name}]")
@@ -1768,6 +1959,8 @@ class DataFetcherManager:
         error_summary = f"所有数据源获取 {stock_code} 失败:\n" + "\n".join(errors)
         elapsed = time.time() - request_start
         logger.error(f"[数据源终止] {stock_code} 获取失败: elapsed={elapsed:.2f}s\n{error_summary}")
+        if symbol_lookup_errors and not non_symbol_errors:
+            self._cache_symbol_failure(stock_code, market, error_summary)
         raise DataFetchError(error_summary)
     
     @property

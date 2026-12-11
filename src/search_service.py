@@ -1840,10 +1840,16 @@ class SearXNGSearchProvider(BaseSearchProvider):
     PUBLIC_INSTANCES_MAX_ATTEMPTS = 3
     PUBLIC_INSTANCES_TIMEOUT_SECONDS = 5
     SELF_HOSTED_TIMEOUT_SECONDS = 10
+    # Public instances fail frequently (429/503/418). Without per-instance
+    # memory the same dead host is retried on every search, burning the whole
+    # 3×5s budget. Cooldown bad hosts for ten minutes.
+    INSTANCE_FAILURE_COOLDOWN_SECONDS = 600.0
 
     _public_instances_cache: Optional[Tuple[float, List[str]]] = None
     _public_instances_stale_retry_after: float = 0.0
     _public_instances_lock = threading.Lock()
+    _instance_cooldown_until: Dict[str, float] = {}
+    _instance_cooldown_lock = threading.Lock()
 
     def __init__(self, base_urls: Optional[List[str]] = None, *, use_public_instances: bool = False):
         normalized_base_urls = [url.rstrip("/") for url in (base_urls or []) if url.strip()]
@@ -1863,6 +1869,36 @@ class SearXNGSearchProvider(BaseSearchProvider):
         with cls._public_instances_lock:
             cls._public_instances_cache = None
             cls._public_instances_stale_retry_after = 0.0
+        with cls._instance_cooldown_lock:
+            cls._instance_cooldown_until.clear()
+
+    @classmethod
+    def _usable_candidates(cls, pool: List[str]) -> List[str]:
+        if not pool:
+            return []
+        now = time.time()
+        with cls._instance_cooldown_lock:
+            cooled = {
+                url
+                for url, until in cls._instance_cooldown_until.items()
+                if until > now
+            }
+        usable = [url for url in pool if url not in cooled]
+        # If every instance is cooling down, allow a probe rather than
+        # disabling search entirely; a successful probe clears the cooldown.
+        return usable or list(pool)
+
+    @classmethod
+    def _record_instance_failure(cls, base_url: str) -> None:
+        with cls._instance_cooldown_lock:
+            cls._instance_cooldown_until[base_url] = (
+                time.time() + cls.INSTANCE_FAILURE_COOLDOWN_SECONDS
+            )
+
+    @classmethod
+    def _clear_instance_failure(cls, base_url: str) -> None:
+        with cls._instance_cooldown_lock:
+            cls._instance_cooldown_until.pop(base_url, None)
 
     @staticmethod
     def _parse_http_error(response) -> str:
@@ -2155,14 +2191,14 @@ class SearXNGSearchProvider(BaseSearchProvider):
         start_time = time.time()
         if self._base_urls:
             candidates = self._rotate_candidates(
-                self._base_urls,
+                self._usable_candidates(self._base_urls),
                 max_attempts=len(self._base_urls),
             )
             retry_enabled = True
             timeout = self.SELF_HOSTED_TIMEOUT_SECONDS
             empty_error = "SearXNG 未配置可用实例"
         elif self._use_public_instances:
-            public_instances = self._get_public_instances()
+            public_instances = self._usable_candidates(self._get_public_instances())
             candidates = self._rotate_candidates(
                 public_instances,
                 max_attempts=min(len(public_instances), self.PUBLIC_INSTANCES_MAX_ATTEMPTS),
@@ -2198,6 +2234,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
             )
             response.search_time = time.time() - start_time
             if response.success:
+                self._clear_instance_failure(base_url)
                 logger.info(
                     "[%s] 搜索 '%s' 成功，实例=%s，返回 %s 条结果，耗时 %.2fs",
                     self.name,
@@ -2208,6 +2245,7 @@ class SearXNGSearchProvider(BaseSearchProvider):
                 )
                 return response
 
+            self._record_instance_failure(base_url)
             errors.append(f"{base_url}: {response.error_message or '未知错误'}")
             logger.warning("[%s] 实例 %s 搜索失败: %s", self.name, base_url, response.error_message)
 

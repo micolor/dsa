@@ -326,12 +326,13 @@ class HistoryService:
         raw_result = parse_json_field(getattr(record, "raw_result", None))
         model_used = raw_result.get("model_used") if isinstance(raw_result, dict) else None
         display_code = self._display_stock_code(record.code)
-        market_fields = self._extract_history_market_fields(
-            getattr(record, "context_snapshot", None)
-        )
+        # Decode the (potentially large) snapshot once and pass the mapping
+        # through all list helpers instead of re-running json.loads per field.
+        context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
+        market_fields = self._extract_history_market_fields(context_snapshot)
         market_phase_summary = self._display_market_phase_summary(
             record.code,
-            getattr(record, "context_snapshot", None),
+            context_snapshot,
         )
         action_fields = self._decision_action_fields_for_record(record, raw_result)
 
@@ -341,9 +342,7 @@ class HistoryService:
             "stock_code": display_code,
             "stock_name": record.name,
             "report_type": record.report_type,
-            "region": self._extract_market_review_region(
-                getattr(record, "context_snapshot", None)
-            ),
+            "region": self._extract_market_review_region(context_snapshot),
             "trend_prediction": record.trend_prediction,
             "analysis_summary": record.analysis_summary,
             "sentiment_score": record.sentiment_score,

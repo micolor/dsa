@@ -11856,6 +11856,30 @@
         }
       }
     },
+    "/api/v1/health/data-sources": {
+      "get": {
+        "tags": [
+          "Health"
+        ],
+        "summary": "Data-source diagnostics",
+        "description": "Read-only view of realtime/chip/daily circuit breakers. Useful for the data-source doctor page and for debugging 'no data' reports.",
+        "operationId": "health_data_sources_api_v1_health_data_sources_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Health Data Sources Api V1 Health Data Sources Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/health": {
       "get": {
         "tags": [

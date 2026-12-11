@@ -327,6 +327,10 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         with patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
             "src.services.runtime_scheduler.threading.Thread",
             _NoopThread,
+        ), patch.object(
+            RuntimeSchedulerService,
+            "_run_in_background_thread",
+            staticmethod(lambda target: target()),
         ):
             service.reconcile_from_config()
             old_jobs = fake_schedule.get_jobs()
@@ -363,12 +367,47 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         with patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
             "src.services.runtime_scheduler.threading.Thread",
             _NoopThread,
+        ), patch.object(
+            RuntimeSchedulerService,
+            "_run_in_background_thread",
+            staticmethod(lambda target: target()),
         ):
             service.reconcile_from_config(run_immediately=True)
             config.schedule_times = ["15:10"]
             service.reconcile_from_config()
 
         self.assertEqual(calls, ["run"])
+
+    def test_scheduled_daily_task_is_dispatched_off_the_scheduler_thread(self) -> None:
+        fake_schedule = _FakeScheduleModule()
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["09:20"],
+        )
+        dispatched = []
+
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            task_runner=lambda *_args: None,
+        )
+        service._reload_config = lambda: config
+
+        with patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ), patch.object(
+            RuntimeSchedulerService,
+            "_run_in_background_thread",
+            staticmethod(lambda target: dispatched.append(target)),
+        ):
+            service.reconcile_from_config()
+            fake_schedule.run_pending()
+
+        # The scheduler callback must not execute the analysis inline; it only
+        # hands it to a background thread.
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0], service._run_analysis_once)
 
     def test_start_registers_event_monitor_background_task(self) -> None:
         class _FakeScheduler:

@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Bell, CheckCheck, Inbox, X } from 'lucide-react';
 import { INBOX_OPEN_ALL_EVENT, INBOX_UPDATED_EVENT, inboxApi, type InboxItem, type InboxType } from '../../api/inbox';
 import { systemConfigApi } from '../../api/systemConfig';
+import { useInboxUnreadCount } from '../../hooks/useInboxUnreadCount';
 import { Button } from '../common';
 import { Drawer } from '../common';
 import { ReportMarkdownBody } from '../report/ReportMarkdownBody';
@@ -40,7 +41,7 @@ export const ProactiveInboxBell: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const [open, setOpen] = useState(false);
   const [unreadItems, setUnreadItems] = useState<InboxItem[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [unreadCount, setUnreadCount] = useInboxUnreadCount();
   const [loadingUnread, setLoadingUnread] = useState(false);
   const [error, setError] = useState('');
   const [allOpen, setAllOpen] = useState(false);
@@ -66,7 +67,7 @@ export const ProactiveInboxBell: React.FC = () => {
     } finally {
       setLoadingUnread(false);
     }
-  }, [t]);
+  }, [setUnreadCount, t]);
 
   const loadAll = useCallback(async (targetPage = 1, append = false) => {
     setAllLoading(true);
@@ -86,31 +87,20 @@ export const ProactiveInboxBell: React.FC = () => {
     } finally {
       setAllLoading(false);
     }
-  }, [allFilter, t]);
+  }, [allFilter, setUnreadCount, t]);
 
   useEffect(() => {
-    let active = true;
-    const refreshUnread = async () => {
-      if (open) {
-        // 下拉打开时直接刷新新消息列表，而不只是改徽标。
-        if (active) await loadUnread();
-        return;
-      }
-      try {
-        const result = await inboxApi.list({ pageSize: 1 });
-        if (active) setUnreadCount(result.unreadCount);
-      } catch {
-        // keep the previous badge
-      }
+    // Badge polling lives in the shared useInboxUnreadCount hook so the top
+    // bar and sidebar do not each hit /inbox every minute. This listener only
+    // keeps the open dropdown list in sync when another surface marks items.
+    if (!open) {
+      return undefined;
+    }
+    const handleInboxUpdated = () => {
+      void loadUnread();
     };
-    if (!open) void refreshUnread();
-    const timer = window.setInterval(refreshUnread, 60_000);
-    window.addEventListener(INBOX_UPDATED_EVENT, refreshUnread);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      window.removeEventListener(INBOX_UPDATED_EVENT, refreshUnread);
-    };
+    window.addEventListener(INBOX_UPDATED_EVENT, handleInboxUpdated);
+    return () => window.removeEventListener(INBOX_UPDATED_EVENT, handleInboxUpdated);
   }, [loadUnread, open]);
 
   useEffect(() => {
@@ -161,7 +151,7 @@ export const ProactiveInboxBell: React.FC = () => {
       // The item remains visible so the user can retry.
       return item;
     }
-  }, []);
+  }, [setUnreadCount]);
 
   const openItem = useCallback(async (item: InboxItem) => {
     setSelected(item);
@@ -207,7 +197,7 @@ export const ProactiveInboxBell: React.FC = () => {
     } catch {
       // keep state; the next open retries
     }
-  }, []);
+  }, [setUnreadCount]);
 
   const markItemUnread = useCallback(async (item: InboxItem): Promise<InboxItem> => {
     try {
@@ -226,7 +216,7 @@ export const ProactiveInboxBell: React.FC = () => {
       // keep state
       return item;
     }
-  }, []);
+  }, [setUnreadCount]);
 
   const markUnread = useCallback(async () => {
     if (!selected) return;

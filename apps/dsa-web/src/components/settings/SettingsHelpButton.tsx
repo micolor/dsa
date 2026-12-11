@@ -4,7 +4,7 @@ import type React from 'react';
 import { createPortal } from 'react-dom';
 import type { SystemConfigFieldSchema } from '../../types/systemConfig';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
-import { getSettingsHelpContent } from '../../locales/settingsHelp';
+import type { SettingsHelpContent } from '../../locales/settingsHelp';
 import { useEscTopLayer } from '../../hooks/useEscTopLayer';
 import { cn } from '../../utils/cn';
 import { Tooltip } from '../common';
@@ -101,7 +101,8 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
   description,
 }) => {
   const { language, t } = useUiLanguage();
-  const help = getSettingsHelpContent(helpKey ?? schema?.helpKey, description, language);
+  const [help, setHelp] = useState<SettingsHelpContent | null>(null);
+  const [helpLoadFailed, setHelpLoadFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const { modalRef, isCovered } = useEscTopLayer();
   const buttonRef = useRef<HTMLButtonElement | null>(null);
@@ -114,6 +115,31 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
   const helpButtonLabel = language === 'en'
     ? `View ${title} configuration help`
     : `查看 ${title} 配置说明`;
+
+  // Load the (large) help copy only when the dialog is opened. The page and
+  // field rows no longer import the map eagerly.
+  useEffect(() => {
+    if (!open) {
+      return undefined;
+    }
+    let active = true;
+    setHelpLoadFailed(false);
+    void import('../../locales/settingsHelp')
+      .then(({ getSettingsHelpContent }) => {
+        if (active) {
+          setHelp(getSettingsHelpContent(helpKey ?? schema?.helpKey, description, language));
+        }
+      })
+      .catch(() => {
+        // A failed chunk load must not leave the dialog spinning forever.
+        if (active) {
+          setHelpLoadFailed(true);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [description, helpKey, language, open, schema?.helpKey]);
 
   useEffect(() => {
     if (!open) {
@@ -188,10 +214,6 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
     [modalRef],
   );
 
-  if (!help) {
-    return null;
-  }
-
   return (
     <>
       <Tooltip content={t('settings.helpTooltip')}>
@@ -240,10 +262,10 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
                       </p>
                     ) : null}
                     <h2 id={titleId} className="mt-1 text-lg font-semibold text-foreground">
-                      {help.title || title}
+                      {help?.title || title}
                     </h2>
-                    {help.summary ? (
-                      <p className="mt-2 text-sm leading-6 text-secondary-text">{help.summary}</p>
+                    {help?.summary ? (
+                      <p className="mt-2 text-sm leading-6 text-secondary-text">{help?.summary}</p>
                     ) : null}
                   </div>
                   <button
@@ -258,12 +280,19 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
                 </div>
 
                 <div className="space-y-5 overflow-y-auto px-5 py-5">
+                  {!help ? (
+                    <p className="text-sm text-secondary-text">
+                      {helpLoadFailed
+                        ? description || t('settings.helpTitleFallback')
+                        : `${t('common.loading')}...`}
+                    </p>
+                  ) : null}
                   <HelpSection title={t('settings.helpPurpose')}>
-                    {help.usage ? <p className="text-sm leading-6 text-secondary-text">{help.usage}</p> : null}
+                    {help?.usage ? <p className="text-sm leading-6 text-secondary-text">{help?.usage}</p> : null}
                   </HelpSection>
 
                   <HelpSection title={t('settings.helpValueNotes')}>
-                    <HelpList items={help.valueNotes} />
+                    <HelpList items={help?.valueNotes} />
                   </HelpSection>
 
                   {hasItems(examples) ? (
@@ -273,11 +302,11 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
                   ) : null}
 
                   <HelpSection title={t('settings.helpImpact')}>
-                    <HelpList items={help.impact} />
+                    <HelpList items={help?.impact} />
                   </HelpSection>
 
                   <HelpSection title={t('settings.helpNotes')}>
-                    <HelpList items={help.notes} />
+                    <HelpList items={help?.notes} />
                   </HelpSection>
 
                   {hasItems(docs) ? (

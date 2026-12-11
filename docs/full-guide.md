@@ -484,6 +484,7 @@ daily_stock_analysis/
 | `MAX_WORKERS` | 并发线程数 | `3` |
 | `MARKET_REVIEW_ENABLED` | 启用大盘复盘 | `true` |
 | `DAILY_MARKET_CONTEXT_ENABLED` | 将当日大盘环境摘要注入个股分析 Prompt，并在高风险/退潮环境下软化激进买入建议；默认开启，设为 `false` 后仍可运行大盘复盘 | `true` |
+| `ANALYSIS_CONTEXT_PACK_ENABLED` | 构建 AnalysisContextPack 并注入低敏摘要与 overview；设为 `false` 后新分析不再构建 pack，已保存的历史 overview 仍可读取 | `true` |
 | `MARKET_REVIEW_REGION` | 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、jp(日股)、kr(韩股)、both(五市场)，us/jp/kr 适合仅关注单区域用户 | `cn` |
 | `MARKET_REVIEW_COLOR_SCHEME` | 大盘复盘指数涨跌颜色：`green_up`=绿涨红跌（默认），`red_up`=红涨绿跌 | `green_up` |
 | `MARKET_REVIEW_DATA_TIMEOUT_SECONDS` | 单轮大盘复盘的取数时间预算（秒）。指数/涨跌统计/行业榜/概念榜并行拉取，超时的数据块按缺失处理并写入运行流，不再拖住整轮复盘 | `45` |

@@ -194,25 +194,29 @@ class BotCommand(ABC):
 ## 6. Webhook Routes
 
 Handler functions for each platform live in `bot/handler.py`.
-These routes are **not yet wired** into the FastAPI application — you must mount them manually.
+The DingTalk webhook is wired into the FastAPI application by `api/app.py`; the other routes are **not yet wired** — you must mount them manually.
 
 | Route | Method | Status | Notes |
 |-------|--------|--------|-------|
-| `/bot/dingtalk` | POST | **Ready** | `DingtalkPlatform` is registered in `ALL_PLATFORMS` |
+| `/bot/dingtalk` | POST | **Wired** | `api/app.py` exposes `POST /bot/dingtalk`; `DingtalkPlatform` is registered in `ALL_PLATFORMS` |
 | `/bot/feishu` | POST | Stream only | Use `feishu_stream.py`; no Webhook adapter in `ALL_PLATFORMS` |
 | `/bot/wecom` | POST | Not implemented | Handler exists but no platform adapter |
 | `/bot/telegram` | POST | Not implemented | Handler exists but no platform adapter |
 
-To mount the DingTalk webhook in your FastAPI app:
+To wire another platform, follow the DingTalk mount in `api/app.py`:
 
 ```python
-from bot.handler import handle_dingtalk_webhook
+from bot.handler import handle_webhook_async
+from fastapi.responses import JSONResponse
 
-@app.post("/bot/dingtalk")
-async def dingtalk_webhook(request: Request):
-    headers = dict(request.headers)
-    body = await request.body()
-    return handle_dingtalk_webhook(headers, body)
+@app.post("/bot/<platform>")
+async def platform_webhook(request: Request):
+    response = await handle_webhook_async("<platform>", dict(request.headers), await request.body())
+    return JSONResponse(
+        status_code=response.status_code,
+        content=response.body,
+        headers=response.headers or None,
+    )
 ```
 
 ### DingTalk callback signature verification

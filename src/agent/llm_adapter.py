@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+import src.llm.env_defaults  # noqa: F401  (must precede ``import litellm``)
+
 import litellm
 from litellm import Router
 from src.agent.stream_events import stream_event

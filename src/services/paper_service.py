@@ -1038,7 +1038,12 @@ class PaperService:
 
     def get_positions(self, account_id: int, limit: int = 200) -> List[Dict[str, Any]]:
         positions = self.paper_repo.list_positions(account_id, limit=limit)
-        realized = self._realized_pnl_by_code(account_id)
+        # 已实现盈亏只在有已平仓持仓时才需要；账户全是 open 仓位时省掉一次聚合查询。
+        realized = (
+            self._realized_pnl_by_code(account_id)
+            if any(p.status == "closed" for p in positions)
+            else {}
+        )
         return [
             {
                 "stock_code": p.stock_code,
@@ -1288,10 +1293,17 @@ class PaperService:
         if position is None:
             return _NO_POSITION
 
+        market = (
+            getattr(position, "market", None)
+            or get_market_for_stock(code)
+            or signal.market
+        )
+
         # A 股 T+1：当日买入的股份当日不可卖。卖出信号可能来自同日的另一轮分析/
         # 回填重放，真实券商必然拒单，模拟盘也不能造出 T+0 成交。
+        # 港股/美股是 T+0 市场，同日卖出是合法成交，不能套用 A 股规则。
         # （收盘估值侧的当日止损/止盈已由 `_valuate` 的 `is_entry_day` 跳过。）
-        if position.entry_date is not None and position.entry_date == as_of:
+        if market == "cn" and position.entry_date is not None and position.entry_date == as_of:
             return _T_PLUS_ONE
 
         # 卖出与买入使用同一套行情可用性口径：拿不到当日 bar 就留给后续
@@ -1299,7 +1311,6 @@ class PaperService:
         sell_price = self._close_price(code, as_of)
         if not sell_price or sell_price <= 0:
             return _DATA_UNAVAILABLE
-        market = getattr(position, "market", None) or signal.market
         sell_price = self._apply_slippage(sell_price, "sell")
 
         quantity = float(position.quantity or 0) * fraction

@@ -107,6 +107,29 @@ def _reset_portfolio_cache():
 
     portfolio_cache.clear()
     try:
+        # DataFetcherManager shares stock-name/fundamental caches across
+        # instances now; clear them so a lookup cached by one test cannot make
+        # a later test skip its mocked network call.
+        from data_provider.base import DataFetcherManager
+
+        DataFetcherManager.reset_shared_lookup_caches_for_tests()
+        DataFetcherManager.clear_symbol_failure_cache_for_tests()
+        DataFetcherManager.clear_daily_reconciliation_cache_for_tests()
+    except Exception:
+        pass
+    try:
+        from src.services.portfolio_service import clear_quote_refresh_state_for_tests
+
+        clear_quote_refresh_state_for_tests()
+    except Exception:
+        pass
+    try:
+        from api.v1.endpoints.history import clear_stock_bar_cache_for_tests
+
+        clear_stock_bar_cache_for_tests()
+    except Exception:
+        pass
+    try:
         from api.v1.endpoints import portfolio as portfolio_endpoints
 
         portfolio_endpoints._PRICE_HISTORY_CACHE.clear()

@@ -3007,6 +3007,8 @@ class StockAnalysisPipeline:
         code: str,
         query_id: str,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if not getattr(self.config, "analysis_context_pack_enabled", True):
+            return "", None
         try:
             pack = AnalysisContextBuilder.build(artifacts)
             summary = format_analysis_context_pack_prompt_section(

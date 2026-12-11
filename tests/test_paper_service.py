@@ -160,6 +160,31 @@ def test_same_day_sell_is_blocked_by_t_plus_one(isolated_db, service):
     assert service.process_signal(next_day_sig.id)["disposition"] in {"reduced", "closed"}
 
 
+def test_same_day_sell_is_allowed_for_t_plus_zero_markets(isolated_db, service):
+    """T+1 只适用于 A 股；港股/美股是 T+0，当日买入后可以立刻卖出。"""
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "00700", d1, 100, 100, 100, 100)
+    buy_sig = _make_signal(
+        isolated_db,
+        action="buy",
+        code="00700",
+        market="hk",
+        entry_high=100.0,
+        created_at=datetime(2026, 1, 5),
+    )
+    assert service.process_signal(buy_sig.id)["disposition"] == "opened"
+
+    reduce_sig = _make_signal(
+        isolated_db,
+        action="reduce",
+        code="00700",
+        market="hk",
+        created_at=datetime(2026, 1, 5),
+    )
+    result = service.process_signal(reduce_sig.id)
+    assert result["disposition"] in {"reduced", "closed"}
+
+
 def test_min_commission_is_configurable(isolated_db, monkeypatch):
     """A 股最低佣金可由 PAPER_MIN_COMMISSION 覆盖（不少券商已免 5 元）。"""
     amount = 14098.0

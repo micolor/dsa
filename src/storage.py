@@ -3166,6 +3166,20 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(1)
             ).scalar_one_or_none()
     
+    def get_analysis_history_stats(self) -> Tuple[int, Optional[int]]:
+        """Return ``(record_count, max_id)`` for cheap cache-version checks.
+
+        Read-only and indexed by the primary key, so callers can use it as a
+        cache key without loading any history payloads.
+        """
+        from sqlalchemy import func
+
+        with self.get_session() as session:
+            total, max_id = session.execute(
+                select(func.count(AnalysisHistory.id), func.max(AnalysisHistory.id))
+            ).one()
+            return int(total or 0), max_id
+
     def get_analysis_history_paginated(
         self,
         code: Optional[Union[str, List[str]]] = None,
@@ -4620,23 +4634,47 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(limit)
             )
             rows = session.execute(stmt).all()
+            session_ids = [row.session_id for row in rows]
+
+            # Fetch the first user message per session in one query instead of
+            # one SELECT per session (limit defaults to 50).
+            title_by_session: Dict[str, Optional[str]] = {}
+            if session_ids:
+                ranked_titles = (
+                    select(
+                        ConversationMessage.session_id,
+                        ConversationMessage.content,
+                        func.row_number()
+                        .over(
+                            partition_by=ConversationMessage.session_id,
+                            order_by=(
+                                ConversationMessage.created_at.asc(),
+                                ConversationMessage.id.asc(),
+                            ),
+                        )
+                        .label("rn"),
+                    )
+                    .where(
+                        ConversationMessage.session_id.in_(session_ids),
+                        ConversationMessage.role == "user",
+                    )
+                    .subquery()
+                )
+                title_rows = session.execute(
+                    select(ranked_titles.c.session_id, ranked_titles.c.content).where(
+                        ranked_titles.c.rn == 1
+                    )
+                ).all()
+                title_by_session = {
+                    row.session_id: row.content for row in title_rows
+                }
 
             results = []
             for row in rows:
                 sid = row.session_id
-                # 取该会话第一条 user 消息作为标题
-                first_user_msg = session.execute(
-                    select(ConversationMessage.content)
-                    .where(
-                        and_(
-                            ConversationMessage.session_id == sid,
-                            ConversationMessage.role == "user",
-                        )
-                    )
-                    .order_by(ConversationMessage.created_at)
-                    .limit(1)
-                ).scalar()
-                title = DatabaseManager._session_title_from_message(first_user_msg)
+                title = DatabaseManager._session_title_from_message(
+                    title_by_session.get(sid)
+                )
 
                 results.append({
                     "session_id": sid,

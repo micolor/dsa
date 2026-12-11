@@ -220,6 +220,44 @@ class TestSearXNGSearchProvider(unittest.TestCase):
         self.assertIn("https://searx-a.example.org/search", mock_get.call_args_list[0][0][0])
         self.assertIn("https://searx-b.example.org/search", mock_get.call_args_list[1][0][0])
 
+    def test_failed_instances_are_excluded_during_cooldown(self):
+        pool = ["https://searx-a.example.org", "https://searx-b.example.org"]
+        SearXNGSearchProvider._record_instance_failure(pool[0])
+        self.assertEqual(SearXNGSearchProvider._usable_candidates(pool), [pool[1]])
+
+        # Every instance cooling down: probe instead of disabling search.
+        SearXNGSearchProvider._record_instance_failure(pool[1])
+        self.assertEqual(SearXNGSearchProvider._usable_candidates(pool), pool)
+
+        SearXNGSearchProvider._clear_instance_failure(pool[0])
+        self.assertEqual(
+            SearXNGSearchProvider._usable_candidates(pool),
+            [pool[0]],
+        )
+
+    @patch("src.search_service._get_with_retry")
+    def test_failed_instance_is_skipped_on_the_next_search(self, mock_get):
+        import requests as req_module
+
+        mock_get.side_effect = [
+            req_module.exceptions.Timeout(),
+            self._response(json_payload={"results": []}),
+            self._response(json_payload={"results": []}),
+        ]
+
+        provider = self._create_provider(
+            ["https://searx-a.example.org", "https://searx-b.example.org"]
+        )
+        self.assertTrue(provider.search("first", max_results=5).success)
+        self.assertTrue(provider.search("second", max_results=5).success)
+
+        urls = [call[0][0] for call in mock_get.call_args_list]
+        self.assertEqual(len(urls), 3)
+        self.assertIn("https://searx-a.example.org/search", urls[0])
+        self.assertIn("https://searx-b.example.org/search", urls[1])
+        # The dead instance sits out its cooldown instead of costing 10s again.
+        self.assertIn("https://searx-b.example.org/search", urls[2])
+
     @patch("src.search_service._get_with_retry")
     def test_self_hosted_rotation_advances_start_instance(self, mock_get):
         mock_get.return_value = self._response(json_payload={"results": []})

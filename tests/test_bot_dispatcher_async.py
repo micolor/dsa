@@ -297,6 +297,34 @@ class TestHistoryCommandCompatibility(unittest.TestCase):
         db.delete_conversation_session.assert_called_once_with("feishu_u1:group-1:chat")
 
 
+class TestDingTalkWebhookMount(unittest.TestCase):
+    """The FastAPI app must expose the DingTalk callback path directly."""
+
+    def test_dingtalk_webhook_is_mounted_at_bot_path(self):
+        import tempfile
+        from pathlib import Path
+
+        from fastapi.testclient import TestClient
+
+        from api.app import create_app
+
+        handler_response = SimpleNamespace(
+            status_code=200,
+            body={"ok": True},
+            headers=None,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch(
+            "bot.handler.handle_webhook_async",
+            new=AsyncMock(return_value=handler_response),
+        ):
+            client = TestClient(create_app(static_dir=Path(temp_dir)))
+            response = client.post("/bot/dingtalk", json={"msgtype": "text"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"ok": True})
+
+
 class TestDispatcherBaseException(unittest.TestCase):
     """Verify dispatcher thread propagates BaseException subclasses."""
 

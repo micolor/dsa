@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { ReactNode } from 'react';
 import { UiLanguageProvider, useUiLanguage } from '../../../contexts/UiLanguageContext';
@@ -561,7 +561,7 @@ describe('SettingsField', () => {
     expect(screen.queryByRole('dialog', { name: '自选股列表' })).not.toBeInTheDocument();
   });
 
-  it('keeps generation channel help user-facing without env key or examples', () => {
+  it('keeps generation channel help user-facing without env key or examples', async () => {
     render(
       <SettingsField
         item={{
@@ -593,18 +593,20 @@ describe('SettingsField', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '查看 分析生成方式 配置说明' }));
 
-    const dialog = screen.getByRole('dialog', { name: '分析生成方式' });
-    expect(dialog).toHaveTextContent('决定系统用哪种方式生成');
-    expect(dialog).not.toHaveTextContent('GENERATION_BACKEND');
-    expect(dialog).not.toHaveTextContent('配置样例');
-    expect(dialog).not.toHaveTextContent('Phase 1');
-    expect(dialog).toHaveTextContent('本机已安装并登录对应 CLI');
-    expect(dialog).toHaveTextContent('默认模型配置会继续使用现有 API Key');
-    expect(dialog).not.toHaveTextContent('高级说明');
-    expect(dialog).not.toHaveTextContent('LiteLLM');
+    await waitFor(() => {
+      const dialog = screen.getByRole('dialog', { name: '分析生成方式' });
+      expect(dialog).toHaveTextContent('决定系统用哪种方式生成');
+      expect(dialog).not.toHaveTextContent('GENERATION_BACKEND');
+      expect(dialog).not.toHaveTextContent('配置样例');
+      expect(dialog).not.toHaveTextContent('Phase 1');
+      expect(dialog).toHaveTextContent('本机已安装并登录对应 CLI');
+      expect(dialog).toHaveTextContent('默认模型配置会继续使用现有 API Key');
+      expect(dialog).not.toHaveTextContent('高级说明');
+      expect(dialog).not.toHaveTextContent('LiteLLM');
+    });
   });
 
-  it('describes agent auto generation without exposing implementation labels as the primary UI copy', () => {
+  it('describes agent auto generation without exposing implementation labels as the primary UI copy', async () => {
     render(
       <SettingsField
         item={{
@@ -639,13 +641,15 @@ describe('SettingsField', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '查看 问股生成方式 配置说明' }));
 
-    const dialog = screen.getByRole('dialog', { name: '问股生成方式' });
-    expect(dialog).toHaveTextContent('系统会选择当前可用的方式');
-    expect(dialog).toHaveTextContent('如果不确定，选择“自动”即可');
-    expect(dialog).toHaveTextContent('这项设置只影响问股助手');
-    expect(dialog).not.toHaveTextContent('高级说明');
-    expect(dialog).not.toHaveTextContent('LiteLLM');
-    expect(dialog).not.toHaveTextContent('优先选择当前可用');
+    await waitFor(() => {
+      const dialog = screen.getByRole('dialog', { name: '问股生成方式' });
+      expect(dialog).toHaveTextContent('系统会选择当前可用的方式');
+      expect(dialog).toHaveTextContent('如果不确定，选择“自动”即可');
+      expect(dialog).toHaveTextContent('这项设置只影响问股助手');
+      expect(dialog).not.toHaveTextContent('高级说明');
+      expect(dialog).not.toHaveTextContent('LiteLLM');
+      expect(dialog).not.toHaveTextContent('优先选择当前可用');
+    });
   });
 
   it('uses per-field schema titles even when helpKey is shared by multiple fields', () => {

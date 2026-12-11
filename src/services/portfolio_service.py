@@ -7,6 +7,7 @@ import json
 import logging
 import threading
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -52,6 +53,12 @@ FUND_NAV_PROVIDER = "eastmoney"
 _QUOTE_REFRESH_LOCK = threading.Lock()
 _QUOTE_REFRESH_INFLIGHT: Set[str] = set()
 FUND_LIMITATION_NOTE = "场外基金按最新单位净值估值，非实时"
+
+
+def clear_quote_refresh_state_for_tests() -> None:
+    """Drop in-flight symbols left by a previous (often torn-down) test."""
+    with _QUOTE_REFRESH_LOCK:
+        _QUOTE_REFRESH_INFLIGHT.clear()
 
 
 def default_currency_for_market(market: str) -> str:
@@ -1450,25 +1457,41 @@ class PortfolioService:
         if not pending:
             return
 
+        # Capture the bound lookup now: the background pool may start after
+        # the caller returns, and a later instance-level override must not
+        # change which implementation this batch uses.
+        fetch_price = self._fetch_realtime_position_price
+
+        def _refresh_one(symbol: str) -> None:
+            try:
+                price, provider = fetch_price(symbol)
+            except Exception as exc:  # noqa: BLE001 - 后台静默容错
+                logger.warning("后台刷新实时行情失败 %s: %s", symbol, exc)
+                return
+            if price is None or price <= 0:
+                return
+            try:
+                self.repo.upsert_cached_quote(
+                    symbol=symbol,
+                    price=float(price),
+                    provider=provider,
+                    quote_date=date.today(),
+                )
+            except Exception as exc:  # noqa: BLE001 - 后台静默容错
+                logger.warning("后台写回行情缓存失败 %s: %s", symbol, exc)
+
         def _run() -> None:
             try:
-                for symbol in pending:
-                    try:
-                        price, provider = self._fetch_realtime_position_price(symbol)
-                    except Exception as exc:  # noqa: BLE001 - 后台静默容错
-                        logger.warning("后台刷新实时行情失败 %s: %s", symbol, exc)
-                        continue
-                    if price is None or price <= 0:
-                        continue
-                    try:
-                        self.repo.upsert_cached_quote(
-                            symbol=symbol,
-                            price=float(price),
-                            provider=provider,
-                            quote_date=date.today(),
-                        )
-                    except Exception as exc:  # noqa: BLE001 - 后台静默容错
-                        logger.warning("后台写回行情缓存失败 %s: %s", symbol, exc)
+                # Fetch a small number of quotes in parallel: the request path
+                # only waits 3s for the second-phase refresh, so serial fetching
+                # left most of a multi-position portfolio stale. Keep the pool
+                # conservative to avoid tripping free-source rate limits.
+                workers = min(3, len(pending))
+                with ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="portfolio-quote",
+                ) as pool:
+                    list(pool.map(_refresh_one, pending))
             finally:
                 with _QUOTE_REFRESH_LOCK:
                     for s in pending:

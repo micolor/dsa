@@ -17,9 +17,10 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from fastapi import APIRouter
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
@@ -100,6 +101,21 @@ def _scheduler_component() -> HealthComponent:
         return HealthComponent(status="failed", detail={"error": type(exc).__name__})
 
 
+def _open_breaker_sources(detail: Dict[str, Any]) -> List[str]:
+    """列出处于 open / half_open 的数据源，供 readiness 标出降级原因。"""
+    tripped: List[str] = []
+    for group in ("realtime", "chip", "daily"):
+        states = detail.get(group)
+        if not isinstance(states, dict):
+            continue
+        tripped.extend(
+            f"{group}:{source}"
+            for source, state in states.items()
+            if str(state).lower() in {"open", "half_open"}
+        )
+    return tripped
+
+
 def _data_sources_component() -> HealthComponent:
     detail: Dict[str, Any] = {}
     try:
@@ -118,7 +134,29 @@ def _data_sources_component() -> HealthComponent:
         detail["daily"] = DataFetcherManager.get_daily_source_health_status()
     except Exception as exc:  # noqa: BLE001 - diagnostics only
         detail["daily_error"] = type(exc).__name__
-    return HealthComponent(status="ok", detail=detail)
+    # 熔断打开时数据源会被跳过，组件状态应反映出来；但顶层 readiness 仍由数据库
+    # 决定，熔断只影响行情能力，不应把整个 API 从负载均衡里摘掉。
+    tripped = _open_breaker_sources(detail)
+    if tripped:
+        detail["tripped"] = tripped
+    return HealthComponent(status="degraded" if tripped else "ok", detail=detail)
+
+
+@router.get(
+    "/health/data-sources",
+    summary="Data-source diagnostics",
+    description=(
+        "Read-only view of realtime/chip/daily circuit breakers. Useful for "
+        "the data-source doctor page and for debugging 'no data' reports."
+    ),
+)
+def health_data_sources() -> Dict[str, Any]:
+    component = _data_sources_component()
+    return {
+        "status": component.status,
+        "timestamp": datetime.now().isoformat(),
+        "detail": component.detail,
+    }
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -158,7 +196,9 @@ async def health_live() -> HealthResponse:
         "database cannot answer."
     ),
 )
-async def health_ready() -> Any:
+def health_ready() -> Any:
+    # 同步端点：FastAPI 会放到线程池执行。数据库检查最多阻塞 2s，写在 async
+    # 端点里会卡住整个事件循环，让所有 API 请求一起等 readiness。
     components = {
         "database": _database_component(),
         "task_queue": _task_queue_component(),
@@ -172,5 +212,7 @@ async def health_ready() -> Any:
         components=components,
     )
     if overall != "ok":
-        return JSONResponse(status_code=503, content=payload.model_dump())
+        # 走 jsonable_encoder：detail 是 Dict[str, Any]，未来加入 datetime 等
+        # 非原生 JSON 类型时，model_dump() 会在这里抛 TypeError 变成 500。
+        return JSONResponse(status_code=503, content=jsonable_encoder(payload))
     return payload

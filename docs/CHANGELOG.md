@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] Web 静态资源默认 gzip 压缩，`/assets/*` 使用一年期 immutable 缓存，`stocks.index.json` 允许 1 小时公共缓存：此前约 6MB 前端包每次冷启动全量传输，`/history/stocks` 轮询也会反复拉取 3.2MB 代码索引
+- [改进] `/api/v1/history/stocks` 增加基于历史记录版本（记录数 + 最大 id）的 60 秒响应缓存，并把每条记录的 `context_snapshot` 从多次解析合并为一次：30 秒轮询不再反复全量扫描和反序列化
+- [修复] 无效股票代码不再污染数据源熔断：标的查找类错误（无法确定市场 / Symbol not found）跳过 breaker 计数，按 `(code, market)` 负缓存 120 秒；日线跨源校验按代码、窗口和源对在 10 分钟内去重
+- [改进] 会话列表查询从每会话一次标题查询（N+1）改为单条窗口函数查询；持仓后台行情刷新从串行改为最多 3 个线程并发
+- [改进] SearXNG 搜索实例失败后冷却 10 分钟：后续搜索跳过已知死实例，全部实例都在冷却时仍保留一次探测，避免单个公共实例失败时每次搜索都重付 3×5 秒超时
+- [改进] 设置页帮助文案改为按需动态加载，不再计入首屏 bundle；侧栏「提醒」与顶栏铃铛共享同一份未读数轮询（每 60 秒一次），不再各自请求
+- [改进] 调度器每日分析任务改由后台线程执行：`schedule.run_pending()` 同步回调会被长分析阻塞，进而让用户定时任务错过 ±120 秒窗口
+- [新功能] 新增 `GET /api/v1/health/data-sources`：只读返回实时行情、筹码、日线熔断状态与 `tripped` 源列表，便于排障和数据源健康页接入
+- [新功能] 内建挂载 `POST /bot/dingtalk` 钉钉回调路由（`api/app.py`），继续由 `DingtalkPlatform` 做 fail-closed 签名校验
+- [新功能] 新增 `ANALYSIS_CONTEXT_PACK_ENABLED`（默认 `true`）：设为 `false` 可关闭当次 `AnalysisContextPack` 构建、prompt summary 注入和 overview 输出，已保存的历史 overview 保持可读
+- [改进] LiteLLM 默认启用包内本地模型价目表（`LITELLM_LOCAL_MODEL_COST_MAP=True`），避免启动时同步访问 GitHub 阻塞约 2 秒；需要最新价格统计时可显式设为 `False`
+- [文档] 同步更新 `docs/analysis-context-pack.md`、`docs/data-source-stability.md` 与中英 `docs/bot-command*.md`，补充 pack 开关、负缓存/诊断端点与钉钉内建路由说明
+- [修复] 模拟盘 T+1 错误地作用于港股/美股：`_reduce_position()` 对所有市场都拦截当日买入的持仓，导致 T+0 市场的同日卖出被记成 `t_plus_one`。改为只在 `market == "cn"` 时执行 T+1，并优先用持仓市场、其次按代码推断
+- [修复] `/api/v1/health/ready` 改为同步端点（FastAPI 线程池执行）：数据库检查有 2s 硬上限，原先写在 `async` 端点里会卡住事件循环、拖慢所有 API；同时 503 响应改用 `jsonable_encoder`，数据源熔断打开时 `data_sources` 组件状态改为 `degraded` 并列出 `tripped` 来源
 - [改进] 模拟盘手动「自动交易」增加整轮 25s 时间预算：此前每只缺 bar 的票最多等 20s，多只时会超过前端 30s 超时且后端仍在继续跑。预算用完后剩余信号记 `deferred` / `budget_exhausted`，不落已消费，下一轮自动交易或定时任务继续；补数的单次等待也会压到剩余预算内
 - [改进] 通知静态渠道改为有界并发发送（最多 4 个 worker）并对失败渠道重试一次：此前串行发送时，一个 10~30s 超时的渠道会把后面的渠道全部拖慢；结果顺序仍按配置顺序返回
 - [改进] 新增 `/api/v1/health/live` 与 `/api/v1/health/ready` 就绪探针：ready 检查数据库（2s 硬上限）、任务队列、调度器最近状态与数据源熔断状态，数据库不可用时返回 503；Docker healthcheck 优先探测 ready，避免 DB 挂死时容器仍报 healthy
