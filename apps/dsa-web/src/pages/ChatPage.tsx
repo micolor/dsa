@@ -3,10 +3,13 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  Activity,
   ArrowRight,
   ArrowUp,
+  CalendarClock,
   Check,
   ChevronDown,
+  Globe2,
   Copy,
   Download,
   RotateCcw,
@@ -14,6 +17,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  TrendingUp,
   X,
   ZoomIn,
   ZoomOut,
@@ -75,17 +79,32 @@ const IMAGE_VIEWER_ZOOM_STEP = 0.25;
 const IMAGE_VIEWER_BUTTON_CLASS =
   'inline-flex h-9 items-center justify-center rounded-xl border border-border/70 bg-card/80 px-3 text-xs font-medium text-secondary-text transition-colors hover:bg-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40';
 
+type QuickQuestionGroupId = 'trend' | 'range' | 'crossMarket';
+
+
 const QUICK_QUESTIONS: Array<{
   label: string;
   skill: string;
+  group: QuickQuestionGroupId;
   stockContext?: ActiveStockContext;
 }> = [
-  { label: '用缠论分析茅台', skill: 'chan_theory', stockContext: { stock_code: '600519', stock_name: '贵州茅台' } },
-  { label: '波浪理论看宁德时代', skill: 'wave_theory', stockContext: { stock_code: '300750', stock_name: '宁德时代' } },
-  { label: '分析比亚迪趋势', skill: 'bull_trend', stockContext: { stock_code: '002594', stock_name: '比亚迪' } },
-  { label: '用箱体震荡分析 A 股中芯国际 688981', skill: 'box_oscillation', stockContext: { stock_code: '688981', stock_name: '中芯国际' } },
-  { label: '分析腾讯 hk00700', skill: 'bull_trend', stockContext: { stock_code: 'HK00700', stock_name: '腾讯控股' } },
-  { label: '用情绪周期分析东方财富', skill: 'emotion_cycle', stockContext: { stock_code: '300059', stock_name: '东方财富' } },
+  { label: '用缠论分析茅台', skill: 'chan_theory', group: 'trend', stockContext: { stock_code: '600519', stock_name: '贵州茅台' } },
+  { label: '波浪理论看宁德时代', skill: 'wave_theory', group: 'trend', stockContext: { stock_code: '300750', stock_name: '宁德时代' } },
+  { label: '分析比亚迪趋势', skill: 'bull_trend', group: 'trend', stockContext: { stock_code: '002594', stock_name: '比亚迪' } },
+  { label: '用箱体震荡分析 A 股中芯国际 688981', skill: 'box_oscillation', group: 'range', stockContext: { stock_code: '688981', stock_name: '中芯国际' } },
+  { label: '分析腾讯 hk00700', skill: 'bull_trend', group: 'crossMarket', stockContext: { stock_code: 'HK00700', stock_name: '腾讯控股' } },
+  { label: '用情绪周期分析东方财富', skill: 'emotion_cycle', group: 'range', stockContext: { stock_code: '300059', stock_name: '东方财富' } },
+];
+
+// 空态推荐按能力分组：参考千问把「能做什么」直接写进推荐区，而不是一排无标签 chips。
+const QUICK_QUESTION_GROUPS: Array<{
+  id: QuickQuestionGroupId;
+  labelKey: UiTextKey;
+  icon: typeof TrendingUp;
+}> = [
+  { id: 'trend', labelKey: 'chat.quickGroupTrend', icon: TrendingUp },
+  { id: 'range', labelKey: 'chat.quickGroupRange', icon: Activity },
+  { id: 'crossMarket', labelKey: 'chat.quickGroupCrossMarket', icon: Globe2 },
 ];
 
 // 悬浮形态的推荐问法偏向「站内操作」而不是整页的策略分析：面板窄、可选的策略入口
@@ -953,6 +972,15 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
 
   const availableSkillIds = new Set(skills.map((skill) => skill.id));
   const quickQuestions = QUICK_QUESTIONS.filter((question) => availableSkillIds.size === 0 || availableSkillIds.has(question.skill));
+  const quickQuestionGroups = QUICK_QUESTION_GROUPS
+    .map((group) => ({
+      ...group,
+      questions: quickQuestions.filter((question) => question.group === group.id),
+    }))
+    .filter((group) => group.questions.length > 0);
+  // 整页空态把「说明 + 推荐 + 输入框」当成一组居中：桌面端上下都留白，
+  // 不让输入框孤零零贴在底部；移动端仍保持消息区可滚动，避免推荐把输入挤出屏幕。
+  const isEmptyView = messages.length === 0 && !loading && !sessionMessagesLoading && !isDock;
   const selectedSkillIdSet = new Set(selectedSkillIds);
   const skillLimitReached = selectedSkillIds.length >= MAX_SELECTED_SKILLS;
   const agentConfirmedUnavailable = Boolean(agentStatus && !agentStatus.available);
@@ -1762,6 +1790,15 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           </Button>
         </div>
       </div>
+      <button
+        type="button"
+        onClick={() => navigate('/scheduled-tasks')}
+        className="flex items-center gap-2 border-b border-subtle px-3 py-2 text-xs text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+      >
+        <CalendarClock className="h-3.5 w-3.5 flex-shrink-0 text-primary" aria-hidden="true" />
+        <span>{t('chat.scheduledTasksShortcut')}</span>
+        <ArrowRight className="ml-auto h-3.5 w-3.5 flex-shrink-0 text-muted-text" aria-hidden="true" />
+      </button>
       <ScrollArea testId="chat-session-list-scroll" viewportClassName="p-3">
         {sessionsLoading ? (
           <DashboardStateBlock
@@ -2084,7 +2121,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
               长回复每行只剩二十来个字；这段宽度改用抽屉，1024px 起才常驻。
               悬浮助手没有历史侧栏，会话切换走整页。 */}
           {!isDock && (
-          <div className="hidden w-64 flex-shrink-0 flex-col overflow-hidden glass-card lg:flex">
+          <div className="hidden w-64 flex-shrink-0 flex-col overflow-hidden rounded-2xl border border-border/50 bg-card lg:flex">
             {sidebarContent}
           </div>
           )}
@@ -2097,7 +2134,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             >
               <div className="page-drawer-overlay absolute inset-0" />
               <div
-                className="absolute left-0 top-0 bottom-0 w-72 flex flex-col glass-card overflow-hidden border-r border-white/10 bg-card/90 shadow-2xl"
+                className="absolute left-0 top-0 bottom-0 w-72 flex flex-col overflow-hidden border-r border-border/50 bg-card shadow-2xl"
                 onClick={(e) => e.stopPropagation()}
               >
                 {sidebarContent}
@@ -2108,13 +2145,18 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           {/* Main chat area */}
           <div className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden">
 
-          <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden border border-white/6 bg-card/78 glass-card">
+          <div
+            className={cn(
+              'relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/50 bg-card shadow-soft-card',
+              isEmptyView && 'border-border/40 bg-card shadow-none md:overflow-y-auto',
+            )}
+          >
           {/* Messages */}
           <ScrollArea
-            className="relative z-10 flex-1"
+            className={cn('relative z-10 flex-1', isEmptyView && 'md:mt-auto md:flex-none')}
             viewportRef={messagesViewportRef}
             onScroll={handleMessagesScroll}
-            viewportClassName={cn('space-y-6', isDock ? 'p-3' : 'p-4 md:p-6')}
+            viewportClassName={cn('space-y-6', isDock ? 'p-3' : 'p-4 md:p-6', isEmptyView && 'md:h-auto')}
             testId="chat-message-scroll"
           >
             {messages.length === 0 && !loading ? (
@@ -2155,7 +2197,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                   </div>
                 </div>
               ) : (
-              <div className="flex h-full items-center justify-center">
+              <div className={cn('flex h-full items-center justify-center', isEmptyView && 'md:h-auto')}>
                 <EmptyState
                   title={t('chat.startTitle')}
                   description={t(
@@ -2163,7 +2205,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                       ? 'chat.emptyDescriptionCodex'
                       : 'chat.emptyDescriptionDefault',
                   )}
-                  className="max-w-2xl border-dashed bg-card/55 xl:max-w-3xl 2xl:max-w-4xl"
+                  className="max-w-[52rem] border-0 bg-transparent px-0 py-6 shadow-none xl:max-w-[64rem] 2xl:max-w-[72rem] [&>div:first-child]:text-primary [&>h3]:text-lg"
                   icon={(
                     <svg
                       className="h-8 w-8"
@@ -2180,17 +2222,36 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     </svg>
                   )}
                   action={(
-                    <div className="flex max-w-lg flex-wrap justify-center gap-2 xl:max-w-xl 2xl:max-w-2xl">
-                      {quickQuestions.map((q, i) => (
-                        <button
-                          key={i}
-                          onClick={() => handleQuickQuestion(q)}
-                          disabled={!agentAvailable}
-                          className="quick-question-btn disabled:cursor-not-allowed disabled:opacity-60"
-                        >
-                          {q.label}
-                        </button>
-                      ))}
+                    <div className="w-full space-y-2.5">
+                      <div className="px-1 text-left text-xs font-medium text-secondary-text">
+                        {t('chat.quickPromptsTitle')}
+                      </div>
+                      {quickQuestionGroups.map((group) => {
+                        const GroupIcon = group.icon;
+                        return (
+                          <div key={group.id} className="space-y-1.5 text-left">
+                            <div className="flex items-center gap-1.5 px-1 text-xs text-muted-text">
+                              <GroupIcon className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                              <span>{t(group.labelKey)}</span>
+                            </div>
+                            <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-3">
+                              {group.questions.map((q) => (
+                                <button
+                                  key={q.label}
+                                  type="button"
+                                  aria-label={q.label}
+                                  onClick={() => handleQuickQuestion(q)}
+                                  disabled={!agentAvailable}
+                                  className="quick-question-btn flex w-full items-center justify-between gap-2 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                                >
+                                  <span className="min-w-0 truncate">{q.label}</span>
+                                  <ArrowRight className="h-3.5 w-3.5 flex-shrink-0 text-muted-text" aria-hidden="true" />
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 />
@@ -2368,26 +2429,27 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           {/* Input area */}
           <div
             className={cn(
-              'border-t border-white/6 bg-card/88 relative z-20',
+              'border-t border-white/6 bg-card relative z-20',
               isDock ? 'p-3' : 'p-4 md:p-6',
+              isEmptyView && 'border-t-0 md:mb-auto',
             )}
           >
             <div
-              className="space-y-3"
+              className={cn(CHAT_MESSAGE_COLUMN_CLASS, 'space-y-3')}
               onDrop={handleImageDrop}
               onDragOver={(e) => e.preventDefault()}
             >
-              {/* 上下文压缩和「策略 ▾」都是单行控件，各自占一整行时白白吃掉 ~52px 高度，
-                  在 756/600 这类矮窗口里直接挤占消息区。sm 以上并排放，更窄仍上下堆叠。
-                  悬浮助手面板只有 ~400px 宽，这两组控件会把输入框挤到屏幕外，统一留给整页形态。 */}
+              {/* 输入框外壳：上下文压缩、策略和输入行收进同一张卡片，避免输入区上方
+                  叠两块独立控件。悬浮助手面板只有 ~400px 宽，这些控件会挤占输入空间，
+                  仍只保留给整页形态。 */}
+              <div className="rounded-2xl border border-border/50 bg-card p-2 shadow-sm transition-[border-color,box-shadow] focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-primary/15">
               {!isDock && (
-              <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start">
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/6 bg-surface/25 px-3 py-2 sm:flex-1 sm:basis-64">
+              <div className="flex flex-wrap items-center gap-2 px-1 pb-1.5">
                 <label
                   className={cn(
-                    'inline-flex items-center gap-2 text-sm',
+                    'inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs transition-colors',
                     contextCompressionLoaded && !contextCompressionSaving
-                      ? 'cursor-pointer text-foreground'
+                      ? 'cursor-pointer text-secondary-text hover:bg-hover hover:text-foreground'
                       : 'cursor-not-allowed text-muted-text',
                   )}
                 >
@@ -2399,39 +2461,34 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     className="chat-skill-checkbox"
                   />
                   <span className="font-medium">{t('chat.contextCompression')}</span>
-                  <span className="text-xs text-muted-text">{t('chat.contextCompressionHint')}</span>
+                  <span className="text-[11px] text-muted-text">
+                    {contextCompressionSaving
+                      ? t('chat.compressionSaving')
+                      : contextCompressionEnabled
+                        ? t('chat.compressionEnabled')
+                        : t('chat.compressionDisabled')}
+                  </span>
                 </label>
-                <span className="text-xs text-muted-text">
-                  {contextCompressionSaving
-                    ? t('chat.compressionSaving')
-                    : contextCompressionEnabled
-                      ? t('chat.compressionEnabled')
-                      : t('chat.compressionDisabled')}
-                </span>
-              </div>
               {skills.length > 0 && (
-                <div ref={skillPickerContainerRef} className="relative space-y-2 sm:flex-1 sm:basis-64">
-                  {/* 13 个策略勾选项全展开时会铺成 2–3 行（约 50–100px），在低分辨率或
-                      低高度窗口里把消息区挤掉一大块；所有宽度统一收进这个「策略 ▾」折叠控件，
-                      选中项由右侧摘要交代。面板浮在消息区上方而不是把输入区撑高，
-                      打开时消息区高度不变。 */}
+                <div ref={skillPickerContainerRef} className="relative min-w-0 flex-1 sm:max-w-sm">
+                  {/* 13 个策略勾选项全展开时会铺成 2–3 行，所有宽度统一收进这个「策略 ▾」
+                      折叠控件；面板浮在输入框上方，打开时消息区高度不变。 */}
                   <button
                     type="button"
-                    className="flex h-10 w-full items-center justify-between gap-3 rounded-xl border border-white/6 bg-surface/25 px-3 text-left text-sm text-foreground transition-colors hover:border-white/12 hover:bg-surface/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                    className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-white/6 bg-surface/25 px-2.5 text-left text-xs text-foreground transition-colors hover:border-white/12 hover:bg-surface/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
                     aria-label={mobileSkillPickerOpen ? '收起策略选择' : '展开策略选择'}
                     aria-expanded={mobileSkillPickerOpen}
                     aria-controls="chat-skill-picker-panel"
                     onClick={() => setMobileSkillPickerOpen((open) => !open)}
                   >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <SlidersHorizontal className="h-4 w-4 flex-shrink-0" aria-hidden="true" />
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <SlidersHorizontal className="h-3.5 w-3.5 flex-shrink-0" aria-hidden="true" />
                       <span className="flex-shrink-0 font-medium">{t('chat.strategy')}</span>
-                      <span className="truncate text-xs text-muted-text">{selectedSkillSummary}</span>
-
+                      <span className="truncate text-[11px] text-muted-text">{selectedSkillSummary}</span>
                     </span>
                     <ChevronDown
                       className={cn(
-                        'h-4 w-4 flex-shrink-0 text-muted-text transition-transform',
+                        'h-3.5 w-3.5 flex-shrink-0 text-muted-text transition-transform',
                         mobileSkillPickerOpen ? 'rotate-180' : '',
                       )}
                       aria-hidden="true"
@@ -2444,7 +2501,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     data-esc-layer="true"
                     className={cn(
                       mobileSkillPickerOpen ? 'flex' : 'hidden',
-                      'absolute bottom-full left-0 right-0 z-30 mb-2 max-h-[min(16rem,var(--skill-picker-max-h,50vh))] flex-wrap items-start gap-x-5 gap-y-2 overflow-y-auto rounded-xl border border-border/60 bg-card/95 px-3 py-2 shadow-soft-card backdrop-blur-xl',
+                      'absolute bottom-full left-auto right-0 z-30 mb-2 w-[min(30rem,calc(100vw-3rem))] max-h-[min(16rem,var(--skill-picker-max-h,50vh))] flex-wrap items-start gap-x-5 gap-y-2 overflow-y-auto rounded-xl border border-border/60 bg-card px-3 py-2 shadow-soft-card',
                     )}
                   >
                     <span className="text-xs text-muted-text font-medium uppercase tracking-wider flex-shrink-0 mt-1">
@@ -2504,44 +2561,6 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
               </div>
               )}
 
-            {activeStockCode && (
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-muted-text font-mono">{activeStockCode}</span>
-                {watchlistLoadFailed ? (
-                  // 读不到自选列表时既不能断言「不在自选里」，也不该让用户在这个未知状态上增删。
-                  <>
-                    <Button variant="secondary" size="xsm" disabled className="text-[11px]">
-                      自选状态未知
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xsm"
-                      onClick={() => void loadWatchlist()}
-                      className="text-[11px]"
-                    >
-                      重新加载自选
-                    </Button>
-                    <span className="text-[11px] text-secondary-text">
-                      自选列表加载失败，无法判断该股票是否已加入。
-                    </span>
-                  </>
-                ) : (
-                  <Button
-                    variant="secondary"
-                    size="xsm"
-                    isLoading={isWatchlistActioning}
-                    onClick={() => void handleToggleWatchlist(activeStockCode)}
-                    className="text-[11px]"
-                  >
-                    {stockInWatchlist(activeStockCode) ? '从自选删除' : '加入自选'}
-                  </Button>
-                )}
-                {watchlistMessage && (
-                  <span className="text-[11px] text-secondary-text animate-in fade-in">{watchlistMessage}</span>
-                )}
-              </div>
-            )}
-
               {pendingImage && (
                 <div className="relative w-fit">
                   <img
@@ -2566,7 +2585,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                 </div>
               )}
 
-              <div className="flex items-end gap-3">
+              <div className="flex items-end gap-2 px-1 pb-0.5">
                 <textarea
                   ref={inputTextareaRef}
                   value={input}
@@ -2585,62 +2604,77 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                   placeholder={isDock ? t('chat.inputPlaceholderDock') : t('chat.inputPlaceholder')}
                   disabled={loading || !agentAvailable}
                   rows={1}
-                  className="input-surface input-focus-glow flex-1 min-h-[44px] max-h-[200px] rounded-xl border bg-transparent px-4 py-2.5 text-sm transition-[border-color,background-color,box-shadow] focus:outline-none resize-none disabled:cursor-not-allowed disabled:opacity-60"
+                  className="flex-1 min-h-[44px] max-h-[200px] w-full resize-none rounded-xl border-0 bg-transparent px-3 py-2.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                   onInput={resizeInputTextarea}
                 />
-                {isDock ? (
-                  // 悬浮面板里发送/停止收成方形图标按钮：460px 宽的输入行再放一枚
-                  // 文字的「发送」，输入框只剩 300px。图标按钮保留 aria-label，
-                  // 键盘与读屏行为与整页的文字按钮一致。
-                  loading ? (
-                    <button
-                      type="button"
-                      onClick={stopStream}
-                      disabled={stopping}
-                      aria-label={stopping ? t('chat.stoppingAnalysis') : t('chat.stopAnalysis')}
-                      className="inline-flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-xl border border-danger/40 bg-danger/15 text-danger transition-colors hover:bg-danger/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {stopping ? (
-                        <span
-                          className="h-4 w-4 animate-spin rounded-full border-2 border-danger/30 border-t-danger"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                      )}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => handleSend()}
-                      disabled={(!input.trim() && !pendingImage) || loading || !agentAvailable}
-                      aria-label={t('chat.send')}
-                      className="inline-flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-xl bg-primary text-white shadow-[0_6px_16px_-4px_hsl(var(--primary)/0.5)] transition-[background-color,transform] hover:bg-primary/90 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-40"
-                    >
-                      <ArrowUp className="h-5 w-5" aria-hidden="true" />
-                    </button>
-                  )
-                ) : loading ? (
-                  <Button
-                    variant="danger-subtle"
+                {loading ? (
+                  <button
+                    type="button"
                     onClick={stopStream}
                     disabled={stopping}
-                    className="flex-shrink-0"
+                    aria-label={stopping ? t('chat.stoppingAnalysis') : t('chat.stopAnalysis')}
+                    className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full border border-danger/40 bg-danger/10 text-danger transition-colors hover:bg-danger/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50 disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    {stopping ? t('chat.stoppingAnalysis') : t('chat.stopAnalysis')}
-                  </Button>
+                    {stopping ? (
+                      <span
+                        className="h-4 w-4 animate-spin rounded-full border-2 border-danger/30 border-t-danger"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                    )}
+                  </button>
                 ) : (
-                  <Button
-                    variant="primary"
+                  <button
+                    type="button"
                     onClick={() => handleSend()}
                     disabled={(!input.trim() && !pendingImage) || loading || !agentAvailable}
-                    isLoading={loading}
-                    className="flex-shrink-0"
+                    aria-label={t('chat.send')}
+                    className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full bg-primary text-white shadow-[0_6px_16px_-4px_hsl(var(--primary)/0.45)] transition-[background-color,transform] hover:bg-primary/90 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:pointer-events-none disabled:opacity-40"
                   >
-                    {t('chat.send')}
-                  </Button>
+                    <ArrowUp className="h-5 w-5" aria-hidden="true" />
+                  </button>
                 )}
               </div>
+              </div>
+
+              {activeStockCode && (
+                <div className="flex flex-wrap items-center gap-2 px-1">
+                  <span className="text-xs text-muted-text font-mono">{activeStockCode}</span>
+                  {watchlistLoadFailed ? (
+                    // 读不到自选列表时既不能断言「不在自选里」，也不该让用户在这个未知状态上增删。
+                    <>
+                      <Button variant="secondary" size="xsm" disabled className="text-[11px]">
+                        自选状态未知
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xsm"
+                        onClick={() => void loadWatchlist()}
+                        className="text-[11px]"
+                      >
+                        重新加载自选
+                      </Button>
+                      <span className="text-[11px] text-secondary-text">
+                        自选列表加载失败，无法判断该股票是否已加入。
+                      </span>
+                    </>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="xsm"
+                      isLoading={isWatchlistActioning}
+                      onClick={() => void handleToggleWatchlist(activeStockCode)}
+                      className="text-[11px]"
+                    >
+                      {stockInWatchlist(activeStockCode) ? '从自选删除' : '加入自选'}
+                    </Button>
+                  )}
+                  {watchlistMessage && (
+                    <span className="text-[11px] text-secondary-text animate-in fade-in">{watchlistMessage}</span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </div>

@@ -1197,6 +1197,19 @@
       inset 0 1px 0 hsl(0 0% 100% / 0.12),
       0 14px 34px hsl(228 45% 3% / 0.62);
   }
+
+  /* 问股页要求整页无玻璃/半透明材质：顶栏直接用页面底色，不再叠模糊和渐变薄纱。 */
+  .chat-header-solid,
+  .dark .chat-header-solid {
+    background: hsl(var(--background));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+
+  .chat-header-solid::after {
+    display: none;
+  }
 }
 
 /* ============ Utilities ============ */
@@ -1625,6 +1638,16 @@ select option:checked {
   .group\/message:focus-within .chat-message-actions {
     pointer-events: auto;
     opacity: 1;
+  }
+}
+
+/* 触摸设备没有 hover，操作按钮会常驻；绝对定位会压住正文第一行。
+   改为正文上方的一行右对齐按钮，避免覆盖文字。 */
+@media (hover: none), (pointer: coarse) {
+  .chat-message-actions {
+    position: static;
+    justify-content: flex-end;
+    margin-bottom: 0.25rem;
   }
 }
 
@@ -2517,11 +2540,12 @@ select option:checked {
   color: var(--text-secondary-text);
 }
 
-/* Quick question button style */
+/* Quick question row: 空态推荐按能力分组后是整行按钮，不再使用 pill 造型。 */
 .quick-question-btn {
-  padding: 0.375rem 0.75rem;
-  border-radius: 9999px;
-  font-size: 0.875rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.75rem;
+  font-size: 0.8125rem;
+  line-height: 1.35;
   background: hsl(var(--card) / 0.7);
   border: 1px solid var(--border);
   color: var(--text-secondary-text);
@@ -2532,6 +2556,12 @@ select option:checked {
   color: hsl(var(--foreground));
   border-color: hsl(var(--primary) / 0.4);
   background: hsl(var(--primary) / 0.05);
+}
+
+.quick-question-btn:focus-visible {
+  outline: none;
+  border-color: hsl(var(--primary) / 0.55);
+  box-shadow: 0 0 0 2px hsl(var(--primary) / 0.18);
 }
 
 /* Skill description tooltip */

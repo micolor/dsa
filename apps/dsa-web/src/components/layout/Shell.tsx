@@ -9,6 +9,7 @@ import { AssistantDock } from './AssistantDock';
 import { useEscTopLayer } from '../../hooks/useEscTopLayer';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ROUTE_TITLES } from './routeTitles';
+import { cn } from '../../utils/cn';
 
 const HOVER_CLOSE_DELAY = 150;
 
@@ -27,6 +28,9 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
   const menuRootRef = useRef<HTMLDivElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const current = ROUTE_TITLES[location.pathname];
+  // 问股页和千问一样用干净的纯色底：body 上的四色光斑会把玻璃卡片衬得发灰，
+  // 也让空态的紫/蓝渐变抢走注意力。其他页面保留原有背景。
+  const isChatRoute = location.pathname === '/chat';
 
   const closeMenu = useCallback((restoreFocus = false) => {
     window.clearTimeout(closeTimerRef.current);
@@ -122,7 +126,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
   }, []);
 
   return (
-    <div className="min-h-screen bg-transparent text-foreground">
+    <div className={cn('min-h-screen text-foreground', isChatRoute ? 'bg-background' : 'bg-transparent')}>
       {/* 通栏顶栏：sticky top-0 钉在顶部，内容从它下方滚过（形态与改前一致）。
           材质换成 index.css 的 .app-header，横向不再做 max-width 收窄。
           scrolled 同时驱动三件事：材质压实的 is-scrolled、投影加码、下边框亮起 —— 让顶栏在
@@ -139,6 +143,7 @@ export const Shell: React.FC<ShellProps> = ({ children }) => {
         <header
           className={
             'app-header transition-[border-color,box-shadow] duration-200 ' +
+            (isChatRoute ? 'chat-header-solid ' : '') +
             (scrolled
               ? 'is-scrolled border-b border-border/40 border-x-transparent border-t-transparent'
               : 'border-b border-transparent')

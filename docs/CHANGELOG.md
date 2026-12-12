@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 问股页面视觉收紧：整页改用纯色浅底，顶栏、侧栏和聊天卡片改为不透明底色，去掉玻璃材质、空态虚线卡片和多余阴影；空态说明、推荐问题与输入框按消息列宽对齐，推荐问题按「趋势与结构 / 震荡与周期 / 跨市场」分组；输入区把上下文压缩与策略合并为紧凑工具栏，发送/停止改为圆形图标按钮；历史侧栏新增「定时任务」快捷入口
+- [修复] 触摸设备上问股消息的复制/导出按钮常驻并压住正文第一行：改为正文上方右对齐的一行按钮，不再覆盖文字
 - [修复] 问股输入框使用输入法选词时，确认候选词的回车会被当成发送：`handleKeyDown` 现在忽略 `isComposing` / Safari 的 `keyCode === 229`，普通回车仍然发送
 - [修复] 长会话刷新后最近几轮消息消失：`get_conversation_messages` 原先按时间正序取前 100 条（最早的 100 条），改为按时间倒序取最新 `limit` 条再用 `id` 兜底排序，返回仍按时间正序
 - [新功能] 问股站点操作补齐主动助手与收件箱：新增 5 个后台任务工具 `run_proactive_brief` / `run_proactive_events` / `run_proactive_weekly` / `run_proactive_opportunity` / `run_proactive_data_refresh`，对应 `/api/v1/agent/proactive/*/run`；新增只读工具 `get_inbox_view` 读取收件箱未读数与消息列表（默认不返回正文，`include_content=true` 截断 4000 字符）。前端补充 5 个任务 kind，`docs/agent-chat-site-operations.md` 同步

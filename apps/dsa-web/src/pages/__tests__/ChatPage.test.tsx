@@ -1113,6 +1113,31 @@ describe('ChatPage', () => {
     });
   });
 
+  it('groups empty-state quick questions by capability', async () => {
+    mockGetSkills.mockResolvedValue({
+      skills: [
+        { id: 'chan_theory', name: '缠论', description: '结构分析' },
+        { id: 'wave_theory', name: '波浪理论', description: '波浪分析' },
+        { id: 'bull_trend', name: '趋势分析', description: '趋势分析' },
+        { id: 'box_oscillation', name: '箱体震荡', description: '震荡区间' },
+        { id: 'emotion_cycle', name: '情绪周期', description: '情绪周期' },
+      ],
+      default_skill_id: 'bull_trend',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('为你推荐')).toBeInTheDocument();
+    expect(screen.getByText('趋势与结构')).toBeInTheDocument();
+    expect(screen.getByText('震荡与周期')).toBeInTheDocument();
+    expect(screen.getByText('跨市场')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '用缠论分析茅台' })).toBeInTheDocument();
+  });
+
   it('adds the quick-question stock context only for Codex', async () => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',
