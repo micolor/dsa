@@ -17,6 +17,7 @@ export const ACTION_PROPOSAL_KINDS = [
   'alert_update',
   'alert_delete',
   'portfolio_trade',
+  'portfolio_trade_delete',
   'portfolio_cash_create',
   'portfolio_cash_delete',
   'portfolio_corporate_create',

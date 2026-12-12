@@ -51,6 +51,7 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "get_stock_backtest_summary": "获取个股回测数据",
     "propose_alert_rule_change": "生成告警规则提案",
     "propose_portfolio_trade": "生成持仓录入提案",
+    "propose_portfolio_trade_delete": "生成删除持仓交易提案",
     "propose_portfolio_ledger_entry": "生成持仓流水提案",
     "propose_portfolio_account_change": "生成持仓账户提案",
     "propose_signal_change": "生成决策信号提案",
@@ -77,6 +78,7 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "get_usage_view": "读取 Token 用量",
     "get_data_quality_view": "读取数据质量异常",
     "get_notification_delivery_view": "读取通知投递记录",
+    "get_inbox_view": "读取提醒收件箱",
     "manage_watchlist": "管理自选",
     "set_alert_rule_enabled": "启停告警规则",
     "dry_run_alert_rule": "预览告警规则",
@@ -94,6 +96,12 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "run_fund_nav_reviews": "评估基金复盘",
     "run_signal_outcomes": "评估信号后验",
     "backfill_paper_signals": "回填模拟盘信号",
+    "run_paper_auto_trade": "执行模拟盘自动交易",
+    "run_proactive_brief": "生成助手日报",
+    "run_proactive_events": "分析事件提醒",
+    "run_proactive_weekly": "生成每周复盘",
+    "run_proactive_opportunity": "执行机会扫描",
+    "run_proactive_data_refresh": "刷新主动数据",
     "get_scheduled_tasks_view": "读取定时任务",
     "create_scheduled_task": "创建定时任务",
     "update_scheduled_task": "修改定时任务",
@@ -448,7 +456,7 @@ async def get_chat_session_messages(
     limit: int = 100,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
-    """获取单个会话的完整消息"""
+    """获取单个会话最近的 limit 条消息（按时间正序）"""
     detail = session_service.get_session_detail(
         session_id,
         limit,

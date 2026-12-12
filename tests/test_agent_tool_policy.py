@@ -83,15 +83,15 @@ def test_site_tools_absent_when_kill_switch_off(monkeypatch):
     direct_names = {tool.name for tool in ALL_SITE_ACTION_TOOLS}
     task_names = {tool.name for tool in ALL_SITE_TASK_TOOLS}
     scheduled_names = {tool.name for tool in ALL_SCHEDULED_TASK_TOOLS}
-    assert len(read_names) == 15
+    assert len(read_names) == 16
     assert len(direct_names) == 7
-    assert len(task_names) == 9
+    assert len(task_names) == 15
     assert len(scheduled_names) == 6
 
     # propose_alert_rule_change 是 pre-feature propose_alert 的改名替代，
     # 不在「功能新增、需要随开关移除」的集合里。
     new_proposal_names = SITE_OPERATION_PROPOSAL_TOOL_NAMES - {"propose_alert_rule_change"}
-    assert len(new_proposal_names) == 10
+    assert len(new_proposal_names) == 11
 
     monkeypatch.setattr(
         factory, "_site_operations_enabled", lambda: False, raising=False

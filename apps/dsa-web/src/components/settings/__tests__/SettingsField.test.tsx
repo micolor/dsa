@@ -738,4 +738,41 @@ describe('SettingsField', () => {
       }
     }
   });
+
+  it('shows the description instead of an endless loading state when a field has no help copy', async () => {
+    render(
+      <SettingsField
+        item={{
+          key: 'CUSTOM_FIELD',
+          value: 'x',
+          rawValueExists: true,
+          isMasked: false,
+          schema: {
+            key: 'CUSTOM_FIELD',
+            title: 'Custom field',
+            description: 'Custom field description.',
+            category: 'system',
+            dataType: 'string',
+            uiControl: 'text',
+            isSensitive: false,
+            isRequired: false,
+            isEditable: true,
+            options: [],
+            validation: {},
+            displayOrder: 1,
+          },
+        }}
+        value="x"
+        onChange={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '查看 Custom field 配置说明' }));
+
+    await waitFor(() => {
+      const dialog = screen.getByRole('dialog', { name: 'Custom field' });
+      expect(dialog).toHaveTextContent('Custom field description.');
+    });
+    expect(screen.queryByText('正在加载...')).not.toBeInTheDocument();
+  });
 });

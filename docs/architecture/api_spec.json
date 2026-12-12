@@ -899,6 +899,30 @@
         }
       }
     },
+    "/api/v1/inbox/unread-count": {
+      "get": {
+        "tags": [
+          "Inbox"
+        ],
+        "summary": "Get Inbox Unread Count",
+        "description": "Lightweight badge endpoint: count only, no message bodies.",
+        "operationId": "get_inbox_unread_count_api_v1_inbox_unread_count_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Inbox Unread Count Api V1 Inbox Unread Count Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inbox/messages": {
       "get": {
         "tags": [

@@ -687,6 +687,22 @@ class TestStorage(unittest.TestCase):
 
         DatabaseManager.reset_instance()
 
+    def test_conversation_messages_return_the_latest_limit_in_ascending_order(self):
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+
+        for index in range(5):
+            db.save_conversation_message("long-session", "user", f"message-{index}")
+
+        messages = db.get_conversation_messages("long-session", limit=3)
+
+        # 取最近 3 条并按时间正序返回，而不是最早的 3 条。
+        self.assertEqual(
+            [message["content"] for message in messages],
+            ["message-2", "message-3", "message-4"],
+        )
+        DatabaseManager.reset_instance()
+
     def test_conversation_user_turn_persists_and_updates_session_skills(self):
         DatabaseManager.reset_instance()
         db = DatabaseManager(db_url="sqlite:///:memory:")

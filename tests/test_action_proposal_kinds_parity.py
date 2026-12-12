@@ -27,6 +27,7 @@ TS_PATH = "apps/dsa-web/src/types/actionProposal.ts"
 # collection 失败。工具迁移后同步更新这里。
 CURRENT_PRODUCIBLE_KINDS = frozenset({
     "portfolio_trade",
+    "portfolio_trade_delete",
     "alert_create", "alert_update", "alert_delete",
     "portfolio_cash_create", "portfolio_cash_delete",
     "portfolio_corporate_create", "portfolio_corporate_delete",

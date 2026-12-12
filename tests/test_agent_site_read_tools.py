@@ -1199,3 +1199,51 @@ def test_get_signal_view_skill_stats(monkeypatch):
         "horizon": "9x",
     }))
     assert payload["error"] == "unknown horizon: 9x"
+
+
+def test_get_inbox_view_reads_messages_and_bounds_content(monkeypatch):
+    calls = []
+
+    class FakeInbox:
+        def list(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "items": [
+                    {
+                        "id": 3,
+                        "type": "event",
+                        "type_label": "事件",
+                        "title": "长青科技（001324）跌破 MA20",
+                        "preview": "现价 18.51 < MA20 18.76。",
+                        "content": "x" * 5000,
+                        "stock_code": "001324",
+                        "created_at": "2026-12-12T09:00:00",
+                        "read": False,
+                    }
+                ],
+                "unread_count": 4,
+                "page": 1,
+                "page_size": 20,
+                "has_more": False,
+            }
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_read_tools._inbox_service", lambda: FakeInbox()
+    )
+    registry = _registry()
+    payload = json.loads(registry.execute(
+        "get_inbox_view", **{"unread_only": True, "include_content": True}
+    ))
+    assert payload["unread_count"] == 4
+    assert payload["items"][0]["title"].startswith("长青科技")
+    assert len(payload["items"][0]["content"]) == 4000
+    assert calls == [{
+        "type": None,
+        "unread_only": True,
+        "page": 1,
+        "page_size": 20,
+        "message_id": None,
+    }]
+
+    payload = json.loads(registry.execute("get_inbox_view", **{}))
+    assert "content" not in payload["items"][0]

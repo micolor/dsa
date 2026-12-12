@@ -52,6 +52,31 @@ def _paper_service():
     return PaperService()
 
 
+def _proactive_brief_service():
+    from src.services.proactive_brief_service import ProactiveBriefService
+    return ProactiveBriefService()
+
+
+def _event_analysis_service():
+    from src.services.event_analysis_service import EventAnalysisService
+    return EventAnalysisService()
+
+
+def _weekly_review_service():
+    from src.services.weekly_review_service import WeeklyReviewService
+    return WeeklyReviewService()
+
+
+def _opportunity_scan_service():
+    from src.services.opportunity_scan_service import OpportunityScanService
+    return OpportunityScanService()
+
+
+def _proactive_data_refresh_service():
+    from src.services.proactive_data_refresh_service import ProactiveDataRefreshService
+    return ProactiveDataRefreshService()
+
+
 def _build_market_review_runtime(config: Config):
     from src.core.market_review_runtime import build_market_review_runtime
     return build_market_review_runtime(config)
@@ -421,4 +446,143 @@ def submit_paper_backfill(
         stock_name="模拟盘回填",
         report_type="paper_backfill",
         message="模拟盘回填任务已提交",
+    )
+
+
+def submit_paper_auto_trade(
+    *,
+    account_id: int = 0,
+    lookback_days: Optional[int] = None,
+):
+    """Run one paper auto-trade pass in the background.
+
+    The REST endpoint executes this synchronously, but a pass values every
+    position and can run for tens of seconds; the agent submits it as a task so
+    the chat turn is not blocked.
+    """
+    service = _paper_service()
+
+    def run_once() -> Dict[str, Any]:
+        resolved_account = int(account_id or 0)
+        if resolved_account <= 0:
+            resolved_account = int(service.get_or_create_account()["account_id"])
+        days = (
+            int(lookback_days)
+            if lookback_days is not None
+            else int(getattr(get_config(), "paper_auto_trade_lookback_days", 7) or 7)
+        )
+        return service.auto_trade_once(
+            account_id=resolved_account,
+            lookback_days=days,
+        )
+
+    return _queue().submit_background_task(
+        run_once,
+        stock_code="paper_auto_trade",
+        stock_name="模拟盘自动交易",
+        report_type="paper_auto_trade",
+        message="模拟盘自动交易任务已提交",
+    )
+
+
+def submit_proactive_brief(*, slot: str = "manual"):
+    service = _proactive_brief_service()
+
+    def run_brief() -> Dict[str, Any]:
+        result = service.run(slot=(str(slot or "").strip() or "manual"))
+        return {
+            "message_id": result.message_id,
+            "skipped": bool(result.skipped),
+        }
+
+    return _queue().submit_background_task(
+        run_brief,
+        stock_code="proactive_brief",
+        stock_name="助手日报",
+        report_type="proactive_brief",
+        message="助手日报任务已提交",
+    )
+
+
+def submit_proactive_events(*, max_events: Optional[int] = None):
+    service = _event_analysis_service()
+
+    def run_events() -> Dict[str, Any]:
+        results = service.run_once(force=True, max_events=max_events)
+        return {
+            "count": len(results),
+            "notified": sum(1 for item in results if getattr(item, "notified", False)),
+            "message_ids": [
+                item.message_id
+                for item in results
+                if getattr(item, "message_id", None) is not None
+            ],
+        }
+
+    return _queue().submit_background_task(
+        run_events,
+        stock_code="proactive_events",
+        stock_name="事件提醒",
+        report_type="proactive_events",
+        message="事件提醒任务已提交",
+    )
+
+
+def submit_proactive_weekly_review():
+    service = _weekly_review_service()
+
+    def run_weekly() -> Dict[str, Any]:
+        review = service.run(force=True)
+        if review is None:
+            return {"skipped": True}
+        return {
+            "message_id": review.message_id,
+            "notified": bool(review.notified),
+        }
+
+    return _queue().submit_background_task(
+        run_weekly,
+        stock_code="proactive_weekly",
+        stock_name="每周复盘",
+        report_type="proactive_weekly",
+        message="每周复盘任务已提交",
+    )
+
+
+def submit_proactive_opportunity_scan():
+    service = _opportunity_scan_service()
+
+    def run_opportunity() -> Dict[str, Any]:
+        scan = service.run(force=True)
+        if scan is None:
+            return {"skipped": True}
+        return {
+            "message_id": scan.message_id,
+            "notified": bool(scan.notified),
+        }
+
+    return _queue().submit_background_task(
+        run_opportunity,
+        stock_code="proactive_opportunity",
+        stock_name="机会扫描",
+        report_type="proactive_opportunity",
+        message="机会扫描任务已提交",
+    )
+
+
+def submit_proactive_data_refresh():
+    service = _proactive_data_refresh_service()
+
+    def run_refresh() -> Dict[str, Any]:
+        result = service.run(force=True)
+        if result is None:
+            return {"skipped": True}
+        return result if isinstance(result, dict) else {"result": result}
+
+    return _queue().submit_background_task(
+        run_refresh,
+        stock_code="proactive_data_refresh",
+        stock_name="主动数据刷新",
+        report_type="proactive_data_refresh",
+        message="主动数据刷新任务已提交",
     )

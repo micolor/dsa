@@ -21,7 +21,13 @@ from src.services.site_task_submitter import (
     submit_fund_nav_reviews,
     submit_intelligence_fetch,
     submit_market_review,
+    submit_paper_auto_trade,
     submit_paper_backfill,
+    submit_proactive_brief,
+    submit_proactive_data_refresh,
+    submit_proactive_events,
+    submit_proactive_opportunity_scan,
+    submit_proactive_weekly_review,
     submit_screening,
     submit_signal_outcomes,
     submit_stock_analysis,
@@ -171,6 +177,28 @@ def _handle_backfill_paper_signals(
     return _envelope("paper_backfill", "已提交模拟盘信号回填任务", task)
 
 
+def _handle_run_paper_auto_trade(
+    account_id: int = 0,
+    lookback_days: Optional[int] = None,
+) -> str:
+    parsed_account = int(account_id or 0)
+    if parsed_account < 0:
+        return json.dumps({"error": "account_id 必须 >= 0"}, ensure_ascii=False)
+    parsed_lookback: Optional[int] = None
+    if lookback_days is not None:
+        parsed_lookback = int(lookback_days)
+        if parsed_lookback < 1 or parsed_lookback > 365:
+            return json.dumps(
+                {"error": "lookback_days 必须在 1..365 之间"},
+                ensure_ascii=False,
+            )
+    task = submit_paper_auto_trade(
+        account_id=parsed_account,
+        lookback_days=parsed_lookback,
+    )
+    return _envelope("paper_auto_trade", "已提交模拟盘自动交易任务", task)
+
+
 start_stock_analysis = ToolDefinition(
     name="start_stock_analysis",
     description="提交一只股票的分析任务，后台执行；返回任务 ID 供查询进度。",
@@ -285,6 +313,98 @@ backfill_paper_signals = ToolDefinition(
     policy=_TASK_POLICY,
 )
 
+def _handle_run_proactive_brief(slot: str = "manual") -> str:
+    task = submit_proactive_brief(slot=slot)
+    return _envelope("proactive_brief", "已提交助手日报任务", task)
+
+
+def _handle_run_proactive_events(max_events: Optional[int] = None) -> str:
+    parsed: Optional[int] = None
+    if max_events is not None:
+        parsed = int(max_events)
+        if parsed < 1:
+            return json.dumps({"error": "max_events 必须 >= 1"}, ensure_ascii=False)
+    task = submit_proactive_events(max_events=parsed)
+    return _envelope("proactive_events", "已提交事件提醒任务", task)
+
+
+def _handle_run_proactive_weekly() -> str:
+    task = submit_proactive_weekly_review()
+    return _envelope("proactive_weekly", "已提交每周复盘任务", task)
+
+
+def _handle_run_proactive_opportunity() -> str:
+    task = submit_proactive_opportunity_scan()
+    return _envelope("proactive_opportunity", "已提交机会扫描任务", task)
+
+
+def _handle_run_proactive_data_refresh() -> str:
+    task = submit_proactive_data_refresh()
+    return _envelope("proactive_data_refresh", "已提交主动数据刷新任务", task)
+
+
+run_proactive_brief = ToolDefinition(
+    name="run_proactive_brief",
+    description="立即生成并保存一次助手日报（持仓盈亏、自选异动、告警与指数），后台执行。",
+    parameters=[
+        ToolParameter(name="slot", type="string", description="时间槽标识，默认 manual", required=False),
+    ],
+    handler=_handle_run_proactive_brief,
+    category="site_task",
+    policy=_TASK_POLICY,
+)
+
+run_proactive_events = ToolDefinition(
+    name="run_proactive_events",
+    description="立即分析待处理事件提醒，后台执行；可能按现有通知配置推送。",
+    parameters=[
+        ToolParameter(name="max_events", type="integer", description="本次最多分析的事件数，省略为配置值", required=False),
+    ],
+    handler=_handle_run_proactive_events,
+    category="site_task",
+    policy=_TASK_POLICY,
+)
+
+run_proactive_weekly = ToolDefinition(
+    name="run_proactive_weekly",
+    description="立即生成并保存一次每周复盘，后台执行；可能按现有通知配置推送。",
+    parameters=[],
+    handler=_handle_run_proactive_weekly,
+    category="site_task",
+    policy=_TASK_POLICY,
+)
+
+run_proactive_opportunity = ToolDefinition(
+    name="run_proactive_opportunity",
+    description="立即执行一次机会扫描并保存结果，后台执行；可能按现有通知配置推送。",
+    parameters=[],
+    handler=_handle_run_proactive_opportunity,
+    category="site_task",
+    policy=_TASK_POLICY,
+)
+
+run_proactive_data_refresh = ToolDefinition(
+    name="run_proactive_data_refresh",
+    description="立即刷新主动助手依赖的数据（选股/热点等），后台执行。",
+    parameters=[],
+    handler=_handle_run_proactive_data_refresh,
+    category="site_task",
+    policy=_TASK_POLICY,
+)
+
+
+run_paper_auto_trade = ToolDefinition(
+    name="run_paper_auto_trade",
+    description="手动执行一次模拟盘自动交易，后台运行；按近期有效信号卖出/买入。",
+    parameters=[
+        ToolParameter(name="account_id", type="integer", description="模拟盘账户 ID，0 或省略表示默认账户", required=False),
+        ToolParameter(name="lookback_days", type="integer", description="回看天数 1..365，省略则用配置值", required=False),
+    ],
+    handler=_handle_run_paper_auto_trade,
+    category="site_task",
+    policy=_TASK_POLICY,
+)
+
 ALL_SITE_TASK_TOOLS = [
     start_stock_analysis,
     start_market_review,
@@ -295,4 +415,10 @@ ALL_SITE_TASK_TOOLS = [
     run_fund_nav_reviews,
     run_signal_outcomes,
     backfill_paper_signals,
+    run_paper_auto_trade,
+    run_proactive_brief,
+    run_proactive_events,
+    run_proactive_weekly,
+    run_proactive_opportunity,
+    run_proactive_data_refresh,
 ]

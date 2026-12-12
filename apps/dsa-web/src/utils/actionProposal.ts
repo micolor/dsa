@@ -123,6 +123,9 @@ export async function applyActionProposal(proposal: ActionProposal): Promise<voi
         toCamelCase<PortfolioTradeCreateRequest>(proposal.proposal),
       );
       return;
+    case 'portfolio_trade_delete':
+      await portfolioApi.deleteTrade(Number((proposal.proposal as { trade_id: number }).trade_id));
+      return;
     case 'portfolio_cash_create':
       await portfolioApi.createCashLedger(
         toCamelCase<PortfolioCashLedgerCreateRequest>(proposal.proposal),

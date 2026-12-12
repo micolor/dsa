@@ -74,12 +74,16 @@ class ProactiveInboxService:
         items = [self._serialize(row) for row in rows[:safe_size]]
         return {
             "items": items,
-            "unread_count": self.db.count_unread_proactive_inbox(list(INBOX_TYPE_KEYS)),
+            "unread_count": self.unread_count(),
             "total": len(items),
             "page": safe_page,
             "page_size": safe_size,
             "has_more": has_more,
         }
+
+    def unread_count(self) -> int:
+        """Badge-only count without loading any message bodies."""
+        return int(self.db.count_unread_proactive_inbox(list(INBOX_TYPE_KEYS)))
 
     def mark_read(self, message_ids: List[int]) -> int:
         return self.db.mark_proactive_inbox_read(message_ids)

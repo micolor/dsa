@@ -56,6 +56,7 @@ _intelligence_service = None
 _skill_performance_service = None
 _data_quality_repository = None
 _notification_delivery_repository = None
+_inbox_service = None
 
 
 def _history_service_instance():
@@ -101,6 +102,15 @@ def _backtest_service_instance():
 
         _backtest_service = BacktestService
     return _backtest_service()
+
+
+def _inbox_service_instance():
+    global _inbox_service
+    if _inbox_service is None:
+        from src.services.proactive_inbox_service import ProactiveInboxService
+
+        _inbox_service = ProactiveInboxService
+    return _inbox_service()
 
 
 def _get_db():
@@ -1115,6 +1125,66 @@ get_notification_delivery_view = ToolDefinition(
 )
 
 
+def _handle_get_inbox_view(
+    inbox_type: Optional[str] = None,
+    unread_only: bool = False,
+    page: int = 1,
+    page_size: int = 20,
+    message_id: Optional[int] = None,
+    include_content: bool = False,
+) -> str:
+    result = _inbox_service_instance().list(
+        type=inbox_type,
+        unread_only=bool(unread_only),
+        page=page,
+        page_size=page_size,
+        message_id=message_id,
+    )
+    items = []
+    for item in result.get("items", []) or []:
+        entry = {
+            "id": item.get("id"),
+            "type": item.get("type"),
+            "type_label": item.get("type_label"),
+            "title": item.get("title"),
+            "preview": item.get("preview"),
+            "stock_code": item.get("stock_code"),
+            "created_at": item.get("created_at"),
+            "read": item.get("read"),
+        }
+        if include_content:
+            entry["content"] = str(item.get("content") or "")[:4000]
+        items.append(entry)
+    return _dump(
+        {
+            "unread_count": result.get("unread_count", 0),
+            "page": result.get("page"),
+            "page_size": result.get("page_size"),
+            "has_more": result.get("has_more"),
+            "items": items,
+        }
+    )
+
+
+get_inbox_view = ToolDefinition(
+    name="get_inbox_view",
+    description=(
+        "读取主动提醒收件箱：未读数与消息列表（助手日报/事件/周复盘/机会扫描），"
+        "可按类型、未读状态筛选或读取单条消息。"
+    ),
+    parameters=[
+        ToolParameter(name="inbox_type", type="string", description="daily_brief|event|weekly|opportunity，可省略", required=False),
+        ToolParameter(name="unread_only", type="boolean", description="只看未读", required=False),
+        ToolParameter(name="page", type="integer", description="页码，默认 1", required=False),
+        ToolParameter(name="page_size", type="integer", description="每页条数，默认 20，最大 50", required=False),
+        ToolParameter(name="message_id", type="integer", description="提供时只返回该条消息", required=False),
+        ToolParameter(name="include_content", type="boolean", description="是否返回完整正文（最多 4000 字符）", required=False),
+    ],
+    handler=_handle_get_inbox_view,
+    category="site_read",
+    policy=_READ_POLICY,
+)
+
 ALL_SITE_READ_TOOLS = [
     get_history_view,
     get_alert_view,
@@ -1131,4 +1201,5 @@ ALL_SITE_READ_TOOLS = [
     get_usage_view,
     get_data_quality_view,
     get_notification_delivery_view,
+    get_inbox_view,
 ]

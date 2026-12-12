@@ -2530,6 +2530,32 @@ describe('watchlist button with code variants', () => {
     expect(await screen.findByText('从自选删除')).toBeInTheDocument();
   });
 
+  it('does not send when Enter confirms an IME composition', async () => {
+    render(
+      <MemoryRouter>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByPlaceholderText(/例如/);
+    fireEvent.change(textarea, { target: { value: '分析 600519' } });
+    mockStartStream.mockClear();
+
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(composingEnter, 'isComposing', { value: true });
+    fireEvent(textarea, composingEnter);
+
+    expect(mockStartStream).not.toHaveBeenCalled();
+
+    // 普通回车仍然发送。
+    fireEvent.keyDown(textarea, { key: 'Enter' });
+    expect(mockStartStream).toHaveBeenCalledTimes(1);
+  });
+
   it('shows "从自选删除" for HK variant codes', async () => {
     mockGetWatchlist.mockResolvedValue(['HK01810']);
 

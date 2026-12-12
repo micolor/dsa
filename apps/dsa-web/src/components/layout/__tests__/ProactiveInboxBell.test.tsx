@@ -15,6 +15,7 @@ vi.mock('../../../api/inbox', () => ({
   INBOX_OPEN_ALL_EVENT: 'dsa-inbox-open-all',
   inboxApi: {
     list: listInbox,
+    unreadCount: vi.fn().mockResolvedValue(1),
     markRead,
     markAllRead,
     markUnread,

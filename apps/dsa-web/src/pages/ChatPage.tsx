@@ -1235,6 +1235,12 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // 输入法选词确认的回车不是发送：拼音/假名/韩文候选词上屏时也会带 Enter。
+    // Chrome 用 isComposing 标记，Safari 部分版本只有已废弃的 keyCode 229。
+    const native = e.nativeEvent as unknown as { isComposing?: boolean; keyCode?: number };
+    if (native.isComposing || native.keyCode === 229) {
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();

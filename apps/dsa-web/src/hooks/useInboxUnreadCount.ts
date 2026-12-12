@@ -21,10 +21,8 @@ function setSharedUnreadCount(value: number | ((current: number) => number)): vo
 
 async function refreshUnreadCount(): Promise<void> {
   try {
-    const result = await inboxApi.list({ pageSize: 1 });
-    if (typeof result.unreadCount === 'number') {
-      setSharedUnreadCount(result.unreadCount);
-    }
+    const count = await inboxApi.unreadCount();
+    setSharedUnreadCount(count);
   } catch {
     // Keep the previous badge; the next poll or inbox event retries.
   }

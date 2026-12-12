@@ -61,6 +61,14 @@ export const inboxApi = {
     return toCamelCase<InboxResult>(response.data);
   },
 
+  /** Badge-only unread count: the response carries no message bodies. */
+  async unreadCount(): Promise<number> {
+    const response = await apiClient.get<Record<string, unknown>>('/api/v1/inbox/unread-count');
+    const data = toCamelCase<{ unreadCount?: unknown }>(response.data);
+    const count = Number(data.unreadCount);
+    return Number.isFinite(count) ? count : 0;
+  },
+
   async markRead(messageIds: number[]): Promise<number> {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/inbox/read', {
       message_ids: messageIds,

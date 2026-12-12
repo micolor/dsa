@@ -17,7 +17,7 @@ def _registry() -> ToolRegistry:
 
 def test_task_tools_are_task_mode():
     registry = _registry()
-    assert len(ALL_SITE_TASK_TOOLS) == 9
+    assert len(ALL_SITE_TASK_TOOLS) == 15
     for tool in ALL_SITE_TASK_TOOLS:
         assert tool.policy.execution_mode == "task"
         assert tool.policy.read_only is False
@@ -110,3 +110,90 @@ def test_backfill_paper_signals_resolves_default_account_id(monkeypatch):
     assert payload["kind"] == "paper_backfill"
     assert calls[0][0] == 7
     assert calls[0][1].isoformat() == "2026-10-01"
+
+
+def test_run_paper_auto_trade_emits_task_envelope(monkeypatch):
+    calls = []
+
+    def fake_submit(*, account_id=0, lookback_days=None):
+        calls.append({"account_id": account_id, "lookback_days": lookback_days})
+        return FakeTask()
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_task_tools.submit_paper_auto_trade", fake_submit
+    )
+    payload = json.loads(_registry().execute(
+        "run_paper_auto_trade", **{"account_id": 3, "lookback_days": 14}
+    ))
+    assert payload["kind"] == "paper_auto_trade"
+    assert payload["task_id"] == "task-123"
+    assert payload["status_endpoint"] == "/api/v1/analysis/status/task-123"
+    assert calls == [{"account_id": 3, "lookback_days": 14}]
+
+
+def test_proactive_tasks_emit_their_own_kinds(monkeypatch):
+    calls = []
+
+    def fake_submit(name):
+        def _submit(**kwargs):
+            calls.append((name, kwargs))
+            return FakeTask()
+        return _submit
+
+    for name in (
+        "submit_proactive_brief",
+        "submit_proactive_events",
+        "submit_proactive_weekly_review",
+        "submit_proactive_opportunity_scan",
+        "submit_proactive_data_refresh",
+    ):
+        monkeypatch.setattr(
+            f"src.agent.tools.site_task_tools.{name}", fake_submit(name)
+        )
+
+    registry = _registry()
+    expectations = [
+        ("run_proactive_brief", {"slot": "manual"}, "proactive_brief"),
+        ("run_proactive_events", {"max_events": 5}, "proactive_events"),
+        ("run_proactive_weekly", {}, "proactive_weekly"),
+        ("run_proactive_opportunity", {}, "proactive_opportunity"),
+        ("run_proactive_data_refresh", {}, "proactive_data_refresh"),
+    ]
+    for tool_name, args, kind in expectations:
+        payload = json.loads(registry.execute(tool_name, **args))
+        assert payload["kind"] == kind
+        assert payload["task_id"] == "task-123"
+
+    assert calls == [
+        ("submit_proactive_brief", {"slot": "manual"}),
+        ("submit_proactive_events", {"max_events": 5}),
+        ("submit_proactive_weekly_review", {}),
+        ("submit_proactive_opportunity_scan", {}),
+        ("submit_proactive_data_refresh", {}),
+    ]
+
+
+def test_run_proactive_events_rejects_non_positive_max_events(monkeypatch):
+    def fake_submit(**_kwargs):
+        raise AssertionError("invalid max_events must not reach the submitter")
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_task_tools.submit_proactive_events", fake_submit
+    )
+    payload = json.loads(_registry().execute(
+        "run_proactive_events", **{"max_events": 0}
+    ))
+    assert "max_events" in payload["error"]
+
+
+def test_run_paper_auto_trade_rejects_out_of_range_lookback(monkeypatch):
+    def fake_submit(**_kwargs):
+        raise AssertionError("invalid lookback must not reach the submitter")
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_task_tools.submit_paper_auto_trade", fake_submit
+    )
+    payload = json.loads(_registry().execute(
+        "run_paper_auto_trade", **{"lookback_days": 999}
+    ))
+    assert "lookback_days" in payload["error"]

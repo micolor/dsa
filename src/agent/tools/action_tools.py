@@ -1270,8 +1270,49 @@ propose_notification_test = ToolDefinition(
 )
 
 
+# ============================================================
+# propose_portfolio_trade_delete
+# ============================================================
+
+def _handle_propose_portfolio_trade_delete(
+    trade_id: Any = None,
+    reason: str = "",
+) -> Dict[str, Any]:
+    """Validate a trade-deletion proposal; deletes nothing.
+
+    Targets ``DELETE /api/v1/portfolio/trades/{trade_id}``. Deleting a trade
+    makes the ledger rebuild positions and cash from the remaining events, so
+    this stays a high-risk proposal the user must confirm.
+    """
+    parsed, err = _require_positive_int(trade_id, "trade_id")
+    if err:
+        return {"error": err}
+    summary = f"删除持仓交易 #{parsed}"
+    reason_text = str(reason or "").strip()
+    if reason_text:
+        summary = f"{summary}：{reason_text[:80]}"
+    return _proposal("portfolio_trade_delete", summary, {"trade_id": parsed})
+
+
+propose_portfolio_trade_delete = ToolDefinition(
+    name="propose_portfolio_trade_delete",
+    description=(
+        "生成删除持仓交易流水的提案（破坏性操作，必须用户确认）。"
+        "删除后持仓与资金流水会按剩余记录重算；只生成提案，不删除任何数据。"
+    ),
+    parameters=[
+        ToolParameter(name="trade_id", type="integer", description="交易流水 ID", required=True),
+        ToolParameter(name="reason", type="string", description="删除原因，用于确认卡片说明", required=False),
+    ],
+    handler=_handle_propose_portfolio_trade_delete,
+    category="action",
+    policy=_PROPOSAL_POLICY,
+)
+
+
 ALL_ACTION_TOOLS: List[ToolDefinition] = [
     propose_portfolio_trade_tool,
+    propose_portfolio_trade_delete,
     propose_portfolio_ledger_entry,
     propose_portfolio_account_change,
     propose_signal_change,

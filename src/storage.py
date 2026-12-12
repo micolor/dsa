@@ -4687,16 +4687,23 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
     def get_conversation_messages(self, session_id: str, limit: int = 100) -> List[Dict[str, Any]]:
         """
-        获取单个会话的完整消息列表（用于前端恢复历史）
+        获取单个会话最近的 limit 条消息（按时间正序返回，用于前端恢复历史）
+
+        早先按 `created_at` 正序 + limit 取的是**最早**的 100 条：长会话刷新后
+        最近几轮会消失。这里改为倒序取最新 N 条再反转，未命中索引的排序由
+        `id` 兜底（同一秒的多条消息不能靠时间区分）。
         """
         with self.session_scope() as session:
             stmt = (
                 select(ConversationMessage)
                 .where(ConversationMessage.session_id == session_id)
-                .order_by(ConversationMessage.created_at)
+                .order_by(
+                    ConversationMessage.created_at.desc(),
+                    ConversationMessage.id.desc(),
+                )
                 .limit(limit)
             )
-            messages = session.execute(stmt).scalars().all()
+            messages = list(session.execute(stmt).scalars().all())[::-1]
             return [
                 {
                     "id": str(msg.id),

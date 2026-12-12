@@ -4,8 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { SidebarNav } from '../SidebarNav';
 
 const mockLogout = vi.fn().mockResolvedValue(undefined);
-const { mockInboxList } = vi.hoisted(() => ({
-  mockInboxList: vi.fn().mockResolvedValue({ items: [], unreadCount: 0, total: 0, page: 1, pageSize: 1, hasMore: false }),
+const { mockInboxUnreadCount } = vi.hoisted(() => ({
+  mockInboxUnreadCount: vi.fn().mockResolvedValue(0),
 }));
 
 const completionBadgeState = { value: true };
@@ -26,22 +26,16 @@ vi.mock('../../../api/inbox', () => ({
   INBOX_OPEN_ALL_EVENT: 'dsa-inbox-open-all',
   INBOX_UPDATED_EVENT: 'dsa-inbox-updated',
   inboxApi: {
-    list: (...args: unknown[]) => mockInboxList(...args),
+    list: vi.fn(),
+    unreadCount: (...args: unknown[]) => mockInboxUnreadCount(...args),
   },
 }));
 
 describe('SidebarNav', () => {
   beforeEach(() => {
     window.localStorage.clear();
-    mockInboxList.mockClear();
-    mockInboxList.mockResolvedValue({
-      items: [],
-      unreadCount: 0,
-      total: 0,
-      page: 1,
-      pageSize: 1,
-      hasMore: false,
-    });
+    mockInboxUnreadCount.mockClear();
+    mockInboxUnreadCount.mockResolvedValue(0);
   });
 
   it('renders a single research entry for screening, signals and backtest', () => {
@@ -74,14 +68,7 @@ describe('SidebarNav', () => {
   });
 
   it('shows the unread count on the reminders entry', async () => {
-    mockInboxList.mockResolvedValueOnce({
-      items: [],
-      unreadCount: 3,
-      total: 3,
-      page: 1,
-      pageSize: 1,
-      hasMore: false,
-    });
+    mockInboxUnreadCount.mockResolvedValueOnce(3);
 
     render(
       <MemoryRouter initialEntries={['/']}>

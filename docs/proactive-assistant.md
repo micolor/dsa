@@ -27,6 +27,7 @@ DSA 的主动助手由四层组成，结果统一写入主动提醒收件箱，�
 
 ```text
 GET  /api/v1/inbox/messages?type=&unread_only=&page=&page_size=&id=
+GET  /api/v1/inbox/unread-count
 POST /api/v1/inbox/read
 POST /api/v1/inbox/unread
 POST /api/v1/inbox/read-all

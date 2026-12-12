@@ -8,6 +8,7 @@ vi.mock('../../api/alerts', () => ({
 vi.mock('../../api/portfolio', () => ({
   portfolioApi: {
     createTrade: vi.fn(),
+    deleteTrade: vi.fn(),
     createCashLedger: vi.fn(),
     deleteCashLedger: vi.fn(),
     createCorporateAction: vi.fn(),
@@ -136,6 +137,16 @@ describe('applyActionProposal', () => {
       fee: 0,
       tax: 0,
     });
+  });
+
+  it('dispatches portfolio_trade_delete to deleteTrade by trade id', async () => {
+    await applyActionProposal({
+      kind: 'portfolio_trade_delete',
+      summary: '删除持仓交易 #12',
+      proposal: { trade_id: 12 },
+    });
+
+    expect(portfolioApi.deleteTrade).toHaveBeenCalledWith(12);
   });
 
   it('dispatches portfolio ledger and account kinds', async () => {

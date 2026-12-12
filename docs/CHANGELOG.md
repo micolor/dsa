@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 问股输入框使用输入法选词时，确认候选词的回车会被当成发送：`handleKeyDown` 现在忽略 `isComposing` / Safari 的 `keyCode === 229`，普通回车仍然发送
+- [修复] 长会话刷新后最近几轮消息消失：`get_conversation_messages` 原先按时间正序取前 100 条（最早的 100 条），改为按时间倒序取最新 `limit` 条再用 `id` 兜底排序，返回仍按时间正序
+- [新功能] 问股站点操作补齐主动助手与收件箱：新增 5 个后台任务工具 `run_proactive_brief` / `run_proactive_events` / `run_proactive_weekly` / `run_proactive_opportunity` / `run_proactive_data_refresh`，对应 `/api/v1/agent/proactive/*/run`；新增只读工具 `get_inbox_view` 读取收件箱未读数与消息列表（默认不返回正文，`include_content=true` 截断 4000 字符）。前端补充 5 个任务 kind，`docs/agent-chat-site-operations.md` 同步
+- [新功能] 问股站点操作补齐两个工具：`run_paper_auto_trade` 后台执行一次模拟盘自动交易（`POST /paper/auto-trade` 的代理形态，避免长轮次阻塞对话）；`propose_portfolio_trade_delete` 生成删除错误交易流水的确认提案（`DELETE /portfolio/trades/{trade_id}`），删除仍由用户在卡片确认后执行。前端补充 `portfolio_trade_delete` 分发与 `paper_auto_trade` 任务类型，`docs/agent-chat-site-operations.md` 同步
+- [改进] `GET /api/v1/history` 复用与 `/history/stocks` 相同的版本缓存（记录数 + 最大 id，60 秒硬上限）：首页每 30 秒的列表刷新不再重复反序列化每条记录的 `context_snapshot` / `raw_result`，大盘复盘列表同样受益
+- [改进] 新增 `GET /api/v1/inbox/unread-count`：顶栏与侧栏共享的未读轮询只取计数，不再每 60 秒下载一条完整消息正文
+- [文档] 同步 `docs/proactive-assistant.md`、`docs/proactive-assistant_EN.md` 与重新生成的 `docs/architecture/api_spec.json`
+- [修复] 设置页帮助弹窗在字段没有帮助文案时会永久停在「正在加载」，切换字段时还会先闪出上一项的内容：打开时先清空旧内容，并用显式 loaded 状态回退到字段描述或「配置说明」
+- [修复] 英文设置页的 Anthropic 模型 / 温度 / 最大 token 与 ServerChan3 字段描述为中文或中英混排：`config_registry.py` 的 schema 描述统一改为英文，中文界面继续使用前端中文覆盖
 - [改进] Web 静态资源默认 gzip 压缩，`/assets/*` 使用一年期 immutable 缓存，`stocks.index.json` 允许 1 小时公共缓存：此前约 6MB 前端包每次冷启动全量传输，`/history/stocks` 轮询也会反复拉取 3.2MB 代码索引
 - [改进] `/api/v1/history/stocks` 增加基于历史记录版本（记录数 + 最大 id）的 60 秒响应缓存，并把每条记录的 `context_snapshot` 从多次解析合并为一次：30 秒轮询不再反复全量扫描和反序列化
 - [修复] 无效股票代码不再污染数据源熔断：标的查找类错误（无法确定市场 / Symbol not found）跳过 breaker 计数，按 `(code, market)` 负缓存 120 秒；日线跨源校验按代码、窗口和源对在 10 分钟内去重

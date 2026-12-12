@@ -5,7 +5,7 @@ from __future__ import annotations
 
 ACTION_PROPOSAL_KINDS = frozenset({
     "alert_create", "alert_update", "alert_delete",
-    "portfolio_trade",
+    "portfolio_trade", "portfolio_trade_delete",
     "portfolio_cash_create", "portfolio_cash_delete",
     "portfolio_corporate_create", "portfolio_corporate_delete",
     "portfolio_account_create", "portfolio_account_update", "portfolio_account_deactivate",
@@ -43,6 +43,12 @@ ACTION_TASK_KINDS = frozenset({
     "fund_nav_run",
     "signal_outcomes_run",
     "paper_backfill",
+    "paper_auto_trade",
+    "proactive_brief",
+    "proactive_events",
+    "proactive_weekly",
+    "proactive_opportunity",
+    "proactive_data_refresh",
 })
 
 # Proposal tools introduced by the site-operations feature. When
@@ -61,6 +67,7 @@ SITE_OPERATION_PROPOSAL_TOOL_NAMES = frozenset({
     "propose_signal_change",
     "propose_paper_reset",
     "propose_portfolio_ledger_entry",
+    "propose_portfolio_trade_delete",
     "propose_portfolio_account_change",
     "propose_scheduled_task_delete",
 })

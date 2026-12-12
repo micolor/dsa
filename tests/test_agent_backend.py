@@ -386,6 +386,7 @@ def test_production_codex_preparation_matches_the_three_phase6_tools(monkeypatch
         "get_usage_view",
         "get_data_quality_view",
         "get_notification_delivery_view",
+        "get_inbox_view",
         "get_scheduled_tasks_view",
     ]
     # Task tools submit background jobs and are deliberately not

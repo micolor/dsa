@@ -41,6 +41,12 @@ export const ACTION_TASK_KINDS = [
   'fund_nav_run',
   'signal_outcomes_run',
   'paper_backfill',
+  'paper_auto_trade',
+  'proactive_brief',
+  'proactive_events',
+  'proactive_weekly',
+  'proactive_opportunity',
+  'proactive_data_refresh',
 ] as const;
 
 export type ActionTaskKind = (typeof ACTION_TASK_KINDS)[number];

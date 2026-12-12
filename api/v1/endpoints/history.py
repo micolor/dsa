@@ -67,27 +67,68 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 _DELETE_BY_CODE_BATCH_SIZE = 10_000
 
-# /history/stocks is polled by the dashboard every 30s. Building it decodes
-# the latest context snapshot per stock, so cache the serialized response and
-# key it by the cheap (count, max_id) version instead of re-parsing on every
-# poll. A hard TTL keeps deleted/edited rows from lingering too long.
+# /history/stocks and /history are polled by the dashboard every 30s. Building
+# them decodes each record's context snapshot / raw_result, so cache the
+# serialized response and key it by the cheap (count, max_id) version instead
+# of re-parsing on every poll. A hard TTL keeps deleted/edited rows from
+# lingering too long and covers the delete-latest-then-insert gap where
+# (count, max_id) happens to stay the same.
 _STOCK_BAR_CACHE_TTL_SECONDS = 60.0
 _STOCK_BAR_CACHE_MAX_ENTRIES = 16
 _stock_bar_cache: dict[Tuple[Any, ...], Tuple[float, StockBarResponse]] = {}
 _stock_bar_cache_lock = threading.Lock()
 
+_HISTORY_LIST_CACHE_TTL_SECONDS = 60.0
+_HISTORY_LIST_CACHE_MAX_ENTRIES = 32
+_history_list_cache: dict[Tuple[Any, ...], Tuple[float, HistoryListResponse]] = {}
+_history_list_cache_lock = threading.Lock()
 
-def _stock_bar_cache_get(key: Tuple[Any, ...]) -> Optional[StockBarResponse]:
+
+def _versioned_cache_get(
+    cache: dict,
+    lock: Any,
+    key: Tuple[Any, ...],
+    ttl_seconds: float,
+) -> Any:
     now = time.monotonic()
-    with _stock_bar_cache_lock:
-        entry = _stock_bar_cache.get(key)
+    with lock:
+        entry = cache.get(key)
         if entry is None:
             return None
         cached_at, value = entry
-        if now - cached_at >= _STOCK_BAR_CACHE_TTL_SECONDS:
-            _stock_bar_cache.pop(key, None)
+        if now - cached_at >= ttl_seconds:
+            cache.pop(key, None)
             return None
         return value
+
+
+def _versioned_cache_put(
+    cache: dict,
+    lock: Any,
+    key: Tuple[Any, ...],
+    value: Any,
+    ttl_seconds: float,
+    max_entries: int,
+) -> None:
+    now = time.monotonic()
+    with lock:
+        expired = [
+            cache_key
+            for cache_key, (cached_at, _) in cache.items()
+            if now - cached_at >= ttl_seconds
+        ]
+        for cache_key in expired:
+            cache.pop(cache_key, None)
+        if key not in cache and len(cache) >= max_entries:
+            oldest_key = min(cache, key=lambda item: cache[item][0])
+            cache.pop(oldest_key, None)
+        cache[key] = (now, value)
+
+
+def _stock_bar_cache_get(key: Tuple[Any, ...]) -> Optional[StockBarResponse]:
+    return _versioned_cache_get(
+        _stock_bar_cache, _stock_bar_cache_lock, key, _STOCK_BAR_CACHE_TTL_SECONDS
+    )
 
 
 def clear_stock_bar_cache_for_tests() -> None:
@@ -96,19 +137,39 @@ def clear_stock_bar_cache_for_tests() -> None:
 
 
 def _stock_bar_cache_put(key: Tuple[Any, ...], value: StockBarResponse) -> None:
-    now = time.monotonic()
-    with _stock_bar_cache_lock:
-        expired = [
-            cache_key
-            for cache_key, (cached_at, _) in _stock_bar_cache.items()
-            if now - cached_at >= _STOCK_BAR_CACHE_TTL_SECONDS
-        ]
-        for cache_key in expired:
-            _stock_bar_cache.pop(cache_key, None)
-        if len(_stock_bar_cache) >= _STOCK_BAR_CACHE_MAX_ENTRIES:
-            oldest_key = min(_stock_bar_cache, key=lambda item: _stock_bar_cache[item][0])
-            _stock_bar_cache.pop(oldest_key, None)
-        _stock_bar_cache[key] = (now, value)
+    _versioned_cache_put(
+        _stock_bar_cache,
+        _stock_bar_cache_lock,
+        key,
+        value,
+        _STOCK_BAR_CACHE_TTL_SECONDS,
+        _STOCK_BAR_CACHE_MAX_ENTRIES,
+    )
+
+
+def _history_list_cache_get(key: Tuple[Any, ...]) -> Optional[HistoryListResponse]:
+    return _versioned_cache_get(
+        _history_list_cache,
+        _history_list_cache_lock,
+        key,
+        _HISTORY_LIST_CACHE_TTL_SECONDS,
+    )
+
+
+def clear_history_list_cache_for_tests() -> None:
+    with _history_list_cache_lock:
+        _history_list_cache.clear()
+
+
+def _history_list_cache_put(key: Tuple[Any, ...], value: HistoryListResponse) -> None:
+    _versioned_cache_put(
+        _history_list_cache,
+        _history_list_cache_lock,
+        key,
+        value,
+        _HISTORY_LIST_CACHE_TTL_SECONDS,
+        _HISTORY_LIST_CACHE_MAX_ENTRIES,
+    )
 
 
 
@@ -237,8 +298,18 @@ def get_history_list(
         HistoryListResponse: 历史记录列表
     """
     try:
+        cache_key = (stock_code, report_type, start_date, end_date, page, limit)
+        try:
+            record_count, max_history_id = db_manager.get_analysis_history_stats()
+        except Exception:
+            record_count, max_history_id = -1, None
+        if record_count >= 0:
+            cached = _history_list_cache_get(cache_key + (record_count, max_history_id))
+            if cached is not None:
+                return cached
+
         service = HistoryService(db_manager)
-        
+
         # 使用 def 而非 async def，FastAPI 自动在线程池中执行
         result = service.get_history_list(
             stock_code=stock_code,
@@ -275,12 +346,15 @@ def get_history_list(
             for item in result.get("items", [])
         ]
         
-        return HistoryListResponse(
+        response = HistoryListResponse(
             total=result.get("total", 0),
             page=page,
             limit=limit,
             items=items
         )
+        if record_count >= 0:
+            _history_list_cache_put(cache_key + (record_count, max_history_id), response)
+        return response
         
     except Exception as e:
         logger.error(f"查询历史列表失败: {e}", exc_info=True)

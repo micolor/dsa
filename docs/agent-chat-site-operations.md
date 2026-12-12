@@ -37,6 +37,8 @@
   （`skill_stats`，可按 `skill_id`/`horizon` 过滤）。
 - `get_fund_review_view`：基金净值复盘台账、统计，以及净值区间序列
   （`nav_range`，需 `fund_code`、`start_date`、`end_date`）。
+- `get_inbox_view`：读取主动提醒收件箱（日报/事件/周复盘/机会扫描），返回未读数与
+  消息列表；默认不返回完整正文，`include_content=true` 时截断到 4000 字符。
 - 其余：`get_analysis_task_view`、`get_backtest_view`、`get_paper_view`、
   `get_portfolio_ledger_view`、`get_intelligence_view`、`get_scheduler_view`、
   `get_scheduled_tasks_view`、`get_usage_view`、`get_data_quality_view`、
@@ -55,13 +57,16 @@
 
 ## 后台任务
 
-个股分析、大盘复盘、回测、选股、情报抓取、基金复盘补录/评估、信号后验、模拟盘回填。
+个股分析、大盘复盘、回测、选股、情报抓取、基金复盘补录/评估、信号后验、模拟盘回填、
+模拟盘自动交易（`run_paper_auto_trade`）、主动助手手动触发（助手日报 / 事件提醒 /
+每周复盘 / 机会扫描 / 主动数据刷新，`run_proactive_*`）。主动类任务沿用现有通知配置，
+可能按配置推送。
 基金复盘评估与信号后验评估不设条数上限：任务按 400/500 条分批循环，直到没有可处理行。
 任务状态统一查询 `GET /api/v1/analysis/status/{task_id}`。
 
 ## 提案（高风险）
 
-告警规则增删改、持仓交易/资金/公司行动/账户变更、决策信号、模拟盘重置、历史删除、
+告警规则增删改、持仓交易增删/资金/公司行动/账户变更、决策信号、模拟盘重置、历史删除、
 情报源创建、系统配置修改、立即调度、通知渠道测试、删除定时任务。提案不会直接写入；用户确认后由浏览器
 以当前会话调用既有 REST 接口，AI 不持有写权限。删除类操作使用普通确认卡片，不要求输入文本。
 系统配置提案会附带只读的逐项 old → new 预览（长值截断）；`preview` 只用于前端展示，提交前会被剥离，

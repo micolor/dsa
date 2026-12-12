@@ -102,6 +102,7 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
 }) => {
   const { language, t } = useUiLanguage();
   const [help, setHelp] = useState<SettingsHelpContent | null>(null);
+  const [helpLoaded, setHelpLoaded] = useState(false);
   const [helpLoadFailed, setHelpLoadFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const { modalRef, isCovered } = useEscTopLayer();
@@ -123,11 +124,16 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
       return undefined;
     }
     let active = true;
+    // Clear the previous field's help first: a stale title/summary must not
+    // flash while the next chunk lookup resolves.
+    setHelp(null);
+    setHelpLoaded(false);
     setHelpLoadFailed(false);
     void import('../../locales/settingsHelp')
       .then(({ getSettingsHelpContent }) => {
         if (active) {
           setHelp(getSettingsHelpContent(helpKey ?? schema?.helpKey, description, language));
+          setHelpLoaded(true);
         }
       })
       .catch(() => {
@@ -282,7 +288,7 @@ export const SettingsHelpButton: React.FC<SettingsHelpButtonProps> = ({
                 <div className="space-y-5 overflow-y-auto px-5 py-5">
                   {!help ? (
                     <p className="text-sm text-secondary-text">
-                      {helpLoadFailed
+                      {helpLoaded || helpLoadFailed
                         ? description || t('settings.helpTitleFallback')
                         : `${t('common.loading')}...`}
                     </p>

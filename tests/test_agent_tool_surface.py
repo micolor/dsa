@@ -694,6 +694,7 @@ def test_default_production_registry_only_exposes_bounded_tools_to_codex() -> No
         "get_usage_view",
         "get_data_quality_view",
         "get_notification_delivery_view",
+        "get_inbox_view",
     }
 
 

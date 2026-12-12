@@ -53,6 +53,14 @@ CASES = [
         "summary_contains": "#5",
     },
     {
+        "label": "portfolio trade delete",
+        "tool": "propose_portfolio_trade_delete",
+        "args": {"trade_id": 12},
+        "kind": "portfolio_trade_delete",
+        "proposal": {"trade_id": 12},
+        "summary_contains": "#12",
+    },
+    {
         "label": "account deactivate",
         "tool": "propose_portfolio_account_change",
         "args": {"action": "deactivate", "account_id": 3},

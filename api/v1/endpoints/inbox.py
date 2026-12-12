@@ -17,6 +17,15 @@ class InboxReadRequest(BaseModel):
     message_ids: List[int] = []
 
 
+@router.get("/unread-count")
+def get_inbox_unread_count() -> Dict[str, Any]:
+    """Lightweight badge endpoint: count only, no message bodies."""
+    return {
+        "status": "ok",
+        "unread_count": ProactiveInboxService().unread_count(),
+    }
+
+
 @router.get("/messages")
 def list_inbox_messages(
     type: Optional[str] = None,
