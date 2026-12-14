@@ -7,6 +7,7 @@ performed, producing positions, a daily equity curve and trade records.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -20,6 +21,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from src.core.trading_calendar import (
     get_effective_trading_date,
     get_market_for_stock,
+    get_market_now,
     is_market_open,
     resolve_fill_session,
 )
@@ -54,6 +56,12 @@ MIN_COMMISSION = 5.0
 # own; 5%/10% keeps the simulated trade from becoming a buy-and-forget position.
 _SCREENING_STOP_LOSS_PCT = 0.05
 _SCREENING_TAKE_PROFIT_PCT = 0.10
+# Minimum room between the fill and the declared stop before a buy is rejected.
+# A fill already inside 1% of the stop means the session invalidated the plan:
+# booking the position would stop it out on the next tick instead of expressing
+# the planned 5% risk (after-close signals used to become such entries whenever
+# the next session opened 3-5% lower).
+_MIN_STOP_DISTANCE_PCT = 0.01
 
 # Statutory / exchange fees per market. These are set by the venue rather than
 # negotiated, so they live here instead of in config. `stamp_duty_sell_only`
@@ -133,6 +141,9 @@ _FILL_UNAVAILABLE = "unavailable"
 _NO_CASH = "no_cash"  # 目标权重内仍有空间，但账户可用现金已耗尽
 _LOT_TOO_SMALL = "lot_too_small"  # 有现金/有持仓，但按最小交易单位取整后为 0
 _NO_POSITION = "no_position"  # 收到 sell/reduce 信号，但没有可减的持仓
+# 成交价已经打到/贴近计划止损：入场时点已错过计划的 5% 风险空间，买入只会
+# 在下一轮被止损洗出。信号已消费（不重试），但不开仓。
+_PLAN_INVALIDATED = "plan_invalidated"
 
 # Per-account serialization locks. Paper writes (signal consumption, daily
 # valuation, backfill, manual refresh) mutate cash/positions/trades across
@@ -869,6 +880,12 @@ class PaperService:
                     "screening_rank": item.get("rank"),
                     "screen_score": item.get("screen_score"),
                     "screening_price": price,
+                    # Exit bracket as percentages. The fill happens on a later
+                    # session and can gap away from `screening_price`, so the
+                    # paper account re-applies these to the actual fill instead
+                    # of reusing absolute levels derived from the signal bar.
+                    "stop_loss_pct": _SCREENING_STOP_LOSS_PCT,
+                    "take_profit_pct": _SCREENING_TAKE_PROFIT_PCT,
                     "screening_change_pct": item.get("change_pct"),
                     "risk_level": item.get("risk_level"),
                     "risk_flags": item.get("risk_flags") or [],
@@ -1167,7 +1184,9 @@ class PaperService:
             # 拿不到当日行情 bar（数据源尚未落库）属瞬时不可用，区别于真正的观望：
             # 不落已消费，留给后续轮次重试（见 process_signal / backfill_history）。
             return _DATA_UNAVAILABLE
-        fill_status, buy_price = self._entry_fill_price(signal, bar)
+        fill_status, buy_price = self._entry_fill_price(
+            signal, bar, self._fill_price_basis(signal)
+        )
         if fill_status == _FILL_UNAVAILABLE:
             # bar 存在但缺 open/low，无法判定限价单是否成交，按数据不可用重试。
             return _DATA_UNAVAILABLE
@@ -1177,6 +1196,9 @@ class PaperService:
         if signal.entry_high and float(signal.entry_high) > 0:
             # 限价买单不会成交在限价之上：滑点最多吃掉成交价优于限价的那部分。
             buy_price = min(buy_price, float(signal.entry_high))
+        if not self._fill_keeps_plan_valid(signal, buy_price):
+            # 信号生成后价格已经走到计划止损附近/之下，计划失效；不要再买入。
+            return _PLAN_INVALIDATED
 
         position = self.paper_repo.get_open_position(account.id, code)
         total = self._net_value(account)
@@ -1194,6 +1216,7 @@ class PaperService:
                 return _LOT_TOO_SMALL
             amount = buy_price * quantity
             fee = self._fee_for(amount, "buy", signal.market)
+            stop_loss, target_price = self._planned_exit_levels(signal, buy_price)
             self.paper_repo.upsert_position(
                 account.id,
                 code,
@@ -1207,8 +1230,8 @@ class PaperService:
                     "market_value": amount,
                     "open_signal_id": signal.id,
                     "entry_date": as_of,
-                    "stop_loss": signal.stop_loss,
-                    "target_price": signal.target_price,
+                    "stop_loss": stop_loss,
+                    "target_price": target_price,
                     "status": "open",
                 },
             )
@@ -1686,8 +1709,36 @@ class PaperService:
         return quantity
 
     @staticmethod
+    def _fill_price_basis(signal: DecisionSignalRecord) -> str:
+        """Pick the executable price for a market-order signal.
+
+        A signal created after the close (or on a non-trading day) rolls to the
+        next session; its first executable price is that session's open, not its
+        close. Filling at the close would book the trade a full session later
+        than the order could have been worked, which is what let fills drift
+        3-5% away from the screening price. Signals created on the fill session
+        itself (pre-open or intraday) keep the conservative close fill: the open
+        may already have printed before the signal existed.
+        """
+        created = getattr(signal, "created_at", None)
+        if not isinstance(created, datetime):
+            return "close"
+        market = getattr(signal, "market", None) or get_market_for_stock(
+            getattr(signal, "stock_code", "") or ""
+        )
+        aware = created if created.tzinfo is not None else created.replace(tzinfo=timezone.utc)
+        try:
+            fill_session = resolve_fill_session(market, aware)
+            created_session = get_market_now(market, current_time=aware).date()
+        except Exception:  # pragma: no cover - calendar failures keep old behavior
+            return "close"
+        return "open" if fill_session > created_session else "close"
+
+    @staticmethod
     def _entry_fill_price(
-        signal: DecisionSignalRecord, bar: Dict[str, float]
+        signal: DecisionSignalRecord,
+        bar: Dict[str, float],
+        price_basis: str = "close",
     ) -> Tuple[str, Optional[float]]:
         """Resolve the limit-order fill for a buy/add inside ``bar``.
 
@@ -1698,8 +1749,9 @@ class PaperService:
         never fills — the previous behaviour booked the limit price anyway, which
         filled plans the market never reached.
 
-        Without a planned range the order is treated as a market order and fills
-        at the session close.
+        Without a planned range the order is treated as a market order. It fills
+        at the session open when the signal was produced after the prior close
+        (``price_basis == "open"``) and at the session close otherwise.
 
         Returns ``(_FILLED, price)``, ``(_NO_FILL, None)`` when the range never
         reached the limit, or ``(_FILL_UNAVAILABLE, None)`` when the bar lacks the
@@ -1707,6 +1759,10 @@ class PaperService:
         """
         entry_high = signal.entry_high
         if not entry_high or float(entry_high) <= 0:
+            if price_basis == "open":
+                open_price = bar.get("open")
+                if open_price is not None and open_price > 0:
+                    return _FILLED, float(open_price)
             close = bar.get("close")
             if close is None or close <= 0:
                 return _FILL_UNAVAILABLE, None
@@ -1723,6 +1779,51 @@ class PaperService:
         if open_price is None or open_price <= 0:
             return _FILLED, limit
         return _FILLED, min(float(open_price), limit)
+
+    @classmethod
+    def _fill_keeps_plan_valid(cls, signal: DecisionSignalRecord, fill_price: float) -> bool:
+        """True while the fill still leaves the planned stop room to work.
+
+        The stop was derived from the signal bar, so a later fill can land at or
+        inside its 1% band. Treat that as an invalidated plan: the position
+        would stop out immediately instead of expressing the intended risk.
+        """
+        stop_loss = cls._optional_positive_float(getattr(signal, "stop_loss", None))
+        if stop_loss is None:
+            return True
+        if fill_price <= stop_loss:
+            return False
+        return (fill_price - stop_loss) / fill_price >= _MIN_STOP_DISTANCE_PCT
+
+    @classmethod
+    def _planned_exit_levels(
+        cls, signal: DecisionSignalRecord, fill_price: float
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Resolve stop/target for a newly opened position.
+
+        Screening signals carry their bracket as percentages, so the levels are
+        recomputed from the actual fill. Report signals keep their absolute
+        levels: their risk distance is part of the analysis contract and there is
+        no reference price to rescale against.
+        """
+        metadata: Dict[str, Any] = {}
+        raw_metadata = getattr(signal, "metadata_json", None)
+        if raw_metadata:
+            try:
+                parsed = json.loads(raw_metadata)
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                metadata = parsed
+        stop_loss = cls._optional_positive_float(getattr(signal, "stop_loss", None))
+        target_price = cls._optional_positive_float(getattr(signal, "target_price", None))
+        stop_pct = cls._optional_unit_float(metadata.get("stop_loss_pct"))
+        target_pct = cls._optional_unit_float(metadata.get("take_profit_pct"))
+        if stop_pct is not None and stop_pct > 0:
+            stop_loss = round(fill_price * (1 - stop_pct), 2)
+        if target_pct is not None and target_pct > 0:
+            target_price = round(fill_price * (1 + target_pct), 2)
+        return stop_loss, target_price
 
     def _close_price(self, code: str, as_of: date) -> Optional[float]:
         bar = self._bar_for(code, as_of)

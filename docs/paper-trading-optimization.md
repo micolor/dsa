@@ -570,3 +570,28 @@
 - **补数也受预算约束**：`_fill_missing_bars()` 通过 `ContextVar` 读取本轮截止时间，把单次 `join` 压到 `min(20s, 剩余预算)`；预算已耗尽时直接返回 `fill_timeout`，不发起取数，也不占用 5 分钟补数冷却。
 - **调度语义**：`runtime_scheduler` 的当日完成标记与 `scheduled_task_service` 的 run 状态都把 `deferred > 0` 视为未完成，下一 tick 会重试；手动按钮的 toast 会额外提示顺延条数。
 - **边界**：预算只约束「是否开始下一只票」和「单次补数等多久」，不会中断正在执行的一只票；最坏情况约 25s + 单次操作开销，仍在前端 30s 之内。
+
+## 24. 成交时点与风控锚点修正（已实施）
+
+**问题**：盘后生成的选股信号，止损/止盈按信号日收盘价 ±5% / +10% 写死，但成交发生在**下一交易日收盘**（`_signal_trade_date` 把盘后信号滚到下一 session，`_entry_fill_price` 对无 entry 区间的市价单取当日 close）。两者之间隔了一整个 session，只要次日下跌 3–5%，买入价就落在原止损附近，1–2 个交易日内被洗出。
+
+实测 6 笔股票买入：
+
+| 股票 | 信号基准（收盘） | 成交价 | 买入偏离 | 原止损 | 买入价距止损 | 结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 阳光电源 300274 | 73.62 | 70.49 | -4.25% | 69.94 | 0.78% | 次日止损 -0.90% |
+| 华友钴业 603799 | 31.60 | 30.09 | -4.78% | 30.02 | 0.23% | 2 日后止损 -0.34% |
+| 厦门钨业 600549 | 37.57 | 36.19 | -3.67% | 35.69 | 1.38% | 次日止损 -1.87% |
+| 中钨高新 000657 | 40.66 | 39.23 | -3.52% | 38.63 | 1.53% | 次日止损 -1.63% |
+| 三环集团 300408 | 79.80 | 80.86 | +1.33% | 75.81 | 6.25% | 2 日后止损 -6.35% |
+| 胜宏科技 300476 | 122.32 | 121.49 | -0.68% | 116.20 | 4.36% | 止盈 +10.61% |
+
+**改法**（`src/services/paper_service.py`）：
+
+1. **成交时点**：新增 `_fill_price_basis(signal)`。信号创建时间在成交 session 之前（盘后/非交易日）时，市价单按该 session 的**开盘价**成交；创建时间就在该 session（盘前/盘中）时仍按收盘价成交，避免用信号产生前的开盘价造成前视。限价单（有 `entry_high`）逻辑不变。
+2. **风控锚点**：`auto_buy_screening_run()` 在信号 `metadata` 中写入 `stop_loss_pct` / `take_profit_pct`；开仓时 `_planned_exit_levels()` 按实际成交价重算绝对止损/止盈。报告信号没有参考价，继续沿用绝对价位。
+3. **计划有效性**：`_fill_keeps_plan_valid()` 在买入前检查成交价与计划止损的距离；成交价 ≤ 止损或距离 <1%（`_MIN_STOP_DISTANCE_PCT`）时返回新 disposition `plan_invalidated`，信号消费但不建仓。Web 已补 `dispPlanInvalidated` 中英文标签。
+
+**边界**：`plan_invalidated` 只用于买入侧；加仓/卖出不受影响。旧信号没有百分比 metadata，仍用原绝对价位，但同样经过计划有效性检查。开盘价缺失时回退到收盘价，不阻塞成交。
+
+**验证**：`tests/test_paper_service.py` 新增 5 例——盘后信号按下一 session 开盘成交、盘中信号仍按收盘成交、成交价贴近止损被拒、跳空跌破止损被拒、带百分比 metadata 的信号按成交价重算止损/止盈；`tests/test_paper_disposition_labels.py` 继续校验前后端 disposition 集合与中英文案一致。`tests/test_paper_service.py`、`test_paper_signal_reuse.py`、`test_paper_api.py`、`test_paper_disposition_labels.py`、选股/调度相关用例共 257 例通过。

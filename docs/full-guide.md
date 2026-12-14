@@ -1926,7 +1926,8 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 选股候选会先落成一条普通决策信号（`trace_id=screening:<run_id>`，来源 `screening`），再走和报告信号完全相同的消费链路：同信号幂等、每只 20% 目标仓位、现金/费用校验、跨进程账户锁。
 - 只在已经存在 active 模拟账户时执行；选股本身不会创建账户。没有账户时响应里的 `paper_screening_auto_buy.status` 为 `no_account`。
 - 同一 `run_id` 重复执行会按 `trace_id + 股票` 去重，不会重复买入；同一天多次选股会分别评估，现金不足时记录 `no_cash`。
-- 模拟买入使用日线收盘价（无 entry 区间），默认按参考价 `-5%` 止损、`+10%` 止盈，只用于模拟退出。
+- 盘后生成的信号在下一交易日按**开盘价**成交（盘中信号仍按当日收盘价）；选股信号按实际成交价重算 `-5%` 止损、`+10%` 止盈，只用于模拟退出。
+- 成交价已贴近（<1%）或跌破计划止损时，信号记为 `plan_invalidated`：不买入、不重试，避免在计划已经失效的时点开仓。
 - 关闭：`PAPER_SCREENING_AUTO_BUY_ENABLED=false`；关闭后选股、报告和手动回填都不受影响。
 
 实现细节与边界见 [模拟盘优化说明](paper-trading-optimization.md) 第 18 节。

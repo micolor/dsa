@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import date, datetime, timedelta
@@ -86,7 +87,8 @@ def _seed_daily(db, code, d, o, h, l, c):
 
 
 def _make_signal(db, action="buy", code="600519", entry_high=100.0, stop_loss=95.0,
-                 target_price=115.0, created_at=None, market="cn", score=88):
+                 target_price=115.0, created_at=None, market="cn", score=88,
+                 metadata_json=None):
     with db.get_session() as session:
         row = DecisionSignalRecord(
             stock_code=code,
@@ -109,6 +111,7 @@ def _make_signal(db, action="buy", code="600519", entry_high=100.0, stop_loss=95
             target_price=target_price,
             status="active",
             created_at=created_at or utc_naive_now(),
+            metadata_json=metadata_json,
         )
         session.add(row)
         session.commit()
@@ -285,6 +288,7 @@ def test_auto_trade_orders_buys_by_score_and_is_idempotent(isolated_db, service)
     )
     high = _make_signal(
         isolated_db, action="buy", code="000001", entry_high=10.0,
+        stop_loss=9.0, target_price=12.0,
         created_at=datetime(2026, 1, 5, 1, 0), score=90,
     )
 
@@ -322,6 +326,7 @@ def test_auto_trade_continues_after_one_signal_failure(isolated_db, service, mon
     )
     second = _make_signal(
         isolated_db, action="buy", code="000001", entry_high=10.0,
+        stop_loss=9.0, target_price=12.0,
         created_at=datetime(2026, 1, 5, 1, 0), score=80,
     )
     _seed_daily(isolated_db, "000001", d1, 10, 10, 10, 10)
@@ -377,6 +382,14 @@ def test_auto_buy_screening_run_buys_top_candidates_and_is_idempotent(isolated_d
     trades = service.get_trades(account_id)["items"]
     assert len(trades) == 2
     assert all(trade["side"] == "buy" for trade in trades)
+
+    # Screening signals keep their bracket as percentages so the paper account
+    # can re-anchor it to whatever price the later fill actually gets.
+    signal_rows, _ = service.decision_repo.list(page=1, page_size=10)
+    for row in signal_rows:
+        metadata = json.loads(row.metadata_json)
+        assert metadata["stop_loss_pct"] == 0.05
+        assert metadata["take_profit_pct"] == 0.10
 
     # Re-running the same screening run must not create new signals or trades.
     again = service.auto_buy_screening_run(run, top_n=2, now=datetime(2026, 1, 5, 17, 30))
@@ -1057,6 +1070,7 @@ def test_auto_trade_defers_signals_after_the_pass_budget(isolated_db, service, m
     )
     second = _make_signal(
         isolated_db, action="buy", code="000001", entry_high=10.0,
+        stop_loss=9.0, target_price=12.0,
         created_at=datetime(2026, 1, 5, 1, 0), score=80,
     )
     monkeypatch.setattr(ps, "_AUTO_TRADE_BUDGET_SECONDS", 0.05)
@@ -1180,6 +1194,111 @@ def test_post_close_signal_fills_on_the_next_session(isolated_db, service):
     assert trades[0]["price"] == 100.0
     open_pos = next(p for p in service.get_positions(account_id) if p["status"] == "open")
     assert open_pos["entry_date"] == "2026-08-10"
+
+
+def test_after_close_market_order_fills_at_next_session_open(isolated_db, service):
+    """盘后信号在下一交易日按开盘价成交，不再等到下一交易日收盘。
+
+    This is the entry-drift fix: a screening signal produced after the close used
+    to fill at the next session's close, one full session after the order could
+    have been worked, while its stop/target still referenced the signal close.
+    """
+    session = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", session, 90.0, 95.0, 88.0, 92.0)
+    sig = _make_signal(
+        isolated_db,
+        action="buy",
+        entry_high=None,
+        stop_loss=80.0,
+        target_price=120.0,
+        created_at=datetime(2026, 1, 5, 8, 0),  # 16:00 Beijing, after the close
+    )
+    account_id = service.get_or_create_account()["account_id"]
+
+    result = service.process_signal(sig.id)
+
+    assert result["disposition"] == "opened"
+    trade = service.get_trades(account_id)["items"][0]
+    assert trade["trade_date"] == "2026-01-06"
+    assert trade["price"] == 90.0, "next session open, not its close (92)"
+
+
+def test_intraday_market_order_still_fills_at_the_session_close(isolated_db, service):
+    """盘中信号仍按当日收盘成交：开盘早于信号，不能按开盘价成交。"""
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "600519", d1, 90.0, 110.0, 89.0, 100.0)
+    sig = _make_signal(
+        isolated_db,
+        action="buy",
+        entry_high=None,
+        stop_loss=80.0,
+        target_price=120.0,
+        created_at=datetime(2026, 1, 5, 2, 0),  # 10:00 Beijing, intraday
+    )
+    account_id = service.get_or_create_account()["account_id"]
+
+    assert service.process_signal(sig.id)["disposition"] == "opened"
+    assert service.get_trades(account_id)["items"][0]["price"] == 100.0
+
+
+def test_buy_is_rejected_when_the_fill_is_inside_the_planned_stop(isolated_db, service):
+    """成交价已贴近/跌破计划止损：计划失效，不买入，信号已消费。"""
+    session = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", session, 90.5, 91.0, 90.0, 90.5)
+    sig = _make_signal(
+        isolated_db,
+        action="buy",
+        entry_high=None,
+        stop_loss=90.0,
+        target_price=120.0,
+        created_at=datetime(2026, 1, 5, 8, 0),  # after close -> 2026-01-06 open
+    )
+    account_id = service.get_or_create_account()["account_id"]
+
+    result = service.process_signal(sig.id)
+
+    assert result["status"] == "processed"
+    assert result["disposition"] == "plan_invalidated"
+    assert service.get_positions(account_id) == []
+    assert service.get_signals(account_id)["total"] == 1
+
+
+def test_buy_is_rejected_when_the_fill_gaps_below_the_stop(isolated_db, service):
+    session = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", session, 89.0, 90.0, 88.0, 89.5)
+    sig = _make_signal(
+        isolated_db,
+        action="buy",
+        entry_high=None,
+        stop_loss=90.0,
+        target_price=120.0,
+        created_at=datetime(2026, 1, 5, 8, 0),
+    )
+    account_id = service.get_or_create_account()["account_id"]
+
+    assert service.process_signal(sig.id)["disposition"] == "plan_invalidated"
+    assert service.get_positions(account_id) == []
+
+
+def test_screening_signal_reanchors_exit_levels_to_the_fill(isolated_db, service):
+    """带计划百分比的信号按实际成交价重算止损/止盈，避免计划距离失真。"""
+    session = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", session, 105.0, 108.0, 102.0, 106.0)
+    sig = _make_signal(
+        isolated_db,
+        action="buy",
+        entry_high=None,
+        stop_loss=95.0,  # 5% below the signal price (100)
+        target_price=110.0,  # 10% above it
+        created_at=datetime(2026, 1, 5, 8, 0),
+        metadata_json=json.dumps({"stop_loss_pct": 0.05, "take_profit_pct": 0.10}),
+    )
+    account_id = service.get_or_create_account()["account_id"]
+
+    assert service.process_signal(sig.id)["disposition"] == "opened"
+    position = service.get_positions(account_id)[0]
+    assert position["stop_loss"] == 99.75  # 105 * 0.95
+    assert position["target_price"] == 115.5  # 105 * 1.10
 
 
 def test_entry_fills_at_open_when_the_market_opens_below_the_limit(isolated_db, service):
