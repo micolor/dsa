@@ -1,20 +1,26 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { ArrowLeftRight, ListChecks, Play, RefreshCw, Sparkles, Wallet } from 'lucide-react';
 import { paperApi } from '../api/paper';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
-import { Badge, Button, DatePicker, EmptyState, useToastSync } from '../components/common';
+import { AppPage, Badge, Button, Card, DatePicker, EmptyState, useToastSync } from '../components/common';
 import { EquityCurveChart } from '../components/paper/EquityCurveChart';
+import { PaperClosedPositions } from '../components/paper/PaperClosedPositions';
 import { PaperMetricsCards } from '../components/paper/PaperMetricsCards';
+import { PaperOpenPositions } from '../components/paper/PaperOpenPositions';
 import { PaperRecordsList } from '../components/paper/PaperRecordsList';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { formatUiText } from '../i18n/uiText';
-import { isStockCodeRedundantWithName } from '../utils/stockName';
-import { pnlToneClass } from '../utils/pnlTone';
 import { PAPER_TRADING_TEXT } from '../locales/featureText';
 import type { PaperAccount, PaperPosition, PaperSignalRecord, PaperSnapshot, PaperTrade } from '../types/paper';
 
 const PAGE_SIZE = 20;
+
+const TAB_ITEMS = [
+  { key: 'positions', labelKey: 'positionsTitle', icon: Wallet },
+  { key: 'signals', labelKey: 'signalTab', icon: ListChecks },
+  { key: 'trades', labelKey: 'tradeTab', icon: ArrowLeftRight },
+] as const;
 
 export const PaperTradingPage: React.FC = () => {
   const { language, t } = useUiLanguage();
@@ -173,23 +179,15 @@ export const PaperTradingPage: React.FC = () => {
 
   const openPositions = positions.filter((p) => p.status === 'open');
   const closedPositions = positions.filter((p) => p.status === 'closed');
-  const closedStats = (() => {
-    const items = closedPositions.map((p) => {
-      const cost = p.avgCost;
-      const close = p.currentPrice;
-      const qty = p.quantity;
-      // 已实现盈亏以后端为准（含卖出佣金/印花税）。旧接口/老数据拿不到时退回估计值，
-      // 但 `(close - cost) * qty` 只含买入费，会每笔多算一份卖出费。
-      const pnl = p.realizedPnl ?? (cost != null && close != null ? (close - cost) * qty : null);
-      const pnlPct = p.realizedPnlPct ?? (cost != null && close != null && cost !== 0
-        ? ((close - cost) / cost) * 100
-        : null);
-      return { ...p, pnl, pnlPct };
-    });
-    const wins = items.filter((i) => i.pnl != null && i.pnl > 0).length;
-    const totalRealized = items.reduce((sum, i) => sum + (i.pnl ?? 0), 0);
-    return { items, wins, totalRealized, count: items.length };
-  })();
+  const latestPoint = curve.length > 0 ? curve[curve.length - 1] : null;
+  const statusLabel = account?.status === 'active'
+    ? text.statusActive
+    : account?.status === 'archived'
+      ? text.statusArchived
+      : account?.status;
+  const summary = activeSection === 'positions'
+    ? formatUiText(text.positionsSummary, { open: openPositions.length, closed: closedPositions.length })
+    : formatUiText(text.totalCount, { total: activeSection === 'signals' ? signalTotal : tradeTotal });
 
   // 成功提示（回填 / 刷新）几秒后自动消失；鼠标悬停或键盘焦点停留在其上时暂停计时。
   useToastSync('paper-trading-toast', toast, (message) => ({
@@ -205,66 +203,17 @@ export const PaperTradingPage: React.FC = () => {
     onDismiss: () => setError(null),
   }));
 
-  return (
-    <div className="flex h-[calc(100vh-4rem)] w-full flex-col overflow-hidden px-3 pb-4 pt-4 sm:h-[calc(100vh-4.5rem)] md:px-4">
-      <div className="flex-1 min-h-0 space-y-4 overflow-y-auto">
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-1.5">
-        <div className="min-w-0">
-          <p className="text-xs leading-5 text-muted-text">{text.description}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <DatePicker
-            value={backfillFrom}
-            onChange={setBackfillFrom}
-            placeholder={text.backfill}
-            /* 占位符与右侧按钮文案同字面，不单独给名字读屏会把两个控件念成同一个。 */
-            ariaLabel={text.backfillAria}
-            className="h-9 w-44"
-          />
-          <button
-            type="button"
-            onClick={handleBackfill}
-            disabled={isActioning || !backfillFrom}
-            className="home-surface-button h-9 rounded-lg px-3 text-xs text-secondary-text hover:text-foreground disabled:opacity-50"
-          >
-            {isActioning ? text.backfilling : text.backfill}
-          </button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => window.location.assign('/research/signals')}
-          >
-            {t('layout.nav.decisionSignals')}
-          </Button>
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            onClick={() => void handleAutoTrade()}
-            disabled={isActioning}
-          >
-            {isActioning ? text.autoTrading : text.autoTrade}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            onClick={handleRefresh}
-            disabled={isActioning}
-            className="gap-1.5"
-          >
-            <RefreshCw className={`h-4 w-4 ${isActioning ? 'animate-spin' : ''}`} />
-            <span>{text.refresh}</span>
-          </Button>
-        </div>
-      </div>
+  if (isLoading) {
+    return (
+      <AppPage className="flex min-h-[60vh] items-center justify-center">
+        <div className="home-spinner h-10 w-10 animate-spin border-[3px]" />
+      </AppPage>
+    );
+  }
 
-      {isLoading ? (
-        <div className="flex h-64 items-center justify-center">
-          <div className="home-spinner h-10 w-10 animate-spin border-[3px]" />
-        </div>
-      ) : error && !account ? (
+  if (error && !account) {
+    return (
+      <AppPage className="flex min-h-[60vh] items-center justify-center">
         <EmptyState
           title={text.loadErrorTitle}
           description={error.message || text.loadErrorDescription}
@@ -273,197 +222,145 @@ export const PaperTradingPage: React.FC = () => {
               {t('common.retry')}
             </Button>
           )}
-          className="bg-elevated border-border/70 border-none bg-transparent shadow-none"
+          className="w-full max-w-lg border-0 bg-transparent shadow-none"
         />
-      ) : (
-        <>
-          {account ? (
-            <div className="home-subpanel flex flex-wrap items-center gap-x-5 gap-y-1 px-4 py-2.5 text-xs text-secondary-text">
-              <span>
-                {text.account}：<span className="font-medium text-foreground">{account.name}</span>
-              </span>
-              <span>
-                {text.initialCapital}：<span className="font-medium tabular-nums text-foreground">{account.initialCapital.toLocaleString('zh-CN')}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                {text.accountStatus}：
-                <Badge variant={account.status === 'active' ? 'success' : 'default'}>{account.status}</Badge>
-              </span>
-            </div>
-          ) : null}
+      </AppPage>
+    );
+  }
 
-          <PaperMetricsCards snapshot={snapshot} language={language} />
-
-          {/* 口径说明：模拟盘无币种维度，跨市场按 1:1 记账；不写明会让人把这里
-              的收益当成跨市场真实收益，而实盘持仓页是分币种折算的。 */}
-          <p className="text-xs text-secondary-text">{text.currencyNote}</p>
-
-          <div className="home-subpanel p-4">
-            <h2 className="mb-3 text-sm font-semibold text-foreground">{text.equityCurve}</h2>
-            <EquityCurveChart points={curve} language={language} />
+  return (
+    <AppPage className="space-y-4 pb-12">
+      <Card padding="none" className="overflow-hidden">
+        <div className="flex flex-col gap-3 border-b border-border/60 px-4 py-3.5 sm:px-5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            <h2 className="text-sm font-semibold text-foreground">{account?.name || text.account}</h2>
+            {account ? (
+              <Badge variant={account.status === 'active' ? 'success' : 'default'}>{statusLabel}</Badge>
+            ) : null}
+            {account ? (
+              <span className="text-[11px] text-secondary-text">
+                {text.initialCapital}{' '}
+                <span className="font-medium tabular-nums text-foreground">
+                  {account.initialCapital.toLocaleString('zh-CN')}
+                </span>
+              </span>
+            ) : null}
           </div>
 
-          <div className="flex w-fit items-center gap-1 rounded-xl border border-subtle bg-base/40 p-1">
-            {([['positions', text.positionsTitle], ['signals', text.signalTab], ['trades', text.tradeTab]] as const).map(([key, label]) => (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => window.location.assign('/research/signals')}
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              <span>{t('layout.nav.decisionSignals')}</span>
+            </Button>
+            <DatePicker
+              value={backfillFrom}
+              onChange={setBackfillFrom}
+              placeholder={text.backfillDatePlaceholder}
+              /* 占位符与右侧按钮文案不同，但仍给日期框独立名字，避免读屏把相邻控件念成同一个。 */
+              ariaLabel={text.backfillAria}
+              disabled={isActioning}
+              className="h-9 w-40"
+            />
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={handleBackfill}
+              disabled={isActioning || !backfillFrom}
+            >
+              {isActioning ? text.backfilling : text.backfill}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={handleRefresh}
+              disabled={isActioning}
+              className="gap-1.5"
+            >
+              <RefreshCw className={`h-4 w-4 ${isActioning ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>{text.refresh}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={() => void handleAutoTrade()}
+              disabled={isActioning}
+              className="gap-1.5"
+            >
+              <Play className="h-4 w-4" aria-hidden="true" />
+              <span>{isActioning ? text.autoTrading : text.autoTrade}</span>
+            </Button>
+          </div>
+        </div>
+
+        <PaperMetricsCards snapshot={snapshot} language={language} />
+      </Card>
+
+      <Card padding="md">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-foreground">{text.equityCurve}</h2>
+          {latestPoint ? (
+            <span className="text-[11px] text-secondary-text">
+              {text.totalAssets}{' '}
+              <span className="font-medium tabular-nums text-foreground">
+                {latestPoint.netValue.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}
+              </span>
+            </span>
+          ) : null}
+        </div>
+        <div className="mt-3">
+          <EquityCurveChart points={curve} language={language} />
+        </div>
+        {/* 口径说明：模拟盘无币种维度，跨市场按 1:1 记账；不写明会让人把这里
+            的收益当成跨市场真实收益，而实盘持仓页是分币种折算的。 */}
+        <p className="mt-3 text-[11px] leading-5 text-secondary-text/80">{text.currencyNote}</p>
+      </Card>
+
+      <Card padding="none" className="overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border/60 px-4 py-3 sm:px-5">
+          {/* 手机上三个 Tab 平分整行，避免分组宽度超过卡片后被右侧计数挤出边界。 */}
+          <div className="grid w-full grid-cols-3 items-center gap-1 rounded-xl border border-border/60 bg-base/40 p-1 sm:inline-flex sm:w-auto">
+            {TAB_ITEMS.map(({ key, labelKey, icon: Icon }) => (
               <button
                 key={key}
                 type="button"
                 onClick={() => handleTabChange(key)}
                 // 选中态只体现在配色上，读屏听不出当前是哪个 Tab；这里补上 aria-pressed。
                 aria-pressed={activeSection === key}
-                className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition-colors ${
                   activeSection === key
                     ? 'bg-[var(--nav-active-bg)] text-[hsl(var(--primary))]'
                     : 'text-secondary-text hover:text-foreground'
                 }`}
               >
-                {label}
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{text[labelKey]}</span>
               </button>
             ))}
           </div>
+          <span className="text-[11px] text-secondary-text">{summary}</span>
+        </div>
 
+        <div className="p-4 sm:p-5">
           {activeSection === 'positions' ? (
-          <>
-          <div className="home-subpanel p-4">
-            {openPositions.length === 0 ? (
-              <EmptyState title={text.noPositionsTitle} description={text.noPositionsDescription} />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-xs text-secondary-text">
-                      <th className="py-2 pr-3 font-medium">{text.stock}</th>
-                      <th className="py-2 pr-3 font-medium">{text.quantity}</th>
-                      <th className="py-2 pr-3 font-medium">{text.avgCost}</th>
-                      <th className="py-2 pr-3 font-medium">{text.currentPrice}</th>
-                      <th className="py-2 pr-3 font-medium">{text.marketValue}</th>
-                      <th className="py-2 pr-3 font-medium">{text.unrealizedPnl}</th>
-                      <th className="py-2 pr-3 font-medium">{text.pnlPct}</th>
-                      <th className="py-2 pr-3 font-medium">{text.stopLoss}</th>
-                      <th className="py-2 pr-3 font-medium">{text.toStopLoss}</th>
-                      <th className="py-2 pr-3 font-medium">{text.targetPrice}</th>
-                      <th className="py-2 pr-3 font-medium">{text.toTarget}</th>
-                      <th className="py-2 pr-3 font-medium">{text.status}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {openPositions.map((p) => {
-                      const cost = p.avgCost;
-                      const price = p.currentPrice;
-                      const qty = p.quantity;
-                      const pnl = cost != null && price != null ? (price - cost) * qty : null;
-                      const pnlPct = cost != null && price != null && cost !== 0
-                        ? ((price - cost) / cost) * 100
-                        : null;
-                      const toStop = p.stopLoss != null && price != null && price !== 0
-                        ? ((price - p.stopLoss) / price) * 100
-                        : null;
-                      const toTarget = p.targetPrice != null && price != null && price !== 0
-                        ? ((p.targetPrice - price) / price) * 100
-                        : null;
-                      const pnlTone = pnl == null || pnl === 0
-                        ? 'text-secondary-text'
-                        : pnlToneClass(pnl);
-                      const signedPnl = pnl != null
-                        ? `${pnl > 0 ? '+' : ''}${pnl.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
-                        : '-';
-                      const signedPct = pnlPct != null
-                        ? `${pnlPct > 0 ? '+' : ''}${pnlPct.toFixed(2)}%`
-                        : '-';
-                      const stopText = toStop != null ? `${toStop.toFixed(1)}%` : '-';
-                      const targetText = toTarget != null ? `${toTarget.toFixed(1)}%` : '-';
-                      return (
-                        <tr key={p.stockCode} className="border-t border-border/60">
-                          <td className="py-2 pr-3 font-medium text-foreground">
-                            {p.stockName || p.stockCode}
-                            {isStockCodeRedundantWithName(p.stockName, p.stockCode) ? null : (
-                              <span className="ml-1.5 font-mono text-xs text-secondary-text">{p.stockCode}</span>
-                            )}
-                          </td>
-                          <td className="py-2 pr-3 text-secondary-text">{qty}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{cost?.toFixed(2)}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{price?.toFixed(2)}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{p.marketValue?.toLocaleString('zh-CN')}</td>
-                          <td className={`py-2 pr-3 tabular-nums ${pnlTone}`}>{signedPnl}</td>
-                          <td className={`py-2 pr-3 tabular-nums ${pnlTone}`}>{signedPct}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{p.stopLoss?.toFixed(2)}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{stopText}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{p.targetPrice?.toFixed(2)}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{targetText}</td>
-                          <td className="py-2 pr-3"><Badge variant="success">{text.open}</Badge></td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          {closedPositions.length > 0 ? (
-            <div className="home-subpanel p-4">
-              <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1">
-                <h2 className="text-sm font-semibold text-foreground">{text.closedPositions} ({closedStats.count})</h2>
-                <span className="text-xs text-secondary-text">
-                  {text.winRate}：
-                  <span className="font-medium text-foreground">
-                    {closedStats.count > 0 ? `${((closedStats.wins / closedStats.count) * 100).toFixed(1)}%` : '-'}
-                  </span>
-                </span>
-                <span className="text-xs text-secondary-text">
-                  {text.totalRealized}：
-                  <span className={`font-medium tabular-nums ${pnlToneClass(closedStats.totalRealized) || 'text-foreground'}`}>
-                    {closedStats.totalRealized > 0 ? '+' : ''}{closedStats.totalRealized.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}
-                  </span>
-                </span>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-xs text-secondary-text">
-                      <th className="py-2 pr-3 font-medium">{text.stock}</th>
-                      <th className="py-2 pr-3 font-medium">{text.quantity}</th>
-                      <th className="py-2 pr-3 font-medium">{text.avgCost}</th>
-                      <th className="py-2 pr-3 font-medium">{text.closePrice}</th>
-                      <th className="py-2 pr-3 font-medium">{text.realizedPnl}</th>
-                      <th className="py-2 pr-3 font-medium">{text.pnlPct}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {closedStats.items.map((p) => {
-                      const tone = p.pnl == null || p.pnl === 0
-                        ? 'text-secondary-text'
-                        : pnlToneClass(p.pnl);
-                      const signedPnl = p.pnl != null
-                        ? `${p.pnl > 0 ? '+' : ''}${p.pnl.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
-                        : '-';
-                      const signedPct = p.pnlPct != null
-                        ? `${p.pnlPct > 0 ? '+' : ''}${p.pnlPct.toFixed(2)}%`
-                        : '-';
-                      return (
-                        <tr key={p.stockCode} className="border-t border-border/60">
-                          <td className="py-2 pr-3 font-medium text-foreground">
-                            {p.stockName || p.stockCode}
-                            {isStockCodeRedundantWithName(p.stockName, p.stockCode) ? null : (
-                              <span className="ml-1.5 font-mono text-xs text-secondary-text">{p.stockCode}</span>
-                            )}
-                          </td>
-                          <td className="py-2 pr-3 text-secondary-text">{p.quantity}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{p.avgCost?.toFixed(2)}</td>
-                          <td className="py-2 pr-3 text-secondary-text">{p.currentPrice?.toFixed(2)}</td>
-                          <td className={`py-2 pr-3 tabular-nums ${tone}`}>{signedPnl}</td>
-                          <td className={`py-2 pr-3 tabular-nums ${tone}`}>{signedPct}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ) : null}
-          </>
+            <>
+              <PaperOpenPositions
+                positions={openPositions}
+                language={language}
+                netValue={snapshot?.netValue ?? null}
+                hasClosed={closedPositions.length > 0}
+              />
+              <PaperClosedPositions positions={closedPositions} language={language} />
+            </>
           ) : (
-          <div className="home-subpanel p-4">
             <PaperRecordsList
               mode={activeSection}
               signals={signals}
@@ -475,12 +372,10 @@ export const PaperTradingPage: React.FC = () => {
               onPageChange={handlePageChange}
               language={language}
             />
-          </div>
           )}
-        </>
-      )}
-      </div>
-    </div>
+        </div>
+      </Card>
+    </AppPage>
   );
 };
 
