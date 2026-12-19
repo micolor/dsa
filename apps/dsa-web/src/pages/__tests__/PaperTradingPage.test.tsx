@@ -184,12 +184,20 @@ describe('PaperTradingPage', () => {
     await waitFor(() => expect(screen.getByText('600519')).toBeInTheDocument());
 
     // 整行是 button：点击后应打开详情，而不是没有反应。
-    fireEvent.click(screen.getByRole('button', { name: /贵州茅台/ }));
+    const row = screen.getByRole('button', { name: /贵州茅台/ });
+    row.focus();
+    fireEvent.click(row);
     expect(screen.getByRole('dialog', { name: 'Position detail' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Submit analysis' }));
     await waitFor(() => expect(mockAnalyzeAsync).toHaveBeenCalledTimes(1));
     expect(mockAnalyzeAsync).toHaveBeenCalledWith(expect.objectContaining({ stockCode: '600519' }));
+
+    // 关闭详情后焦点回到触发行，而不是落在 body。
+    row.blur();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog', { name: 'Position detail' })).not.toBeInTheDocument();
+    expect(row).toHaveFocus();
   });
 
   it('switches the position ledger between open and closed instead of stacking both', async () => {
