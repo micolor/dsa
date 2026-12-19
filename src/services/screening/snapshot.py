@@ -128,6 +128,7 @@ def fetch_snapshot_with_fallback(
         required_columns=required,
         source_errors=errors,
         max_age_hours=fallback_max_age_hours,
+        market=market,
     )
     if cached is not None:
         return cached
@@ -286,6 +287,7 @@ def _read_last_good_snapshot(
     max_age_hours: float | None = None,
     fresh: bool = False,
     requested_snapshot_sources: list[str] | None = None,
+    market: str = "cn",
 ) -> pd.DataFrame | None:
     if path_like is None:
         return None
@@ -347,6 +349,23 @@ def _read_last_good_snapshot(
             raise ValueError(
                 f"cache stale_age_hours={stale_age_hours:.4g} exceeds max_age_hours={max_age_hours:.4g}"
             )
+        if not fresh:
+            # last-good fallback is only a cache of the *current* completed
+            # trading session. Same-day/pre-open reuse of the previous close is
+            # legitimate; replaying a cache from an older session is not, even if
+            # no explicit max_age is configured — screening decisions would be
+            # anchored to a superseded price (2026-12-14 pre-open run replayed a
+            # 2026-12-01 snapshot and produced stops above the actual fill).
+            cache_created_at = _cache_created_datetime(
+                stat.st_mtime,
+                created_at=str(payload.get("created_at", "")),
+            )
+            session_reason = _fallback_session_stale_reason(
+                cache_created_at,
+                market=market,
+            )
+            if session_reason:
+                raise ValueError(session_reason)
         cached = pd.DataFrame(data, columns=columns)
         if cached.empty:
             raise ValueError("cached snapshot is empty")
@@ -384,10 +403,43 @@ def _read_last_good_snapshot(
     return cached
 
 
+def _cache_created_datetime(mtime: float, *, created_at: str = "") -> datetime:
+    return _parse_created_at(created_at) or datetime.fromtimestamp(mtime, tz=timezone.utc)
+
+
 def _cache_stale_age_hours(mtime: float, *, created_at: str = "") -> float:
-    modified = _parse_created_at(created_at) or datetime.fromtimestamp(mtime, tz=timezone.utc)
+    modified = _cache_created_datetime(mtime, created_at=created_at)
     age_hours = (datetime.now(timezone.utc) - modified).total_seconds() / 3600.0
     return round(max(age_hours, 0.0), 4)
+
+
+def _fallback_session_stale_reason(
+    cache_created_at: datetime,
+    *,
+    market: str = "cn",
+) -> str | None:
+    """Return why a last-good snapshot is older than the current session.
+
+    The comparison uses the market's effective trading date, which is the last
+    completed session before the current moment. A Friday after-close cache is
+    still the latest completed session on Saturday or Monday pre-open, so it
+    remains usable; a cache from an earlier session is rejected instead of
+    feeding screening (and paper auto-buy) stale prices.
+    """
+    try:
+        from src.core.trading_calendar import get_effective_trading_date
+
+        cache_session = get_effective_trading_date(market, current_time=cache_created_at)
+        current_session = get_effective_trading_date(market)
+    except Exception as exc:  # pragma: no cover - calendar failure keeps legacy fail-open.
+        logger.warning("Snapshot fallback session freshness check skipped: %s", exc)
+        return None
+    if cache_session < current_session:
+        return (
+            f"cache trading session {cache_session.isoformat()} is older than "
+            f"current session {current_session.isoformat()}"
+        )
+    return None
 
 
 def _parse_created_at(value: str) -> datetime | None:

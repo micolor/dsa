@@ -222,6 +222,9 @@ class ScreenResult:
     ranking_mode: str = "factor"
     degradation: list[str] = field(default_factory=list)
     snapshot_source: str = ""
+    snapshot_fallback_used: bool = False
+    snapshot_stale: bool = False
+    snapshot_stale_age_hours: float | None = None
     source_errors: list[str] = field(default_factory=list)
     deep_analysis_requested: bool = False
     post_analyzers: list[str] = field(default_factory=list)

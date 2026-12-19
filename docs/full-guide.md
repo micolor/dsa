@@ -1928,6 +1928,7 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 - 同一 `run_id` 重复执行会按 `trace_id + 股票` 去重，不会重复买入；同一天多次选股会分别评估，现金不足时记录 `no_cash`。
 - 盘后生成的信号在下一交易日按**开盘价**成交（盘中信号仍按当日收盘价）；选股信号按实际成交价重算 `-5%` 止损、`+10%` 止盈，只用于模拟退出。
 - 成交价已贴近（<1%）或跌破计划止损时，信号记为 `plan_invalidated`：不买入、不重试，避免在计划已经失效的时点开仓。
+- 选股快照走 last-good 回退或已标记过期时不自动买入（响应中的 `paper_screening_auto_buy.status` 为 `stale_snapshot`），该次运行只保留为研究结果。
 - 关闭：`PAPER_SCREENING_AUTO_BUY_ENABLED=false`；关闭后选股、报告和手动回填都不受影响。
 
 实现细节与边界见 [模拟盘优化说明](paper-trading-optimization.md) 第 18 节。

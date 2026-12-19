@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Regression contracts for the DSA-owned screening implementation."""
 
+import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -770,6 +772,32 @@ def test_em_datacenter_timeout_falls_back_to_last_good_snapshot(tmp_path, monkey
     assert result.loc[0, "code"] == "000001"
 
 
+def test_stale_last_good_snapshot_from_previous_session_is_rejected(tmp_path, monkeypatch) -> None:
+    cached = pd.DataFrame(
+        [{"code": "000001", "name": "Ping An", "price": 10.0, "volume_ratio": 1.5}]
+    )
+    cached.attrs["snapshot_source"] = "sina"
+    cache_path = tmp_path / "snapshot-cache.json"
+    screening_snapshot._write_last_good_snapshot(cache_path, cached)
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    payload["created_at"] = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    monkeypatch.setattr(screening_snapshot, "_SOURCE_HEALTH", {})
+    monkeypatch.setattr(
+        screening_snapshot,
+        "fetch_cn_snapshot",
+        lambda _source: (_ for _ in ()).throw(RuntimeError("live source down")),
+    )
+
+    with pytest.raises(RuntimeError, match="older than current session"):
+        screening_snapshot.fetch_snapshot_with_fallback(
+            ["sina"],
+            required_columns=["volume_ratio"],
+            fallback_snapshot_path=cache_path,
+        )
+
+
 def test_fresh_snapshot_cache_skips_live_sources(tmp_path, monkeypatch) -> None:
     cached = pd.DataFrame(
         [{"code": "000001", "name": "Ping An", "price": 10.0, "volume_ratio": 1.5}]
@@ -908,6 +936,58 @@ def test_fresh_snapshot_cache_reuses_fallback_from_same_source_chain(tmp_path, m
     assert second.attrs["snapshot_source"] == "last_good_cache"
     assert second.attrs["last_good_snapshot_source"] == "sina"
     assert second.attrs["fallback_used"] is False
+
+
+def test_pipeline_records_snapshot_fallback_freshness(monkeypatch) -> None:
+    snapshot_df = pd.DataFrame(
+        [{
+            "code": "000001",
+            "name": "Ping An",
+            "price": 10.0,
+            "change_pct": 1.2,
+            "amount": 200_000_000.0,
+        }]
+    )
+    snapshot_df.attrs.update({
+        "snapshot_source": "last_good_cache",
+        "source_errors": ["sina: timeout"],
+        "fallback_used": True,
+        "stale": True,
+        "stale_age_hours": 3.5,
+    })
+    strategy = Strategy(
+        name="demo",
+        display_name="Demo",
+        description="demo",
+        screening=ScreeningConfig(
+            enabled=True,
+            market_scope=["cn"],
+            hard_filters=HardFilterConfig(),
+            factor_weights={"value": 1.0},
+            max_output=3,
+        ),
+    )
+    config = ScreeningRuntimeConfig(
+        strategies_dir=SCREENING_ROOT / "strategies",
+        post_analyzers=[],
+        risk_enabled=False,
+        portfolio_diversity_enabled=False,
+    )
+    monkeypatch.setattr(screening_pipeline, "load_all_strategies", lambda _path: {"demo": strategy})
+    monkeypatch.setattr(screening_pipeline, "fetch_snapshot_with_fallback", lambda *args, **kwargs: snapshot_df.copy())
+    monkeypatch.setattr(screening_pipeline, "compute_screen_scores", lambda df, _screening: df.assign(screen_score=88.0))
+    monkeypatch.setattr(screening_pipeline, "apply_hard_filters", lambda df, _filters: df.copy())
+    monkeypatch.setattr(screening_pipeline, "apply_dsa_provider_context", lambda picks, _context: [])
+    monkeypatch.setattr(screening_pipeline, "apply_risk_overlay", lambda picks, **kwargs: (picks, []))
+    monkeypatch.setattr(screening_pipeline, "apply_portfolio_overlay", lambda picks, **kwargs: (picks, []))
+    monkeypatch.setattr(screening_pipeline, "run_post_analyzers", lambda picks, **kwargs: (picks, []))
+
+    result = screening_pipeline.screen("demo", use_llm=False, config=config)
+
+    assert result.snapshot_source == "last_good_cache"
+    assert result.snapshot_fallback_used is True
+    assert result.snapshot_stale is True
+    assert result.snapshot_stale_age_hours == 3.5
 
 
 def _market_scope_strategy(name: str, market_scope: list[str]) -> Strategy:

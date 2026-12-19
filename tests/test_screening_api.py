@@ -2527,6 +2527,9 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
                     "market": "cn",
                     "snapshot_count": 100,
                     "snapshot_source": "em_datacenter",
+                    "snapshot_fallback_used": True,
+                    "snapshot_stale": True,
+                    "snapshot_stale_age_hours": 18.5,
                     "after_filter_count": 5,
                     "llm_ranked": True,
                     "llm_coverage": 1.0,
@@ -2590,6 +2593,9 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         self.assertEqual(payload["run_id"], "run123")
         self.assertEqual(payload["snapshot_count"], 100)
         self.assertEqual(payload["snapshot_source"], "em_datacenter")
+        self.assertEqual(payload["snapshot_fallback_used"], True)
+        self.assertEqual(payload["snapshot_stale"], True)
+        self.assertEqual(payload["snapshot_stale_age_hours"], 18.5)
         self.assertEqual(payload["after_filter_count"], 5)
         self.assertEqual(payload["llm_ranked"], True)
         self.assertEqual(payload["llm_coverage"], 1.0)

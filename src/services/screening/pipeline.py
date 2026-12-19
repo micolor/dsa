@@ -182,6 +182,12 @@ def screen(
         degradation.extend(f"Industry/concepts enrichment: {item}" for item in industry_notes)
     snapshot_count = len(snapshot_df)
     snapshot_source = str(snapshot_df.attrs.get("snapshot_source", ""))
+    snapshot_fallback_used = bool(snapshot_df.attrs.get("fallback_used"))
+    snapshot_stale = bool(snapshot_df.attrs.get("stale"))
+    raw_stale_age = snapshot_df.attrs.get("stale_age_hours")
+    snapshot_stale_age_hours = (
+        float(raw_stale_age) if raw_stale_age is not None else None
+    )
     source_errors = [str(item) for item in snapshot_df.attrs.get("source_errors", [])]
     degradation.extend(f"Snapshot source fallback: {item}" for item in source_errors)
     if bool(snapshot_df.attrs.get("fallback_used")):
@@ -219,6 +225,9 @@ def screen(
             run_id=run_id,
             degradation=[*degradation, "No candidates after hard filter"],
             snapshot_source=snapshot_source,
+            snapshot_fallback_used=snapshot_fallback_used,
+            snapshot_stale=snapshot_stale,
+            snapshot_stale_age_hours=snapshot_stale_age_hours,
             source_errors=source_errors,
             strategy_version=strat.version,
             strategy_category=strat.category,
@@ -318,6 +327,9 @@ def screen(
             run_id=run_id,
             degradation=[*degradation, "No candidates after daily hard filter"],
             snapshot_source=snapshot_source,
+            snapshot_fallback_used=snapshot_fallback_used,
+            snapshot_stale=snapshot_stale,
+            snapshot_stale_age_hours=snapshot_stale_age_hours,
             source_errors=source_errors,
             post_analyzers=analyzer_names,
             daily_enriched=daily_enriched,
@@ -567,6 +579,9 @@ def screen(
         ranking_mode="llm" if llm_ranked else "factor",
         degradation=degradation,
         snapshot_source=snapshot_source,
+        snapshot_fallback_used=snapshot_fallback_used,
+        snapshot_stale=snapshot_stale,
+        snapshot_stale_age_hours=snapshot_stale_age_hours,
         source_errors=source_errors,
         deep_analysis_requested=("dsa" in analyzer_names),
         post_analyzers=analyzer_names,

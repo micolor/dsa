@@ -812,6 +812,20 @@ class PaperService:
         candidates = run.get("candidates")
         if not run_id or not isinstance(candidates, list):
             return {"status": "invalid_run", "run_id": run_id, "processed": 0}
+        if bool(run.get("snapshot_stale")) or bool(run.get("snapshot_fallback_used")):
+            # 选股快照来自 last-good 回退（或已标记过期）时，价格基准可能已过时；
+            # 这类运行只留给研究页展示，不能转成模拟盘买入信号。
+            return {
+                "status": "stale_snapshot",
+                "run_id": run_id,
+                "processed": 0,
+                "signals_created": 0,
+                "reason": (
+                    "snapshot_stale"
+                    if bool(run.get("snapshot_stale"))
+                    else "snapshot_fallback_used"
+                ),
+            }
 
         account_id = self.get_existing_account_id()
         if account_id is None:

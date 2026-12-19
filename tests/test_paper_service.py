@@ -463,6 +463,38 @@ def test_auto_buy_screening_run_buys_top_candidates_and_is_idempotent(isolated_d
     assert len(service.get_trades(account_id)["items"]) == 2
 
 
+def test_auto_buy_screening_run_skips_stale_or_fallback_snapshot(isolated_db, service):
+    d = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", d, 100, 100, 100, 100)
+    account_id = service.get_or_create_account()["account_id"]
+
+    for index, flags in enumerate((
+        {"snapshot_stale": True},
+        {"snapshot_fallback_used": True},
+    )):
+        result = service.auto_buy_screening_run(
+            {
+                "run_id": f"screen-run-stale-{index}",
+                "strategy": "capital_heat",
+                "market": "cn",
+                "candidates": [
+                    {"rank": 1, "code": "600519", "name": "贵州茅台", "score": 88, "price": 100.0},
+                ],
+                **flags,
+            },
+            top_n=1,
+            now=datetime(2026, 1, 5, 17, 0),
+        )
+        assert result["status"] == "stale_snapshot"
+        assert result["processed"] == 0
+        assert result["signals_created"] == 0
+
+    assert service.get_trades(account_id)["items"] == []
+    rows, total = service.decision_repo.list(page=1, page_size=10)
+    assert total == 0
+    assert rows == []
+
+
 def test_auto_buy_screening_run_does_not_create_an_account(isolated_db, service):
     run = {
         "run_id": "screen-run-2",
