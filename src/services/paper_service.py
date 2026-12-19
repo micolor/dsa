@@ -1872,11 +1872,33 @@ class PaperService:
         target_price = cls._optional_positive_float(getattr(signal, "target_price", None))
         stop_pct = cls._optional_unit_float(metadata.get("stop_loss_pct"))
         target_pct = cls._optional_unit_float(metadata.get("take_profit_pct"))
+        if (
+            (stop_pct is None or target_pct is None)
+            and cls._is_legacy_screening_signal(signal, metadata)
+        ):
+            # 百分比字段上线前生成的选股信号只带锚在 screening_price 上的绝对
+            # 止损/止盈；补默认 5%/10% 后仍按实际成交价重算，避免成交漂移把
+            # 风险距离压到 1% 或出现止损位于买入价上方。
+            stop_pct = stop_pct if stop_pct is not None else _SCREENING_STOP_LOSS_PCT
+            target_pct = (
+                target_pct if target_pct is not None else _SCREENING_TAKE_PROFIT_PCT
+            )
         if stop_pct is not None and stop_pct > 0:
             stop_loss = round(fill_price * (1 - stop_pct), 2)
         if target_pct is not None and target_pct > 0:
             target_price = round(fill_price * (1 + target_pct), 2)
         return stop_loss, target_price
+
+    @staticmethod
+    def _is_legacy_screening_signal(
+        signal: DecisionSignalRecord, metadata: Dict[str, Any]
+    ) -> bool:
+        if metadata.get("screening_price") is not None or metadata.get("screening_run_id"):
+            return True
+        return (
+            str(getattr(signal, "trigger_source", "") or "").strip().lower() == "screening"
+            or str(getattr(signal, "source_agent", "") or "").strip().lower() == "screening"
+        )
 
     def _close_price(self, code: str, as_of: date) -> Optional[float]:
         bar = self._bar_for(code, as_of)

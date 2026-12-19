@@ -1397,6 +1397,30 @@ def test_screening_signal_reanchors_exit_levels_to_the_fill(isolated_db, service
     assert position["target_price"] == 115.5  # 105 * 1.10
 
 
+def test_legacy_screening_signal_without_pct_metadata_still_reanchors_to_fill(isolated_db, service):
+    """percentage 字段上线前的选股信号仍按成交价重算默认 5%/10% 风控线。"""
+    session = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", session, 105.0, 108.0, 102.0, 106.0)
+    sig = _make_signal(
+        isolated_db,
+        action="buy",
+        entry_high=None,
+        stop_loss=95.0,  # 5% below screening_price 100
+        target_price=110.0,  # 10% above it
+        created_at=datetime(2026, 1, 5, 8, 0),
+        metadata_json=json.dumps({
+            "screening_price": 100.0,
+            "screening_run_id": "legacy-run",
+        }),
+    )
+    account_id = service.get_or_create_account()["account_id"]
+
+    assert service.process_signal(sig.id)["disposition"] == "opened"
+    position = service.get_positions(account_id)[0]
+    assert position["stop_loss"] == 99.75  # 105 * 0.95
+    assert position["target_price"] == 115.5  # 105 * 1.10
+
+
 def test_entry_fills_at_open_when_the_market_opens_below_the_limit(isolated_db, service):
     # The order fills at the session open when the market is already better than
     # the planned limit, instead of handing back the limit price.
