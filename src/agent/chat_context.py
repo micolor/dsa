@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -28,6 +29,14 @@ from src.llm.usage import should_persist_usage_telemetry
 from src.storage import get_db, persist_llm_usage
 
 logger = logging.getLogger(__name__)
+
+# 按固定分片取锁（而不是每个 session_id 建一把）：同一会话的后台预热与下一次
+# 请求准备串行化，避免同一段历史被并发摘要两次，也不会随任意 session_id 无限增长。
+_COMPRESSION_LOCKS: Tuple[threading.Lock, ...] = tuple(
+    threading.Lock() for _ in range(64)
+)
+_PREWARM_INFLIGHT_LOCK = threading.Lock()
+_PREWARM_INFLIGHT: set[str] = set()
 
 VISIBLE_ROLES = {"user", "assistant"}
 SUMMARY_USER_PREFIX = "[系统生成的历史对话摘要，仅供延续本会话]"
@@ -246,6 +255,10 @@ def build_agent_chat_context_bundle(
     )
 
 
+def _get_compression_lock(session_id: str) -> threading.Lock:
+    return _COMPRESSION_LOCKS[hash(session_id) % len(_COMPRESSION_LOCKS)]
+
+
 def _build_visible_history_state(
     session_id: str,
     llm_adapter: Any,
@@ -254,6 +267,74 @@ def _build_visible_history_state(
     allow_llm_compression: bool = True,
 ) -> VisibleHistoryState:
     """Return visible history with private ``_message_id`` anchors."""
+    if allow_llm_compression and getattr(config, "agent_context_compression_enabled", False):
+        with _get_compression_lock(session_id):
+            return _build_visible_history_state_locked(
+                session_id,
+                llm_adapter,
+                config,
+                allow_llm_compression=True,
+            )
+    return _build_visible_history_state_locked(
+        session_id,
+        llm_adapter,
+        config,
+        allow_llm_compression=allow_llm_compression,
+    )
+
+
+def schedule_agent_chat_context_prewarm(
+    session_id: str,
+    llm_adapter: Any,
+    config: Any,
+) -> bool:
+    """Summarize an over-budget history in the background after a turn completes.
+
+    The next turn then finds the persisted summary already in place instead of
+    blocking its ``prepare_turn`` call for up to ``SUMMARY_LLM_TIMEOUT_SECONDS``.
+    One prewarm per session may be in flight; failures simply leave the existing
+    synchronous path to retry on the next request.
+    """
+    if llm_adapter is None or not getattr(config, "agent_context_compression_enabled", False):
+        return False
+    with _PREWARM_INFLIGHT_LOCK:
+        if session_id in _PREWARM_INFLIGHT:
+            return False
+        _PREWARM_INFLIGHT.add(session_id)
+
+    def _worker() -> None:
+        try:
+            _build_visible_history_state(session_id, llm_adapter, config)
+        except Exception:
+            logger.warning(
+                "Conversation context prewarm failed for session %s",
+                session_id,
+                exc_info=True,
+            )
+        finally:
+            with _PREWARM_INFLIGHT_LOCK:
+                _PREWARM_INFLIGHT.discard(session_id)
+
+    try:
+        threading.Thread(
+            target=_worker,
+            name="agent-chat-context-prewarm",
+            daemon=True,
+        ).start()
+    except RuntimeError:
+        with _PREWARM_INFLIGHT_LOCK:
+            _PREWARM_INFLIGHT.discard(session_id)
+        return False
+    return True
+
+
+def _build_visible_history_state_locked(
+    session_id: str,
+    llm_adapter: Any,
+    config: Any,
+    *,
+    allow_llm_compression: bool = True,
+) -> VisibleHistoryState:
     db = get_db()
     if not allow_llm_compression or not getattr(config, "agent_context_compression_enabled", False):
         selected = _load_visible_messages(session_id, limit=20)
@@ -359,6 +440,7 @@ def _build_visible_history_state(
             covered_message_id=new_covered_message_id,
             source_message_count=len(to_summarize),
             estimated_tokens=estimated_tokens,
+            require_existing_message=True,
         )
         usage = getattr(response, "usage", {}) or {}
         if should_persist_usage_telemetry(usage):

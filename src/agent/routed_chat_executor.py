@@ -31,6 +31,11 @@ class RoutedChatTurn:
     delegate: Any
     inner: Any
 
+    @property
+    def user_message_id(self) -> Any:
+        """Expose the persisted user message id to the stream endpoint."""
+        return getattr(self.inner, "user_message_id", None)
+
 
 class RoutedAgentChatExecutor:
     """Route each Chat turn to the single Agent or the multi-agent pipeline."""
@@ -46,6 +51,18 @@ class RoutedAgentChatExecutor:
         self.multi_executor = multi_executor
         self.config = config
         self.timeout_seconds = self._resolve_timeout_seconds(config)
+
+    @property
+    def context_llm_adapter(self) -> Any:
+        for delegate in (self.single_executor, self.multi_executor):
+            adapter = getattr(delegate, "context_llm_adapter", None)
+            if adapter is None:
+                # AgentOrchestrator (multi pipeline) exposes its adapter as
+                # ``llm_adapter``; Chat executors expose ``context_llm_adapter``.
+                adapter = getattr(delegate, "llm_adapter", None)
+            if adapter is not None:
+                return adapter
+        return None
 
     @staticmethod
     def _resolve_timeout_seconds(config: Any) -> int:

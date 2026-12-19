@@ -1,9 +1,10 @@
 import type React from 'react';
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Maximize2, Sparkles, X } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { useEscTopLayer } from '../../hooks/useEscTopLayer';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useAgentChatStore } from '../../stores/agentChatStore';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 
@@ -25,11 +26,24 @@ export const AssistantDock: React.FC = () => {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const { modalRef, isCovered } = useEscTopLayer();
+  const launcherRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const setPanelRef = useCallback((node: HTMLElement | null) => {
+    panelRef.current = node;
+    modalRef(node);
+  }, [modalRef]);
   const completionBadge = useAgentChatStore((state) => state.completionBadge);
   const clearCompletionBadge = useAgentChatStore((state) => state.clearCompletionBadge);
 
   // /chat 本身已经有完整页面，登录页不在 Shell 里但也一并排除，避免两处同时挂载同一会话。
   const hidden = location.pathname === '/chat' || location.pathname === '/login';
+
+  // 面板打开期间把键盘焦点限制在对话框内，Tab / Shift+Tab 不逃出面板；
+  // 关闭后把焦点还给右下角的入口按钮。
+  useFocusTrap(panelRef, open && !hidden, {
+    initialFocus: 'container',
+    restoreFocusRef: launcherRef,
+  });
 
   // 路由切到整页时直接收起：渲染期重置（而不是在 effect 里 setState）避免多跑一轮渲染，
   // 也避免离开 /chat 后带着旧状态重新弹开。
@@ -81,6 +95,7 @@ export const AssistantDock: React.FC = () => {
   return (
     <>
       <button
+        ref={launcherRef}
         type="button"
         onClick={toggle}
         aria-label={toggleLabel}
@@ -129,9 +144,12 @@ export const AssistantDock: React.FC = () => {
       {open && (
         <section
           id="assistant-dock-panel"
-          ref={modalRef}
-          data-esc-layer="true"
+          ref={setPanelRef}
+          role="dialog"
+          aria-modal="true"
           aria-label={t('assistant.panelTitle')}
+          tabIndex={-1}
+          data-esc-layer="true"
           className={cn(
             'fixed z-30 flex flex-col overflow-hidden border border-border/60 bg-card/95 backdrop-blur-2xl',
             'shadow-soft-card-strong',

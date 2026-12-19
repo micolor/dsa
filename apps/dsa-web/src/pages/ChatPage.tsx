@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, memo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, memo } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -12,11 +12,15 @@ import {
   Globe2,
   Copy,
   Download,
+  Pencil,
+  Pin,
+  PinOff,
   RotateCcw,
   RotateCw,
   SlidersHorizontal,
   Sparkles,
   Square,
+  Search,
   TrendingUp,
   X,
   ZoomIn,
@@ -31,7 +35,7 @@ import { createParsedApiError, getParsedApiError } from '../api/error';
 import { applyActionProposal, getConfigUpdatePreview } from '../utils/actionProposal';
 import type { ActionProposal } from '../types/actionProposal';
 import type { ActionExecuted, ActionTask } from '../types/agentAction';
-import type { AgentStatusResponse, SkillInfo } from '../api/agent';
+import type { AgentStatusResponse, ResearchResponse, SkillInfo } from '../api/agent';
 import { DashboardStateBlock } from '../components/dashboard';
 import {
   useAgentChatStore,
@@ -49,6 +53,7 @@ import {
 } from '../utils/chatFollowUp';
 import { isNearBottom } from '../utils/chatScroll';
 import { useEscTopLayer } from '../hooks/useEscTopLayer';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 import { getReportText } from '../utils/reportLanguage';
 import { extractStockCodesFromMessage } from '../utils/chatStockCode';
 import { findMatchingStockCode, includesStockCode, normalizeStockCode } from '../utils/stockCode';
@@ -96,21 +101,27 @@ const IMAGE_VIEWER_ZOOM_STEP = 0.25;
 const IMAGE_VIEWER_BUTTON_CLASS =
   'inline-flex h-9 items-center justify-center rounded-xl border border-border/70 bg-card/80 px-3 text-xs font-medium text-secondary-text transition-colors hover:bg-hover hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40';
 
-type QuickQuestionGroupId = 'trend' | 'range' | 'crossMarket';
+type QuickQuestionGroupId = 'trend' | 'range' | 'crossMarket' | 'site';
 
-
-const QUICK_QUESTIONS: Array<{
+type QuickQuestion = {
   label: string;
-  skill: string;
+  labelKey?: UiTextKey;
+  skill?: string;
   group: QuickQuestionGroupId;
   stockContext?: ActiveStockContext;
-}> = [
+};
+
+const QUICK_QUESTIONS: QuickQuestion[] = [
   { label: '用缠论分析茅台', skill: 'chan_theory', group: 'trend', stockContext: { stock_code: '600519', stock_name: '贵州茅台' } },
   { label: '波浪理论看宁德时代', skill: 'wave_theory', group: 'trend', stockContext: { stock_code: '300750', stock_name: '宁德时代' } },
   { label: '分析比亚迪趋势', skill: 'bull_trend', group: 'trend', stockContext: { stock_code: '002594', stock_name: '比亚迪' } },
   { label: '用箱体震荡分析 A 股中芯国际 688981', skill: 'box_oscillation', group: 'range', stockContext: { stock_code: '688981', stock_name: '中芯国际' } },
   { label: '分析腾讯 hk00700', skill: 'bull_trend', group: 'crossMarket', stockContext: { stock_code: 'HK00700', stock_name: '腾讯控股' } },
   { label: '用情绪周期分析东方财富', skill: 'emotion_cycle', group: 'range', stockContext: { stock_code: '300059', stock_name: '东方财富' } },
+  { label: '我的持仓情况怎么样？', labelKey: 'chat.quickSitePortfolio', group: 'site' },
+  { label: '现在自选里有哪些股票？', labelKey: 'chat.quickSiteWatchlist', group: 'site' },
+  { label: '今天大盘怎么样？', labelKey: 'chat.quickSiteMarket', group: 'site' },
+  { label: '最近有哪些资讯？', labelKey: 'chat.quickSiteNews', group: 'site' },
 ];
 
 // 空态推荐按能力分组：参考千问把「能做什么」直接写进推荐区，而不是一排无标签 chips。
@@ -122,7 +133,63 @@ const QUICK_QUESTION_GROUPS: Array<{
   { id: 'trend', labelKey: 'chat.quickGroupTrend', icon: TrendingUp },
   { id: 'range', labelKey: 'chat.quickGroupRange', icon: Activity },
   { id: 'crossMarket', labelKey: 'chat.quickGroupCrossMarket', icon: Globe2 },
+  { id: 'site', labelKey: 'chat.quickGroupSite', icon: Sparkles },
 ];
+
+const SESSION_SEARCH_DEBOUNCE_MS = 250;
+
+// 后端随 store/API 契约扩展的运行态字段；用结构类型读取，旧 mock / 旧消息缺少时按 undefined 处理。
+type RuntimeMessageFields = {
+  restored?: boolean;
+  model?: string | null;
+  provider?: string | null;
+  totalSteps?: number | null;
+  totalTokens?: number | null;
+};
+
+type StoredStockContextMap = Record<string, { stock_code: string; stock_name?: string | null }>;
+
+const asRuntimeMessage = (msg: Message): Message & RuntimeMessageFields =>
+  msg as Message & RuntimeMessageFields;
+
+const FAILED_REPLY_PREFIXES = ['[分析失败]', '[已停止]', '[已超时]'];
+
+const isFailedAssistantReply = (msg: Message): boolean =>
+  msg.role === 'assistant' && FAILED_REPLY_PREFIXES.some((prefix) => msg.content.startsWith(prefix));
+
+const findPreviousUserMessage = (messages: Message[], index: number): Message | null => {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (messages[i].role === 'user') return messages[i];
+  }
+  return null;
+};
+
+const formatTokenCount = (tokens: number): string => {
+  if (!Number.isFinite(tokens) || tokens < 0) return '';
+  if (tokens >= 1000) {
+    return `${(tokens / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return String(Math.round(tokens));
+};
+
+const buildRuntimeMetaParts = (
+  msg: Message,
+  t: (key: UiTextKey, params?: Record<string, string | number>) => string,
+): string[] => {
+  const runtime = asRuntimeMessage(msg);
+  const parts: string[] = [];
+  const model = typeof runtime.model === 'string' ? runtime.model.trim() : '';
+  if (model) parts.push(t('chat.runtimeModel', { model }));
+  const provider = typeof runtime.provider === 'string' ? runtime.provider.trim() : '';
+  if (provider) parts.push(provider);
+  if (typeof runtime.totalSteps === 'number' && Number.isFinite(runtime.totalSteps) && runtime.totalSteps > 0) {
+    parts.push(t('chat.runtimeSteps', { count: Math.round(runtime.totalSteps) }));
+  }
+  if (typeof runtime.totalTokens === 'number' && Number.isFinite(runtime.totalTokens) && runtime.totalTokens > 0) {
+    parts.push(t('chat.runtimeTokens', { tokens: formatTokenCount(runtime.totalTokens) }));
+  }
+  return parts;
+};
 
 // 悬浮形态的推荐问法偏向「站内操作」而不是整页的策略分析：面板窄、可选的策略入口
 // 已经收起，用户点一下就应该得到基于当前数据的回答或一张可确认的操作卡片。
@@ -535,6 +602,19 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const [copiedMessages, setCopiedMessages] = useState<Set<string>>(new Set());
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const [sessionMessagesLoading, setSessionMessagesLoading] = useState(false);
+  // 置顶 / 重命名等会话级操作的错误（通过全局 toast 展示）。
+  const [sessionActionError, setSessionActionError] = useState<string | null>(null);
+  const [pendingRenameSession, setPendingRenameSession] = useState<{ id: string; title: string } | null>(null);
+  const [renameInput, setRenameInput] = useState('');
+  const [renameSaving, setRenameSaving] = useState(false);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  // 深度研究面板：独立于对话流，长任务不占用当前会话。
+  const [researchOpen, setResearchOpen] = useState(false);
+  const [researchQuestion, setResearchQuestion] = useState('');
+  const [researchStockCode, setResearchStockCode] = useState('');
+  const [researchLoading, setResearchLoading] = useState(false);
+  const [researchResult, setResearchResult] = useState<ResearchResponse | null>(null);
+  const [researchError, setResearchError] = useState<string | null>(null);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>([]);
   // 自选列表没读到时不能把 codes=[] 当成「不在自选里」这个结论展示给用户。
   const [watchlistLoadFailed, setWatchlistLoadFailed] = useState(false);
@@ -566,12 +646,26 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const dockAutoFocusedRef = useRef(false);
   const skillPickerContainerRef = useRef<HTMLDivElement>(null);
   const { modalRef: skillPickerLayerRef, isCovered: isSkillPickerCovered } = useEscTopLayer();
+  const mobileHistoryButtonRef = useRef<HTMLButtonElement>(null);
+  const mobileSidebarRef = useRef<HTMLDivElement>(null);
+  const { modalRef: sidebarLayerRef, isCovered: isSidebarCovered } = useEscTopLayer();
+  const setMobileSidebarRef = useCallback((node: HTMLDivElement | null) => {
+    mobileSidebarRef.current = node;
+    sidebarLayerRef(node);
+  }, [sidebarLayerRef]);
+  useFocusTrap(mobileSidebarRef, !isDock && sidebarOpen, {
+    restoreFocusRef: mobileHistoryButtonRef,
+  });
   const isMountedRef = useRef(true);
   const followUpHydrationTokenRef = useRef(0);
   const followUpContextRef = useRef<ChatFollowUpContext | null>(null);
   const shouldStickToBottomRef = useRef(true);
   const pendingScrollBehaviorRef = useRef<ScrollBehavior>('auto');
   const agentStatusRequestIdRef = useRef(0);
+  const researchRequestIdRef = useRef(0);
+  // 显式清空 activeStockContext（新建/切换会话）后，跳过同一 sessionId 下的即时回填，
+  // 等新会话加载或用户发出下一轮再恢复；真实切换会换成新的 sessionId。
+  const skipStockRestoreSessionRef = useRef<string | null>(null);
 
   // Get localized text (default to Chinese)
   const text = getReportText('zh');
@@ -692,6 +786,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setActionProposalStatus((s) => ({ ...s, [cardKey]: 'cancelled' }));
   }, []);
 
+  const chatStore = useAgentChatStore();
   const {
     messages,
     selectedSkillIds: sessionSelectedSkillIds,
@@ -712,10 +807,59 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     stopStream,
     startStream,
     clearCompletionBadge,
-  } = useAgentChatStore();
+  } = chatStore;
   const selectedSkillIds = sessionSelectedSkillIds ?? defaultSkillIds;
 
+  // 并行新增的 store 字段/动作：旧 mock 或未升级 store 时保持 undefined 安全。
+  const storeSessionsQueryRaw = (chatStore as unknown as { sessionsQuery?: unknown }).sessionsQuery;
+  const storeSessionsQuery = typeof storeSessionsQueryRaw === 'string' ? storeSessionsQueryRaw : '';
+  const storeSessionStockContextsRaw = (
+    chatStore as unknown as { sessionStockContexts?: unknown }
+  ).sessionStockContexts;
+  const storeSessionStockContexts = useMemo<StoredStockContextMap>(() => (
+    storeSessionStockContextsRaw && typeof storeSessionStockContextsRaw === 'object'
+      ? storeSessionStockContextsRaw as StoredStockContextMap
+      : {}
+  ), [storeSessionStockContextsRaw]);
+  const setSessionsQueryAction = (
+    chatStore as unknown as { setSessionsQuery?: (query: string) => Promise<void> | void }
+  ).setSessionsQuery;
+  const setSessionStockContextAction = (
+    chatStore as unknown as {
+      setSessionStockContext?: (targetSessionId: string, context: ActiveStockContext | null) => void;
+    }
+  ).setSessionStockContext;
+
+  const [sessionSearchInput, setSessionSearchInput] = useState(storeSessionsQuery);
+  const hasSessionQuery = (storeSessionsQuery || sessionSearchInput).trim().length > 0;
+
   useEffect(() => {
+    if (sessionSearchInput.trim() === storeSessionsQuery) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      setSessionsQueryAction?.(sessionSearchInput);
+    }, SESSION_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sessionSearchInput, storeSessionsQuery, setSessionsQueryAction]);
+
+  useEffect(() => {
+    if (skipStockRestoreSessionRef.current === sessionId) {
+      return;
+    }
+    const persisted = storeSessionStockContexts[sessionId];
+    if (persisted?.stock_code) {
+      const persistedName = persisted.stock_name ?? null;
+      setActiveStockCode((current) => (current === persisted.stock_code ? current : persisted.stock_code));
+      setActiveStockContext((current) => (
+        current
+        && current.stock_code === persisted.stock_code
+        && (current.stock_name ?? null) === persistedName
+          ? current
+          : { stock_code: persisted.stock_code, stock_name: persistedName }
+      ));
+      return;
+    }
     if (activeStockContext || messages.length === 0) {
       return;
     }
@@ -725,7 +869,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     }
     setActiveStockContext(restoredContext);
     setActiveStockCode(restoredContext.stock_code);
-  }, [activeStockContext, messages, sessionId]);
+  }, [activeStockContext, messages, sessionId, storeSessionStockContexts]);
 
   // 后台任务卡片轮询：每个任务按自己的间隔请求状态接口，到终态后停止。
   // 临时失败（非 2xx / 网络错误）只跳过本轮，仍会按间隔重新排队，避免卡片永远停在「等待中」。
@@ -831,6 +975,19 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [mobileSkillPickerOpen, isSkillPickerCovered]);
+
+  // 移动端历史侧栏：模态抽屉语义 + Esc 关闭；上面压着确认框/重命名框时让位给上层。
+  useEffect(() => {
+    if (isDock || !sidebarOpen) return undefined;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isSidebarCovered()) {
+        event.preventDefault();
+        setSidebarOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [isDock, isSidebarCovered, sidebarOpen]);
 
   // 面板向上浮在按钮上方：矮屏或输入框撑高后，按钮到视口顶部的距离可能小于面板内容高度
   // （375px 高的横屏只有约 175px），按实际可用空间收紧 max-height，避免面板顶部被裁掉。
@@ -1038,7 +1195,9 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   );
 
   const availableSkillIds = new Set(skills.map((skill) => skill.id));
-  const quickQuestions = QUICK_QUESTIONS.filter((question) => availableSkillIds.size === 0 || availableSkillIds.has(question.skill));
+  const quickQuestions = QUICK_QUESTIONS.filter((question) => (
+    !question.skill || availableSkillIds.size === 0 || availableSkillIds.has(question.skill)
+  ));
   const quickQuestionGroups = QUICK_QUESTION_GROUPS
     .map((group) => ({
       ...group,
@@ -1048,6 +1207,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   // 整页空态把「说明 + 推荐 + 输入框」当成一组居中：桌面端上下都留白，
   // 不让输入框孤零零贴在底部；移动端仍保持消息区可滚动，避免推荐把输入挤出屏幕。
   const isEmptyView = messages.length === 0 && !loading && !sessionMessagesLoading && !isDock;
+  const lastMessage = messages[messages.length - 1];
+  const showFollowUpSuggestions =
+    !loading
+    && !sessionMessagesLoading
+    && lastMessage?.role === 'assistant';
+  const followUpSuggestionKeys: UiTextKey[] = activeStockContext?.stock_code
+    ? ['chat.followUpTech', 'chat.followUpRisks', 'chat.followUpLevels']
+    : ['chat.followUpPortfolio', 'chat.followUpMarket', 'chat.followUpNews'];
   const selectedSkillIdSet = new Set(selectedSkillIds);
   const skillLimitReached = selectedSkillIds.length >= MAX_SELECTED_SKILLS;
   const agentConfirmedUnavailable = Boolean(agentStatus && !agentStatus.available);
@@ -1121,12 +1288,13 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     clearAllCopyTimers();
     followUpContextRef.current = null;
     setQueuedMessage(null);
+    skipStockRestoreSessionRef.current = sessionId;
     setActiveStockContext(null);
     setActiveStockCode(null);
     requestScrollToBottom('auto');
     useAgentChatStore.getState().startNewChat();
     setSidebarOpen(false);
-  }, [requestScrollToBottom, clearAllCopyTimers]);
+  }, [requestScrollToBottom, clearAllCopyTimers, sessionId]);
 
   const handleSwitchSession = useCallback((targetSessionId: string) => {
     if (targetSessionId === sessionId) {
@@ -1136,6 +1304,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     clearAllCopyTimers();
     followUpContextRef.current = null;
     setQueuedMessage(null);
+    skipStockRestoreSessionRef.current = sessionId;
     setActiveStockContext(null);
     setActiveStockCode(null);
     requestScrollToBottom('auto');
@@ -1145,6 +1314,119 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     });
     setSidebarOpen(false);
   }, [requestScrollToBottom, sessionId, switchSession, clearAllCopyTimers]);
+
+  const openRenameSession = useCallback((target: { id: string; title: string }) => {
+    setPendingRenameSession(target);
+    setRenameInput(target.title);
+    setRenameError(null);
+  }, []);
+
+  const closeRenameSession = useCallback(() => {
+    if (renameSaving) return;
+    setPendingRenameSession(null);
+    setRenameError(null);
+  }, [renameSaving]);
+
+  const updateChatSessionRequest = useCallback(
+    async (targetSessionId: string, patch: { title?: string | null; pinned?: boolean }) => {
+      const api = agentApi as unknown as {
+        updateChatSession?: (
+          id: string,
+          body: { title?: string | null; pinned?: boolean },
+        ) => Promise<unknown>;
+      };
+      if (typeof api.updateChatSession !== 'function') {
+        throw new Error(t('chat.sessionActionFailed'));
+      }
+      return api.updateChatSession(targetSessionId, patch);
+    },
+    [t],
+  );
+
+  const handleTogglePinSession = useCallback(async (session: { session_id: string; title: string; pinned?: boolean }) => {
+    try {
+      await updateChatSessionRequest(session.session_id, { pinned: !session.pinned });
+      if (!isMountedRef.current) return;
+      setSessionActionError(null);
+      await loadSessions();
+    } catch (error: unknown) {
+      console.error('Failed to update chat session pin:', error);
+      if (!isMountedRef.current) return;
+      setSessionActionError(getParsedApiError(error).message || t('chat.sessionActionFailed'));
+    }
+  }, [loadSessions, t, updateChatSessionRequest]);
+
+  const handleConfirmRenameSession = useCallback(async () => {
+    const target = pendingRenameSession;
+    if (!target || renameSaving) return;
+    const trimmed = renameInput.trim();
+    setRenameSaving(true);
+    setRenameError(null);
+    try {
+      await updateChatSessionRequest(target.id, { title: trimmed || null });
+      if (!isMountedRef.current) return;
+      setPendingRenameSession(null);
+      setRenameError(null);
+      setSessionActionError(null);
+      await loadSessions();
+    } catch (error: unknown) {
+      console.error('Failed to rename chat session:', error);
+      if (!isMountedRef.current) return;
+      setRenameError(getParsedApiError(error).message || t('chat.sessionActionFailed'));
+    } finally {
+      if (isMountedRef.current) {
+        setRenameSaving(false);
+      }
+    }
+  }, [loadSessions, pendingRenameSession, renameInput, renameSaving, t, updateChatSessionRequest]);
+
+  const openDeepResearch = useCallback(() => {
+    researchRequestIdRef.current += 1;
+    setResearchQuestion('');
+    setResearchStockCode(activeStockCode ? normalizeStockCode(activeStockCode) : '');
+    setResearchResult(null);
+    setResearchError(null);
+    setResearchLoading(false);
+    setResearchOpen(true);
+  }, [activeStockCode]);
+
+  const closeDeepResearch = useCallback(() => {
+    researchRequestIdRef.current += 1;
+    setResearchOpen(false);
+    setResearchLoading(false);
+  }, []);
+
+  const handleRunResearch = useCallback(async () => {
+    const question = researchQuestion.trim();
+    if (!question || researchLoading) return;
+    const requestId = ++researchRequestIdRef.current;
+    const stockCode = researchStockCode.trim()
+      ? normalizeStockCode(researchStockCode.trim())
+      : undefined;
+    setResearchLoading(true);
+    setResearchError(null);
+    setResearchResult(null);
+    try {
+      const response = await agentApi.research(question, stockCode || undefined);
+      if (!isMountedRef.current || researchRequestIdRef.current !== requestId) return;
+      setResearchResult(response);
+      if (!response.success) {
+        setResearchError(response.error || t('chat.deepResearchFailed'));
+      }
+    } catch (error: unknown) {
+      if (!isMountedRef.current || researchRequestIdRef.current !== requestId) return;
+      setResearchError(getParsedApiError(error).message || t('chat.deepResearchFailed'));
+    } finally {
+      if (isMountedRef.current && researchRequestIdRef.current === requestId) {
+        setResearchLoading(false);
+      }
+    }
+  }, [researchLoading, researchQuestion, researchStockCode, t]);
+
+  const clearSessionSearch = useCallback(() => {
+    setSessionSearchInput('');
+    setSessionsQueryAction?.('');
+  }, [setSessionsQueryAction]);
 
   /**
    * 提交一条历史对话的删除。删除是不可逆的，所以入口只有确认框的「删除」按钮：
@@ -1330,6 +1612,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           if (nextActiveStockContext) {
             setActiveStockContext(nextActiveStockContext);
             setActiveStockCode(nextActiveStockContext.stock_code);
+            setSessionStockContextAction?.(sessionId, nextActiveStockContext);
           }
           if (!fromQueue) {
             // 回复生成期间输入框保持可编辑：只有输入框里仍然是本轮刚发的内容时才清空，
@@ -1344,7 +1627,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         },
       });
     },
-    [activeStockContext, agentAvailable, agentStatus, getSkillNames, input, isDock, loading, normalizeSelectedSkillIds, pendingImage, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, showIntroToast, startStream, stockIndex],
+    [activeStockContext, agentAvailable, agentStatus, getSkillNames, input, isDock, loading, normalizeSelectedSkillIds, pendingImage, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, setSessionStockContextAction, showIntroToast, startStream, stockIndex],
   );
 
   const handleQueueMessage = useCallback(() => {
@@ -1424,10 +1707,30 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     }
   };
 
-  const handleQuickQuestion = (q: (typeof QUICK_QUESTIONS)[0]) => {
-    setSelectedSkillIds([q.skill]);
-    handleSend(q.label, [q.skill], q.stockContext);
+  const getQuickQuestionLabel = useCallback((q: QuickQuestion): string => (
+    q.labelKey ? t(q.labelKey) : q.label
+  ), [t]);
+
+  const handleQuickQuestion = (q: QuickQuestion) => {
+    const label = getQuickQuestionLabel(q);
+    if (q.skill) {
+      setSelectedSkillIds([q.skill]);
+      void handleSend(label, [q.skill], q.stockContext);
+      return;
+    }
+    // 站内操作类问题不改变当前策略选择，按当前选择发送。
+    void handleSend(label, undefined, q.stockContext);
   };
+
+  const handleEditUserMessage = useCallback((content: string) => {
+    setInput(content);
+    setMobileSkillPickerOpen(false);
+    const textarea = inputTextareaRef.current;
+    if (textarea) {
+      textarea.focus();
+      textarea.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, []);
 
   // 自动消失的计时交给 AutoDismissToast：同一提示换新时它会重新计时。
   const showSendFeedback = useCallback(
@@ -1796,6 +2099,23 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
 
   const renderActionProposalCard = (msg: Message, proposal: ActionProposal, index: number) => {
     const cardKey = `${msg.id}#${index}`;
+    if (asRuntimeMessage(msg).restored) {
+      // 历史还原的操作提案不提供确认/取消：重复提交可能造成二次写入。
+      return (
+        <div key={cardKey} className="mb-3 mt-2" data-testid={`chat-restored-proposal-${cardKey}`}>
+          <InlineAlert
+            variant="info"
+            title={t('chat.actionProposalRestoredTitle')}
+            message={(
+              <span className="flex flex-col gap-1">
+                <span className="font-medium">{proposal.summary}</span>
+                <span className="text-xs text-muted-text">{t('chat.actionProposalRestoredHint')}</span>
+              </span>
+            )}
+          />
+        </div>
+      );
+    }
     const status = actionProposalStatus[cardKey] || 'pending';
     if (status === 'cancelled') return null;
 
@@ -1939,6 +2259,32 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           </Button>
         </div>
       </div>
+      <div className="border-b border-subtle px-3 py-2">
+        <div className="relative">
+          <Search
+            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-text"
+            aria-hidden="true"
+          />
+          <input
+            type="search"
+            value={sessionSearchInput}
+            onChange={(event) => setSessionSearchInput(event.target.value)}
+            aria-label={t('chat.searchSessions')}
+            placeholder={t('chat.searchSessions')}
+            className="h-8 w-full rounded-lg border border-border/60 bg-surface/30 pl-8 pr-8 text-xs text-foreground placeholder:text-muted-text transition-colors focus:border-primary/40 focus:outline-none focus:ring-2 focus:ring-primary/15"
+          />
+          {sessionSearchInput && (
+            <button
+              type="button"
+              onClick={clearSessionSearch}
+              aria-label={t('chat.clearSessionSearch')}
+              className="absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-md text-muted-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      </div>
       <button
         type="button"
         onClick={() => navigate('/scheduled-tasks')}
@@ -1953,14 +2299,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           <DashboardStateBlock
             loading
             compact
-            title="加载对话中..."
+            title={t('chat.sessionsLoading')}
             className="rounded-2xl border border-dashed border-border/50 bg-surface/30"
           />
         ) : sessions.length === 0 ? (
           <DashboardStateBlock
             compact
-            title="暂无历史对话"
-            description="开始提问后，这里会保留会话记录。"
+            title={hasSessionQuery ? t('chat.noSessionMatchesTitle') : t('chat.noSessionsTitle')}
+            description={hasSessionQuery ? t('chat.noSessionMatchesDescription') : t('chat.noSessionsDescription')}
             className="rounded-2xl border border-dashed border-border/50 bg-surface/30"
           />
         ) : (
@@ -1968,6 +2314,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             {sessions.map((s) => {
               const isActive = s.session_id === sessionId;
               const isUnread = isSessionUnread(s);
+              const sessionPinned = (s as { pinned?: boolean }).pinned === true;
+              const pinLabel = formatUiText(
+                t(sessionPinned ? 'chat.unpinSessionAria' : 'chat.pinSessionAria'),
+                { title: s.title },
+              );
               return (
                 <ListItemRow
                   key={s.session_id}
@@ -1991,6 +2342,13 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                       <span className="min-w-0 truncate text-sm font-semibold text-foreground tracking-tight">
                         {s.title}
                       </span>
+                      {sessionPinned && (
+                        <Pin
+                          data-testid={`session-pinned-indicator-${s.session_id}`}
+                          className="h-3 w-3 flex-shrink-0 text-primary"
+                          aria-label={t('chat.pinnedLabel')}
+                        />
+                      )}
                       {isUnread && (
                         <span
                           data-testid={`session-unread-dot-${s.session_id}`}
@@ -2016,6 +2374,42 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                           </span>
                         </>
                       )}
+                    </>
+                  )}
+                  extraActions={(
+                    <>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xsm"
+                        className="reveal-on-hover flex h-6 w-6 shrink-0 items-center justify-center p-0"
+                        aria-label={pinLabel}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleTogglePinSession({
+                            session_id: s.session_id,
+                            title: s.title,
+                            pinned: sessionPinned,
+                          });
+                        }}
+                      >
+                        {sessionPinned
+                          ? <PinOff className="h-3.5 w-3.5" aria-hidden="true" />
+                          : <Pin className="h-3.5 w-3.5" aria-hidden="true" />}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xsm"
+                        className="reveal-on-hover flex h-6 w-6 shrink-0 items-center justify-center p-0"
+                        aria-label={formatUiText(t('chat.renameSessionAria'), { title: s.title })}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openRenameSession({ id: s.session_id, title: s.title });
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
                     </>
                   )}
                   onDelete={() => setPendingDeleteSession({ id: s.session_id, title: s.title })}
@@ -2132,6 +2526,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     title: t('common.deleteFailed'),
     message,
   }));
+  useToastSync('chat-session-action-error', sessionActionError, (message) => ({
+    variant: 'danger',
+    title: t('chat.sessionActionFailedTitle'),
+    message,
+  }));
 
   return (
     <>
@@ -2148,7 +2547,12 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         {!isDock && (
         <div className="mb-4 flex flex-shrink-0 flex-wrap items-center justify-between gap-2">
           <button
-            onClick={() => setSidebarOpen(true)}
+            ref={mobileHistoryButtonRef}
+            type="button"
+            onClick={() => {
+              setMobileSkillPickerOpen(false);
+              setSidebarOpen(true);
+            }}
             className="lg:hidden p-1.5 -ml-1 rounded-lg hover:bg-hover transition-colors text-secondary-text hover:text-foreground"
             aria-label={t('chat.historyTitle')}
           >
@@ -2168,6 +2572,20 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           </button>
           <div className="ml-auto flex flex-shrink-0 flex-wrap items-center justify-end gap-2">
             <div className="flex flex-shrink-0 flex-wrap items-center justify-end gap-2">
+              <Tooltip content={t('chat.deepResearchDescription')}>
+                <span className="inline-flex">
+                  <Button
+                    variant="action-primary"
+                    size="sm"
+                    disabled={!agentAvailable}
+                    onClick={openDeepResearch}
+                    aria-label={t('chat.deepResearchAria')}
+                  >
+                    <Sparkles className="w-4 h-4" aria-hidden="true" />
+                    {t('chat.deepResearch')}
+                  </Button>
+                </span>
+              </Tooltip>
               <Tooltip content={t('chat.exportSessionAria')}>
                 <span className="inline-flex">
                   <Button
@@ -2283,6 +2701,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             >
               <div className="page-drawer-overlay absolute inset-0" />
               <div
+                ref={setMobileSidebarRef}
+                role="dialog"
+                aria-modal="true"
+                aria-label={t('chat.historyTitle')}
+                tabIndex={-1}
                 className="absolute left-0 top-0 bottom-0 w-72 flex flex-col overflow-hidden border-r border-border/50 bg-card shadow-2xl"
                 onClick={(e) => e.stopPropagation()}
               >
@@ -2384,19 +2807,22 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                               <span>{t(group.labelKey)}</span>
                             </div>
                             <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-3">
-                              {group.questions.map((q) => (
-                                <button
-                                  key={q.label}
-                                  type="button"
-                                  aria-label={q.label}
-                                  onClick={() => handleQuickQuestion(q)}
-                                  disabled={!agentAvailable}
-                                  className="quick-question-btn flex w-full items-center justify-between gap-2 text-left disabled:cursor-not-allowed disabled:opacity-60"
-                                >
-                                  <span className="min-w-0 truncate">{q.label}</span>
-                                  <ArrowRight className="h-3.5 w-3.5 flex-shrink-0 text-muted-text" aria-hidden="true" />
-                                </button>
-                              ))}
+                              {group.questions.map((q) => {
+                                const questionLabel = getQuickQuestionLabel(q);
+                                return (
+                                  <button
+                                    key={q.label}
+                                    type="button"
+                                    aria-label={questionLabel}
+                                    onClick={() => handleQuickQuestion(q)}
+                                    disabled={!agentAvailable}
+                                    className="quick-question-btn flex w-full items-center justify-between gap-2 text-left disabled:cursor-not-allowed disabled:opacity-60"
+                                  >
+                                    <span className="min-w-0 truncate">{questionLabel}</span>
+                                    <ArrowRight className="h-3.5 w-3.5 flex-shrink-0 text-muted-text" aria-hidden="true" />
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
                         );
@@ -2407,8 +2833,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
               </div>
               )
             ) : (
-              messages.map((msg) => {
+              messages.map((msg, msgIndex) => {
                 const skillLabel = getMessageSkillLabel(msg);
+                const runtimeMetaParts = msg.role === 'assistant' ? buildRuntimeMetaParts(msg, t) : [];
+                const failedReply = isFailedAssistantReply(msg);
+                const previousUserMessage = failedReply ? findPreviousUserMessage(messages, msgIndex) : null;
                 return (
                 <div
                   key={msg.id}
@@ -2453,6 +2882,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                         ) : null}
                       </div>
                     )}
+                    {msg.role === 'assistant' && runtimeMetaParts.length > 0 && (
+                      <p
+                        data-testid="chat-runtime-meta"
+                        className="mb-2 text-[11px] leading-relaxed text-muted-text/80"
+                      >
+                        {runtimeMetaParts.join(' · ')}
+                      </p>
+                    )}
                     {msg.role === 'assistant' && renderThinkingBlock(msg)}
                     {msg.role === 'assistant' &&
                       expandedThinking.has(msg.id) &&
@@ -2491,6 +2928,24 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                           <MarkdownBody content={msg.content} />
                         </div>
                       </div>
+                      {failedReply && (
+                        <div className="mb-2 mt-1 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (previousUserMessage) {
+                                void handleSend(previousUserMessage.content);
+                              }
+                            }}
+                            disabled={!agentAvailable || loading || !previousUserMessage}
+                            aria-label={t('chat.retryLast')}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-surface/30 px-2.5 py-1 text-xs text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                            {t('common.retry')}
+                          </button>
+                        </div>
+                      )}
                       {(msg.actionExecutions ?? []).map((execution, index) =>
                         renderActionExecutionCard(msg, execution, index),
                       )}
@@ -2517,12 +2972,47 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                           </button>
                         )}
                         {renderUserMessageContent(msg)}
+                        <div className="mt-2 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => handleEditUserMessage(msg.content)}
+                            aria-label={t('chat.editMessageAria')}
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                          >
+                            <Pencil className="h-3 w-3" aria-hidden="true" />
+                            {t('chat.editMessage')}
+                          </button>
+                        </div>
                       </>
                     )}
                   </div>
                 </div>
                 );
               })
+            )}
+
+            {showFollowUpSuggestions && (
+              <div
+                className={cn(CHAT_MESSAGE_COLUMN_CLASS, 'flex flex-wrap items-center gap-2 pt-1')}
+                role="group"
+                aria-label={t('chat.followUpTitle')}
+                data-testid="chat-follow-up-suggestions"
+              >
+                {followUpSuggestionKeys.map((key) => {
+                  const suggestion = t(key);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => void handleSend(suggestion)}
+                      disabled={!agentAvailable || loading}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-border/50 bg-surface/30 px-3 py-1 text-xs text-secondary-text transition-colors hover:border-primary/30 hover:bg-primary/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {suggestion}
+                    </button>
+                  );
+                })}
+              </div>
             )}
 
             {loading && (
@@ -2610,12 +3100,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     className="chat-skill-checkbox"
                   />
                   <span className="font-medium">{t('chat.contextCompression')}</span>
-                  <span
-                    className="inline-flex items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary"
-                    title={t('chat.contextCompressionGlobalHint')}
-                  >
-                    {t('chat.contextCompressionGlobal')}
-                  </span>
+                  <Tooltip content={t('chat.contextCompressionGlobalHint')}>
+                    <span className="inline-flex items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary">
+                      {t('chat.contextCompressionGlobal')}
+                    </span>
+                  </Tooltip>
                   <span className="text-[11px] text-muted-text">
                     {contextCompressionSaving
                       ? t('chat.compressionSaving')
@@ -2653,7 +3142,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     ref={skillPickerLayerRef}
                     id="chat-skill-picker-panel"
                     data-testid="chat-skill-picker-panel"
-                    data-esc-layer="true"
+                    data-esc-layer={mobileSkillPickerOpen ? 'true' : undefined}
                     className={cn(
                       mobileSkillPickerOpen ? 'flex' : 'hidden',
                       'absolute bottom-full left-auto right-0 z-30 mb-2 w-[min(30rem,calc(100vw-3rem))] max-h-[min(16rem,var(--skill-picker-max-h,50vh))] flex-wrap items-start gap-x-5 gap-y-2 overflow-y-auto rounded-xl border border-border/60 bg-card px-3 py-2 shadow-soft-card',
@@ -2731,7 +3220,6 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     type="button"
                     onClick={handleCancelQueuedMessage}
                     aria-label={t('chat.cancelQueued')}
-                    title={t('chat.cancelQueued')}
                     className="chat-composer-icon-btn flex-shrink-0 rounded-full"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2788,16 +3276,17 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                 {loading ? (
                   <div className="flex flex-shrink-0 items-center gap-2">
                     {Boolean(input.trim() || pendingImage) && (
-                      <button
-                        type="button"
-                        onClick={handleQueueMessage}
-                        disabled={stopping || !agentAvailable}
-                        aria-label={t('chat.queueSend')}
-                        title={t('chat.queueSendHint')}
-                        className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full border border-border/70 bg-card text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-40"
-                      >
-                        <ArrowUp className="h-5 w-5" aria-hidden="true" />
-                      </button>
+                      <Tooltip content={t('chat.queueSendHint')}>
+                        <button
+                          type="button"
+                          onClick={handleQueueMessage}
+                          disabled={stopping || !agentAvailable}
+                          aria-label={t('chat.queueSend')}
+                          className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full border border-border/70 bg-card text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <ArrowUp className="h-5 w-5" aria-hidden="true" />
+                        </button>
+                      </Tooltip>
                     )}
                     <button
                       type="button"
@@ -2978,6 +3467,205 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       onConfirm={confirmDeleteSession}
       onCancel={() => setPendingDeleteSession(null)}
     />
+    <Dialog
+      isOpen={researchOpen}
+      onClose={closeDeepResearch}
+      title={t('chat.deepResearchTitle')}
+      ariaLabel={t('chat.deepResearchTitle')}
+      widthClassName="sm:max-w-2xl"
+    >
+      <div className="space-y-4">
+        <p className="text-xs leading-relaxed text-secondary-text">
+          {t('chat.deepResearchDescription')}
+        </p>
+        <form
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void handleRunResearch();
+          }}
+        >
+          <div className="space-y-1.5">
+            <label
+              htmlFor="chat-deep-research-question"
+              className="block text-xs font-medium text-secondary-text"
+            >
+              {t('chat.deepResearchQuestionLabel')}
+            </label>
+            <textarea
+              id="chat-deep-research-question"
+              value={researchQuestion}
+              onChange={(event) => setResearchQuestion(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  void handleRunResearch();
+                }
+              }}
+              placeholder={t('chat.deepResearchQuestionPlaceholder')}
+              disabled={researchLoading}
+              rows={3}
+              className="w-full resize-y rounded-xl border border-border/60 bg-surface/30 px-3 py-2 text-sm text-foreground placeholder:text-muted-text focus:border-primary/40 focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label
+              htmlFor="chat-deep-research-stock"
+              className="block text-xs font-medium text-secondary-text"
+            >
+              {t('chat.deepResearchStockLabel')}
+            </label>
+            <input
+              id="chat-deep-research-stock"
+              type="text"
+              value={researchStockCode}
+              onChange={(event) => setResearchStockCode(event.target.value)}
+              placeholder={t('chat.deepResearchStockPlaceholder')}
+              disabled={researchLoading}
+              className="h-10 w-full rounded-xl border border-border/60 bg-surface/30 px-3 text-sm text-foreground placeholder:text-muted-text focus:border-primary/40 focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
+            />
+          </div>
+          {researchError && (
+            <InlineAlert variant="danger" message={researchError} />
+          )}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={closeDeepResearch}
+            >
+              {t('chat.deepResearchClose')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={!researchQuestion.trim() || researchLoading}
+              isLoading={researchLoading}
+              loadingText={t('chat.deepResearchRunning')}
+            >
+              {t('chat.deepResearchSubmit')}
+            </Button>
+          </div>
+        </form>
+        {researchLoading && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-xl border border-border/60 bg-surface/30 px-3 py-2 text-xs text-secondary-text"
+          >
+            <span
+              className="h-3.5 w-3.5 flex-shrink-0 animate-spin rounded-full border-2 border-primary/25 border-t-primary"
+              aria-hidden="true"
+            />
+            {t('chat.deepResearchRunningHint')}
+          </div>
+        )}
+        {researchResult?.success && (
+          <section
+            aria-label={t('chat.deepResearchResultTitle')}
+            className="space-y-3 rounded-xl border border-border/60 bg-surface/30 p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-foreground">
+                  {t('chat.deepResearchResultTitle')}
+                </h3>
+                <span className="text-[11px] text-muted-text">
+                  {formatUiText(t('chat.deepResearchTokens'), { tokens: researchResult.token_usage })}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyMessageToClipboard('deep-research-result', researchResult.content)}
+                className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-card/60 px-2 py-1 text-[11px] text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+              >
+                {copiedMessages.has('deep-research-result') ? (
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {copiedMessages.has('deep-research-result')
+                  ? t('chat.deepResearchCopied')
+                  : t('chat.deepResearchCopy')}
+              </button>
+            </div>
+            <div className="chat-prose max-h-[42vh] overflow-y-auto pr-1">
+              <MarkdownBody content={researchResult.content} />
+            </div>
+            {researchResult.sources.length > 0 && (
+              <div className="space-y-1 border-t border-border/50 pt-3">
+                <p className="text-xs font-medium text-secondary-text">
+                  {t('chat.deepResearchSourcesTitle')}
+                </p>
+                <ul className="list-disc space-y-1 pl-4 text-xs text-muted-text">
+                  {researchResult.sources.map((source, index) => (
+                    <li key={`${index}-${source}`}>{source}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </section>
+        )}
+      </div>
+    </Dialog>
+    <Dialog
+      isOpen={pendingRenameSession !== null}
+      onClose={closeRenameSession}
+      title={t('chat.renameSessionTitle')}
+      ariaLabel={t('chat.renameSessionTitle')}
+      widthClassName="sm:max-w-md"
+    >
+      <form
+        className="space-y-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void handleConfirmRenameSession();
+        }}
+      >
+        <div className="space-y-1.5">
+          <label
+            htmlFor="chat-rename-session-input"
+            className="block text-xs font-medium text-secondary-text"
+          >
+            {t('chat.renameSessionLabel')}
+          </label>
+          <input
+            id="chat-rename-session-input"
+            type="text"
+            value={renameInput}
+            onChange={(event) => setRenameInput(event.target.value)}
+            placeholder={t('chat.renameSessionPlaceholder')}
+            disabled={renameSaving}
+            className="h-10 w-full rounded-xl border border-border/60 bg-surface/30 px-3 text-sm text-foreground placeholder:text-muted-text focus:border-primary/40 focus:outline-none focus:ring-2 focus:ring-primary/15 disabled:opacity-60"
+          />
+          <p className="text-[11px] text-muted-text">{t('chat.renameSessionHint')}</p>
+        </div>
+        {renameError && (
+          <InlineAlert variant="danger" message={renameError} />
+        )}
+        <div className="flex justify-end gap-2">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={closeRenameSession}
+            disabled={renameSaving}
+          >
+            {t('common.cancel')}
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            isLoading={renameSaving}
+            loadingText={t('chat.renameSessionSaving')}
+          >
+            {t('chat.renameSessionSave')}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
     </>
   );
 };

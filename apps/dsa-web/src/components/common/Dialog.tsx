@@ -1,8 +1,9 @@
 import type React from 'react';
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { useEscTopLayer } from '../../hooks/useEscTopLayer';
+import { useFocusTrap } from '../../hooks/useFocusTrap';
 
 interface DialogProps {
   isOpen: boolean;
@@ -30,23 +31,15 @@ export const Dialog: React.FC<DialogProps> = ({
   children,
 }) => {
   const { modalRef, isCovered } = useEscTopLayer();
-  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const setDialogRef = useCallback((node: HTMLDivElement | null) => {
+    dialogRef.current = node;
+    modalRef(node);
+  }, [modalRef]);
 
-  // 关闭后把焦点还给打开弹窗的元素：点遮罩或关闭按钮时焦点会落到 body，
-  // 弹窗卸载后如果不归还，键盘/读屏用户就丢失了位置。单独按 isOpen 建 effect，
-  // 避免 onClose 每次渲染换引用时误触发归还。
-  useEffect(() => {
-    if (!isOpen) return;
-    const active = document.activeElement;
-    restoreFocusRef.current = active instanceof HTMLElement && active !== document.body ? active : null;
-    return () => {
-      const target = restoreFocusRef.current;
-      restoreFocusRef.current = null;
-      if (target?.isConnected) {
-        target.focus();
-      }
-    };
-  }, [isOpen]);
+  // 焦点陷阱 + 关闭后把焦点还给打开弹窗的元素（由 useFocusTrap 负责）。
+  // `initialFocus: 'none'` 保留现有打开行为：不主动抢焦点，只接管 Tab 循环与归还。
+  useFocusTrap(dialogRef, isOpen, { initialFocus: 'none' });
 
   useEffect(() => {
     if (!isOpen) return;
@@ -73,7 +66,7 @@ export const Dialog: React.FC<DialogProps> = ({
       onClick={onClose}
     >
       <div
-        ref={modalRef}
+        ref={setDialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}

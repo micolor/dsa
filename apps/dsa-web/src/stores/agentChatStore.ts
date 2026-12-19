@@ -1,6 +1,12 @@
 import { create } from 'zustand';
 import { agentApi, isAbortError } from '../api/agent';
-import type { ChatSessionItem, ChatStreamRequest } from '../api/agent';
+import type {
+  ChatSessionDetail,
+  ChatSessionItem,
+  ChatSessionMessage,
+  ChatSessionStockContext,
+  ChatStreamRequest,
+} from '../api/agent';
 import {
   createParsedApiError,
   getParsedApiError,
@@ -84,6 +90,12 @@ export interface Message {
   skillName?: string;
   thinkingSteps?: ProgressStep[];
   backend?: string;
+  model?: string;
+  provider?: string;
+  totalSteps?: number;
+  totalTokens?: number;
+  /** 从会话历史接口恢复的消息（区别于当前页面实时流式产生的消息）。 */
+  restored?: boolean;
   /**
    * 写操作提案（告警/持仓录入/自选增删），等待用户在卡片上确认。
    *
@@ -102,6 +114,124 @@ export interface Message {
   imageDataUrl?: string;
 }
 
+export type SessionStockContext = ChatSessionStockContext;
+
+function asStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.trim() === '') return undefined;
+  return value;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function isProgressStep(value: unknown): value is ProgressStep {
+  return typeof value === 'object'
+    && value !== null
+    && !Array.isArray(value)
+    && typeof (value as { type?: unknown }).type === 'string';
+}
+
+function parseActionEvents<T>(
+  events: unknown,
+  parser: (event: unknown) => T | undefined,
+): T[] | undefined {
+  if (!Array.isArray(events)) return undefined;
+  const parsed = events
+    .map((event) => parser(event))
+    .filter((item): item is T => item !== undefined);
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+/** 允许数值 ID、数字字符串或普通字符串 ID；空值与 NaN/Infinity 一律忽略。 */
+function normalizeMessageId(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed !== '') return trimmed;
+  }
+  return undefined;
+}
+
+export function normalizeStockContext(value: unknown): ChatSessionStockContext | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const stockCode = record.stock_code;
+  if (typeof stockCode !== 'string' || stockCode.trim() === '') return null;
+  const stockName = record.stock_name;
+  if (typeof stockName === 'string' && stockName.trim() !== '') {
+    return { stock_code: stockCode, stock_name: stockName };
+  }
+  return { stock_code: stockCode };
+}
+
+/**
+ * 把会话历史里的消息还原成页面使用的 Message：补齐技能、运行元数据、
+ * 思考步骤与动作卡片，并标记 restored。缺失/非法字段一律忽略，兼容旧后端响应。
+ */
+export function mapChatSessionMessageToMessage(message: ChatSessionMessage): Message {
+  const mapped: Message = {
+    id: String(message.id),
+    role: message.role,
+    content: message.content,
+    restored: true,
+  };
+
+  const metadata = message.metadata;
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return mapped;
+  }
+
+  const skills = asStringArray(metadata.skills);
+  if (skills !== undefined) {
+    mapped.skills = skills;
+    if (skills.length > 0) mapped.skill = skills[0];
+  }
+
+  const skillNames = asStringArray(metadata.skill_names);
+  if (skillNames !== undefined) {
+    mapped.skillNames = skillNames;
+    if (skillNames.length > 0) mapped.skillName = skillNames.join('、');
+  }
+
+  const backend = asNonEmptyString(metadata.backend);
+  if (backend !== undefined) mapped.backend = backend;
+
+  const model = asNonEmptyString(metadata.model);
+  if (model !== undefined) mapped.model = model;
+
+  const provider = asNonEmptyString(metadata.provider);
+  if (provider !== undefined) mapped.provider = provider;
+
+  const totalSteps = asFiniteNumber(metadata.total_steps);
+  if (totalSteps !== undefined) mapped.totalSteps = totalSteps;
+
+  const totalTokens = asFiniteNumber(metadata.total_tokens);
+  if (totalTokens !== undefined) mapped.totalTokens = totalTokens;
+
+  if (Array.isArray(metadata.thinking_steps)) {
+    mapped.thinkingSteps = metadata.thinking_steps.filter(isProgressStep);
+  }
+
+  const actionProposals = parseActionEvents(metadata.action_proposals, parseActionProposalEvent);
+  if (actionProposals !== undefined) mapped.actionProposals = actionProposals;
+
+  const actionExecutions = parseActionEvents(metadata.action_executions, parseActionExecutedEvent);
+  if (actionExecutions !== undefined) mapped.actionExecutions = actionExecutions;
+
+  const actionTasks = parseActionEvents(metadata.action_tasks, parseActionTaskEvent);
+  if (actionTasks !== undefined) mapped.actionTasks = actionTasks;
+
+  return mapped;
+}
+
 export interface StreamMeta {
   skillNames?: string[];
   skillName?: string;
@@ -115,6 +245,7 @@ export interface StreamAcceptedEvent {
   backend: 'litellm' | 'codex_app_server';
   request_id: string;
   session_id: string;
+  user_message_id?: number | string;
 }
 
 type StreamTerminalStatus = 'cancelled' | 'timeout' | null;
@@ -139,6 +270,15 @@ type StreamFailureEvent = {
   message?: unknown;
   backend?: string;
   error_code?: string;
+};
+
+type StreamDoneEvent = StreamFailureEvent & {
+  user_message_id?: number | string;
+  assistant_message_id?: number | string;
+  model?: string;
+  provider?: string;
+  total_steps?: number;
+  total_tokens?: number;
 };
 
 function streamFailureFallback(event: StreamFailureEvent, defaultMessage: string): string {
@@ -178,6 +318,38 @@ function getStreamFailureError(
   );
 }
 
+function applyUserIdToMessages(
+  messages: Message[],
+  currentUserId: string,
+  nextUserId: string | undefined,
+): Message[] {
+  if (!nextUserId || nextUserId === currentUserId) return messages;
+  const userIndex = messages.findIndex(
+    (message) => message.role === 'user' && message.id === currentUserId,
+  );
+  if (userIndex < 0) return messages;
+  if (messages.some((message, index) => index !== userIndex && message.id === nextUserId)) {
+    return messages;
+  }
+  const next = [...messages];
+  next[userIndex] = { ...next[userIndex], id: nextUserId };
+  return next;
+}
+
+function resolveAssistantMessageId(
+  currentId: string,
+  backendId: string | undefined,
+  messages: Message[],
+): string {
+  if (!backendId) return currentId;
+  if (messages.some((message) => message.id === backendId)) return currentId;
+  return backendId;
+}
+
+function sessionDetailHasMessages(detail: ChatSessionDetail): boolean {
+  return Array.isArray(detail.messages) && detail.messages.length > 0;
+}
+
 interface SessionStream {
   messages: Message[];
   selectedSkillIds: string[] | null;
@@ -199,7 +371,10 @@ interface AgentChatState {
   progressSteps: ProgressStep[];
   sessionId: string;
   sessions: ChatSessionItem[];
+  sessionsQuery: string;
   sessionsLoading: boolean;
+  /** 每个会话当前/最近一次关联的股票上下文（来自历史恢复或新流请求）。 */
+  sessionStockContexts: Record<string, SessionStockContext>;
   /** Last time the user opened each session (ISO), used for the unread dot. */
   sessionSeenAt: Record<string, string>;
   chatError: ParsedApiError | null;
@@ -224,7 +399,9 @@ interface AgentChatActions {
   setCurrentRoute: (path: string) => void;
   clearCompletionBadge: () => void;
   markSessionSeen: (sessionId: string) => void;
-  loadSessions: () => Promise<void>;
+  loadSessions: (query?: string) => Promise<void>;
+  setSessionsQuery: (query: string) => Promise<void>;
+  setSessionStockContext: (sessionId: string, context: SessionStockContext | null) => void;
   loadInitialSession: () => Promise<void>;
   switchSession: (targetSessionId: string) => Promise<void>;
   startNewChat: () => void;
@@ -236,6 +413,8 @@ const getInitialSessionId = (): string =>
   typeof localStorage !== 'undefined'
     ? localStorage.getItem(STORAGE_KEY_SESSION) || generateUUID()
     : generateUUID();
+
+let sessionsRequestSeq = 0;
 
 export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set, get) => {
   /**
@@ -378,6 +557,35 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     }
   };
 
+  const applySessionDetail = (targetSessionId: string, detail: ChatSessionDetail) => {
+    const activeStock = normalizeStockContext(detail.session_state?.active_stock);
+    set((state) => {
+      const patch: Partial<AgentChatState> = {
+        messages: (Array.isArray(detail.messages) ? detail.messages : [])
+          .map(mapChatSessionMessageToMessage),
+        selectedSkillIds: detail.session_state?.selected_skill_ids ?? null,
+      };
+      if (activeStock) {
+        patch.sessionStockContexts = {
+          ...state.sessionStockContexts,
+          [targetSessionId]: activeStock,
+        };
+      }
+      return patch;
+    });
+  };
+
+  const syncSessionStockContextFromDetail = (targetSessionId: string, detail: ChatSessionDetail) => {
+    const activeStock = normalizeStockContext(detail.session_state?.active_stock);
+    if (!activeStock) return;
+    set((state) => ({
+      sessionStockContexts: {
+        ...state.sessionStockContexts,
+        [targetSessionId]: activeStock,
+      },
+    }));
+  };
+
   return {
   messages: [],
   selectedSkillIds: null,
@@ -385,7 +593,9 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
   progressSteps: [],
   sessionId: getInitialSessionId(),
   sessions: [],
+  sessionsQuery: '',
   sessionsLoading: false,
+  sessionStockContexts: {},
   sessionSeenAt: loadSeenSessions(),
   chatError: null,
   currentRoute: '',
@@ -418,16 +628,50 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     });
   },
 
-  loadSessions: async () => {
+  loadSessions: async (query) => {
+    const normalizedQuery = query !== undefined ? query.trim() : get().sessionsQuery;
+    if (query !== undefined) {
+      set({ sessionsQuery: normalizedQuery });
+    }
+    const requestId = ++sessionsRequestSeq;
     set({ sessionsLoading: true });
     try {
-      const sessions = await agentApi.getChatSessions();
+      const sessions = await agentApi.getChatSessions(50, normalizedQuery || undefined);
+      // 搜索框快速输入会并发多个请求；只允许最新一次写入，避免旧响应覆盖新结果。
+      if (requestId !== sessionsRequestSeq) return;
       set({ sessions });
     } catch {
       // Ignore load errors
     } finally {
-      set({ sessionsLoading: false });
+      if (requestId === sessionsRequestSeq) {
+        set({ sessionsLoading: false });
+      }
     }
+  },
+
+  setSessionsQuery: async (query) => {
+    const normalizedQuery = query.trim();
+    set({ sessionsQuery: normalizedQuery });
+    await get().loadSessions(normalizedQuery);
+  },
+
+  setSessionStockContext: (sessionId, context) => {
+    if (!sessionId) return;
+    const normalized = context ? normalizeStockContext(context) : null;
+    set((state) => {
+      if (!normalized) {
+        if (!(sessionId in state.sessionStockContexts)) return {};
+        const next = { ...state.sessionStockContexts };
+        delete next[sessionId];
+        return { sessionStockContexts: next };
+      }
+      return {
+        sessionStockContexts: {
+          ...state.sessionStockContexts,
+          [sessionId]: normalized,
+        },
+      };
+    });
   },
 
   loadInitialSession: async () => {
@@ -461,15 +705,10 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
         const sessionExists = sessionList.some((s) => s.session_id === savedId);
         if (sessionExists) {
           const detail = await agentApi.getChatSessionMessages(savedId);
-          if (detail.messages.length > 0) {
-            set({
-              messages: detail.messages.map((m) => ({
-                id: m.id,
-                role: m.role,
-                content: m.content,
-              })),
-              selectedSkillIds: detail.session_state.selected_skill_ids,
-            });
+          if (sessionDetailHasMessages(detail)) {
+            applySessionDetail(savedId, detail);
+          } else {
+            syncSessionStockContextFromDetail(savedId, detail);
           }
         } else {
           const newId = generateUUID();
@@ -518,15 +757,10 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           if (get().sessionId !== targetSessionId) {
             return;
           }
-          if (detail.messages.length > 0) {
-            set({
-              messages: detail.messages.map((m) => ({
-                id: m.id,
-                role: m.role,
-                content: m.content,
-              })),
-              selectedSkillIds: detail.session_state.selected_skill_ids,
-            });
+          if (sessionDetailHasMessages(detail)) {
+            applySessionDetail(targetSessionId, detail);
+          } else {
+            syncSessionStockContextFromDetail(targetSessionId, detail);
           }
         } catch {
           // 保留运行态快照里的结果
@@ -545,14 +779,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       if (get().sessionId !== targetSessionId) {
         return;
       }
-      set({
-        messages: detail.messages.map((m) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-        })),
-        selectedSkillIds: detail.session_state.selected_skill_ids,
-      });
+      applySessionDetail(targetSessionId, detail);
     } catch {
       // Ignore
     }
@@ -587,6 +814,8 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     const storeSessionId = get().sessionId;
     const streamSessionId = payload.session_id || storeSessionId;
     if (get().loading || get().sessionStreams[streamSessionId]?.loading) return;
+
+    const stockContext = normalizeStockContext(payload.context);
 
     const ac = new AbortController();
     const requestId = payload.request_id || generateUUID();
@@ -647,6 +876,13 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       let buf = '';
       let finalContent: string | null = null;
       let finalBackend: string | undefined;
+      let finalAssistantMessageId: string | undefined;
+      let finalDoneUserId: string | undefined;
+      let finalModel: string | undefined;
+      let finalProvider: string | undefined;
+      let finalTotalSteps: number | undefined;
+      let finalTotalTokens: number | undefined;
+      let acceptedUserId: string | undefined;
       let receivedDoneEvent = false;
       let acceptedEvent: StreamAcceptedEvent | null = null;
       const currentProgressSteps: ProgressStep[] = [];
@@ -772,12 +1008,22 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           ) {
             throw protocolError('Agent stream emitted an invalid accepted event.');
           }
-          acceptedEvent = event as StreamAcceptedEvent;
-          finalBackend = acceptedEvent.backend;
+          const accepted = event as unknown as StreamAcceptedEvent;
+          acceptedEvent = accepted;
+          finalBackend = accepted.backend;
+          acceptedUserId = normalizeMessageId(accepted.user_message_id);
+          const committedUserId = acceptedUserId ?? userMessage.id;
           patchSessionStream(streamSessionId, (stream) => ({
-            messages: [...stream.messages, { ...userMessage, backend: acceptedEvent!.backend }],
-            serverCancellation: supportsServerCancellation(acceptedEvent!.backend),
+            messages: [
+              ...stream.messages,
+              { ...userMessage, id: committedUserId, backend: accepted.backend },
+            ],
+            serverCancellation: supportsServerCancellation(accepted.backend),
           }));
+          if (stockContext) {
+            // 与服务端 accepted 提交点对齐：未被接受的请求不写入会话上下文缓存。
+            get().setSessionStockContext(streamSessionId, stockContext);
+          }
           set((s) => ({
             sessions: s.sessions.some((x) => x.session_id === streamSessionId)
               ? s.sessions
@@ -811,7 +1057,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
         if (event.type === 'done') {
           patchSessionStream(streamSessionId, { stopError: false });
           receivedDoneEvent = true;
-          const doneEvent = event as unknown as StreamFailureEvent;
+          const doneEvent = event as unknown as StreamDoneEvent;
           if (doneEvent.error_code === 'cancelled') {
             patchSessionStream(streamSessionId, { terminalStatus: 'cancelled' });
             return;
@@ -826,6 +1072,12 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
               streamFailureFallback(doneEvent, '大模型调用出错，请检查 API Key 配置'),
             );
           }
+          finalAssistantMessageId = normalizeMessageId(doneEvent.assistant_message_id);
+          finalDoneUserId = normalizeMessageId(doneEvent.user_message_id);
+          finalModel = asNonEmptyString(doneEvent.model);
+          finalProvider = asNonEmptyString(doneEvent.provider);
+          finalTotalSteps = asFiniteNumber(doneEvent.total_steps);
+          finalTotalTokens = asFiniteNumber(doneEvent.total_tokens);
           finalContent = doneEvent.content ?? '';
           return;
         }
@@ -929,18 +1181,36 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
 
       if (shouldAppend) {
         const committedContent = finalContent || streamingBuffer || '（无内容）';
+        const runtimeFields: Pick<Message, 'model' | 'provider' | 'totalSteps' | 'totalTokens'> = {
+          ...(finalModel !== undefined ? { model: finalModel } : {}),
+          ...(finalProvider !== undefined ? { provider: finalProvider } : {}),
+          ...(finalTotalSteps !== undefined ? { totalSteps: finalTotalSteps } : {}),
+          ...(finalTotalTokens !== undefined ? { totalTokens: finalTotalTokens } : {}),
+        };
+        const currentUserId = acceptedUserId ?? userMessage.id;
+        const finalUserId = acceptedUserId ?? finalDoneUserId;
         if (streamingMessageAppended) {
           // A placeholder was already appended while streaming: converge it to the
           // authoritative done.content (falls back to whatever streamed so far).
           patchSessionStream(streamSessionId, (stream) => {
-            const messages = [...stream.messages];
+            const messages = applyUserIdToMessages(
+              [...stream.messages],
+              currentUserId,
+              finalUserId,
+            );
             const last = messages.length - 1;
             if (last >= 0 && messages[last].role === 'assistant') {
               messages[last] = {
                 ...messages[last],
+                id: resolveAssistantMessageId(
+                  messages[last].id,
+                  finalAssistantMessageId,
+                  messages,
+                ),
                 content: committedContent,
                 thinkingSteps: [...currentProgressSteps],
                 backend: finalBackend,
+                ...runtimeFields,
                 actionProposals: pendingActionProposals.length > 0 ? pendingActionProposals : undefined,
                 actionExecutions: pendingExecutions.length > 0 ? pendingExecutions : undefined,
                 actionTasks: pendingTasks.length > 0 ? pendingTasks : undefined,
@@ -950,25 +1220,37 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
             return {};
           });
         } else {
-          patchSessionStream(streamSessionId, (stream) => ({
-            messages: [
-              ...stream.messages,
-              {
-                id: generateUUID(),
-                role: 'assistant',
-                content: committedContent,
-                skills: payload.skills,
-                skill: payload.skills?.[0],
-                skillNames,
-                skillName,
-                thinkingSteps: [...currentProgressSteps],
-                backend: finalBackend,
-                actionProposals: pendingActionProposals.length > 0 ? pendingActionProposals : undefined,
-                actionExecutions: pendingExecutions.length > 0 ? pendingExecutions : undefined,
-                actionTasks: pendingTasks.length > 0 ? pendingTasks : undefined,
-              },
-            ],
-          }));
+          patchSessionStream(streamSessionId, (stream) => {
+            const messages = applyUserIdToMessages(
+              [...stream.messages],
+              currentUserId,
+              finalUserId,
+            );
+            return {
+              messages: [
+                ...messages,
+                {
+                  id: resolveAssistantMessageId(
+                    generateUUID(),
+                    finalAssistantMessageId,
+                    messages,
+                  ),
+                  role: 'assistant',
+                  content: committedContent,
+                  skills: payload.skills,
+                  skill: payload.skills?.[0],
+                  skillNames,
+                  skillName,
+                  thinkingSteps: [...currentProgressSteps],
+                  backend: finalBackend,
+                  ...runtimeFields,
+                  actionProposals: pendingActionProposals.length > 0 ? pendingActionProposals : undefined,
+                  actionExecutions: pendingExecutions.length > 0 ? pendingExecutions : undefined,
+                  actionTasks: pendingTasks.length > 0 ? pendingTasks : undefined,
+                },
+              ],
+            };
+          });
         }
       }
 

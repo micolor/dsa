@@ -101,7 +101,10 @@ def test_prepare_compare_mode_requires_every_stock_and_keeps_technical_tools() -
     assert prepared.intent_mode == "compare"
     assert prepared.allowed_tool_names is not None
     assert "analyze_trend" in prepared.allowed_tool_names
-    assert "search_stock_news" not in prepared.allowed_tool_names
+    assert "search_stock_news" in prepared.allowed_tool_names
+    assert "search_comprehensive_intel" in prepared.allowed_tool_names
+    assert "get_stock_backtest_summary" in prepared.allowed_tool_names
+    assert "get_history_view" not in prepared.allowed_tool_names
     assert "回答模式：compare" in prepared.system_prompt
     assert "每一只" in prepared.system_prompt
     assert "不要只分析第一只" in prepared.system_prompt

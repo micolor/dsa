@@ -1296,6 +1296,12 @@ class TestAgentExecutor(unittest.TestCase):
 
         self.assertTrue(first.success)
         self.assertTrue(second.success)
+        self.assertIsInstance(first.user_message_id, int)
+        self.assertIsInstance(first.assistant_message_id, int)
+        self.assertGreater(first.user_message_id, 0)
+        self.assertGreater(first.assistant_message_id, first.user_message_id)
+        self.assertGreater(second.user_message_id, first.assistant_message_id)
+        self.assertGreater(second.assistant_message_id, second.user_message_id)
         self.assertEqual(len(db.get_agent_provider_turns("executor-trace")), 1)
         second_request_messages = adapter.call_with_tools.call_args_list[2].args[0]
         ordered_roles = [msg["role"] for msg in second_request_messages[-5:]]

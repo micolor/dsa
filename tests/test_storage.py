@@ -1279,5 +1279,245 @@ class TestStorage(unittest.TestCase):
             temp_dir.cleanup()
             DatabaseManager.reset_instance()
 
+    def test_conversation_message_metadata_round_trip_upsert_and_delete(self):
+        from src.storage import ConversationMessageMetadata
+
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        session_id = "meta-session"
+        user_id = db.save_conversation_message(session_id, "user", "问题")
+        assistant_id = db.save_conversation_message(session_id, "assistant", "回答")
+
+        db.save_conversation_message_metadata(
+            session_id,
+            user_id,
+            {"skills": ["bull_trend"], "skill_names": ["趋势分析"]},
+        )
+        db.save_conversation_message_metadata(
+            session_id,
+            assistant_id,
+            {"skills": ["bull_trend"], "model": "first-model"},
+        )
+        db.save_conversation_message_metadata(
+            session_id,
+            assistant_id,
+            {"skills": ["risk"], "model": "updated-model"},
+        )
+
+        with db.get_session() as session:
+            row = session.get(ConversationMessageMetadata, user_id)
+            self.assertIn("趋势分析", row.metadata_json)
+            self.assertNotIn("\\u", row.metadata_json)
+
+        metadata_map = db.get_conversation_message_metadata_map(session_id)
+        self.assertEqual(metadata_map[user_id]["skills"], ["bull_trend"])
+        self.assertEqual(metadata_map[user_id]["skill_names"], ["趋势分析"])
+        self.assertEqual(metadata_map[assistant_id]["model"], "updated-model")
+        self.assertEqual(
+            list(db.get_conversation_message_metadata_map(session_id, [assistant_id])),
+            [assistant_id],
+        )
+        self.assertEqual(db.get_conversation_message_metadata_map(session_id, []), {})
+
+        messages = db.get_conversation_messages(session_id)
+        self.assertEqual(messages[0]["metadata"]["skill_names"], ["趋势分析"])
+        self.assertEqual(messages[1]["metadata"]["model"], "updated-model")
+
+        legacy_id = db.save_conversation_message(session_id, "assistant", "legacy")
+        messages = db.get_conversation_messages(session_id)
+        legacy = next(item for item in messages if item["id"] == str(legacy_id))
+        self.assertNotIn("metadata", legacy)
+
+        db.set_conversation_session_active_stock(session_id, "600519", "贵州茅台")
+        db.update_conversation_session_title(session_id, "自定义标题")
+        db.set_conversation_session_pinned(session_id, True)
+
+        deleted = db.delete_conversation_session(session_id)
+        self.assertEqual(deleted, 3)
+        self.assertEqual(db.get_conversation_message_metadata_map(session_id), {})
+        self.assertEqual(
+            db.get_conversation_session_meta(session_id),
+            {
+                "active_stock_code": None,
+                "active_stock_name": None,
+                "custom_title": None,
+                "pinned": False,
+            },
+        )
+        with db.get_session() as session:
+            metadata_count = session.execute(
+                select(func.count()).select_from(ConversationMessageMetadata).where(
+                    ConversationMessageMetadata.session_id == session_id
+                )
+            ).scalar_one()
+        self.assertEqual(metadata_count, 0)
+        DatabaseManager.reset_instance()
+
+    def test_conversation_message_metadata_follows_latest_limit(self):
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        session_id = "limit-meta-session"
+        ids = [
+            db.save_conversation_message(session_id, "user", f"message-{index}")
+            for index in range(5)
+        ]
+        db.save_conversation_message_metadata(session_id, ids[1], {"step": 1})
+        db.save_conversation_message_metadata(session_id, ids[4], {"step": 4})
+
+        messages = db.get_conversation_messages(session_id, limit=2)
+
+        self.assertEqual(
+            [message["content"] for message in messages],
+            ["message-3", "message-4"],
+        )
+        self.assertNotIn("metadata", messages[0])
+        self.assertEqual(messages[1]["metadata"], {"step": 4})
+        DatabaseManager.reset_instance()
+
+    def test_conversation_session_meta_updates_are_partial_and_clearable(self):
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+
+        self.assertEqual(
+            db.get_conversation_session_meta("meta-update"),
+            {
+                "active_stock_code": None,
+                "active_stock_name": None,
+                "custom_title": None,
+                "pinned": False,
+            },
+        )
+
+        db.set_conversation_session_active_stock("meta-update", "600519", "贵州茅台")
+        db.update_conversation_session_title("meta-update", "  我的茅台  ")
+        db.set_conversation_session_pinned("meta-update", True)
+        self.assertEqual(
+            db.get_conversation_session_meta("meta-update"),
+            {
+                "active_stock_code": "600519",
+                "active_stock_name": "贵州茅台",
+                "custom_title": "我的茅台",
+                "pinned": True,
+            },
+        )
+
+        db.set_conversation_session_active_stock("meta-update", "000858", None)
+        meta = db.get_conversation_session_meta("meta-update")
+        self.assertEqual(meta["active_stock_code"], "000858")
+        self.assertIsNone(meta["active_stock_name"])
+        self.assertEqual(meta["custom_title"], "我的茅台")
+        self.assertTrue(meta["pinned"])
+
+        db.update_conversation_session_title("meta-update", "   ")
+        meta = db.get_conversation_session_meta("meta-update")
+        self.assertIsNone(meta["custom_title"])
+        self.assertTrue(meta["pinned"])
+
+        db.update_conversation_session_title("meta-update", "恢复标题")
+        db.update_conversation_session_title("meta-update", None)
+        meta = db.get_conversation_session_meta("meta-update")
+        self.assertIsNone(meta["custom_title"])
+
+        db.set_conversation_session_pinned("meta-update", False)
+        meta = db.get_conversation_session_meta("meta-update")
+        self.assertFalse(meta["pinned"])
+        self.assertEqual(meta["active_stock_code"], "000858")
+        DatabaseManager.reset_instance()
+
+    def test_get_chat_sessions_pinned_sort_title_override_and_query(self):
+        from datetime import datetime, timedelta
+
+        from src.storage import ConversationMessage
+
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        base = datetime(2026, 1, 1, 10, 0, 0)
+        fixtures = {
+            "chat-old": ("老消息", base + timedelta(seconds=60)),
+            "chat-new": ("五粮液", base + timedelta(seconds=240)),
+            "chat-pin-old": ("银行", base),
+            "chat-pin-new": ("券商", base + timedelta(seconds=180)),
+        }
+        for session_id, (content, created_at) in fixtures.items():
+            message_id = db.save_conversation_message(session_id, "user", content)
+            with db.session_scope() as session:
+                message = session.execute(
+                    select(ConversationMessage).where(
+                        ConversationMessage.id == message_id
+                    )
+                ).scalar_one()
+                message.created_at = created_at
+
+        db.update_conversation_session_title("chat-new", "Apple Trend")
+        db.update_conversation_session_title("chat-pin-old", "置顶旧会话")
+        db.set_conversation_session_pinned("chat-pin-old", True)
+        db.set_conversation_session_pinned("chat-pin-new", True)
+
+        sessions = db.get_chat_sessions()
+        self.assertEqual(
+            [item["session_id"] for item in sessions],
+            ["chat-pin-new", "chat-pin-old", "chat-new", "chat-old"],
+        )
+        by_id = {item["session_id"]: item for item in sessions}
+        self.assertTrue(by_id["chat-pin-old"]["pinned"])
+        self.assertEqual(by_id["chat-pin-old"]["title"], "置顶旧会话")
+        self.assertEqual(by_id["chat-pin-old"]["custom_title"], "置顶旧会话")
+        self.assertEqual(by_id["chat-new"]["title"], "Apple Trend")
+        self.assertFalse(by_id["chat-old"]["pinned"])
+        self.assertIsNone(by_id["chat-old"]["custom_title"])
+        self.assertEqual(by_id["chat-old"]["title"], "老消息")
+
+        limited = db.get_chat_sessions(limit=2)
+        self.assertEqual(
+            [item["session_id"] for item in limited],
+            ["chat-pin-new", "chat-pin-old"],
+        )
+
+        self.assertEqual(
+            [item["session_id"] for item in db.get_chat_sessions(query="APPLE")],
+            ["chat-new"],
+        )
+        self.assertEqual(
+            [item["session_id"] for item in db.get_chat_sessions(query="PIN")],
+            ["chat-pin-new", "chat-pin-old"],
+        )
+        self.assertEqual(
+            [item["session_id"] for item in db.get_chat_sessions(query="置顶")],
+            ["chat-pin-old"],
+        )
+        self.assertEqual(db.get_chat_sessions(query="missing"), [])
+
+        db.update_conversation_session_title("chat-new", None)
+        restored = db.get_chat_sessions(query="chat-new")
+        self.assertEqual(restored[0]["title"], "五粮液")
+        self.assertIsNone(restored[0]["custom_title"])
+        DatabaseManager.reset_instance()
+
+
+    def test_chat_sessions_limit_with_more_than_sqlite_bind_limit(self):
+        from datetime import datetime, timedelta
+        from src.storage import ConversationMessage
+
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+        base = datetime(2026, 1, 1, 9, 0, 0)
+        with db.session_scope() as session:
+            session.add_all([
+                ConversationMessage(
+                    session_id=f"bulk-session-{index:04d}",
+                    role="user",
+                    content=f"问题 {index}",
+                    created_at=base + timedelta(seconds=index),
+                )
+                for index in range(1005)
+            ])
+
+        sessions = db.get_chat_sessions(limit=50)
+
+        self.assertEqual(len(sessions), 50)
+        self.assertEqual(sessions[0]["session_id"], "bulk-session-1004")
+        self.assertEqual(sessions[-1]["session_id"], "bulk-session-0955")
+        DatabaseManager.reset_instance()
+
 if __name__ == '__main__':
     unittest.main()

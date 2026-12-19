@@ -60,6 +60,31 @@ export interface ChatSessionItem {
   message_count: number;
   created_at: string | null;
   last_active: string | null;
+  pinned?: boolean;
+  custom_title?: string | null;
+}
+
+export interface ChatMessageMetadata {
+  skills?: string[];
+  skill_names?: string[];
+  backend?: string;
+  model?: string;
+  provider?: string;
+  total_steps?: number;
+  total_tokens?: number;
+  /** 原始进度事件；保持宽松类型，由 store 映射时校验并收窄为 ProgressStep[]。 */
+  thinking_steps?: unknown[];
+  /** 原始 SSE action_proposal 事件（kind/summary/proposal）。 */
+  action_proposals?: unknown[];
+  /** 原始 SSE action_executed 事件（kind/summary/result/undo_hint）。 */
+  action_executions?: unknown[];
+  /** 原始 SSE action_task 事件（kind/summary/task_id/status_endpoint/poll_interval_ms）。 */
+  action_tasks?: unknown[];
+}
+
+export interface ChatSessionStockContext {
+  stock_code: string;
+  stock_name?: string;
 }
 
 export interface ChatSessionMessage {
@@ -67,6 +92,7 @@ export interface ChatSessionMessage {
   role: 'user' | 'assistant';
   content: string;
   created_at: string | null;
+  metadata?: ChatMessageMetadata | null;
 }
 
 export interface ChatSessionDetail {
@@ -74,7 +100,27 @@ export interface ChatSessionDetail {
   messages: ChatSessionMessage[];
   session_state: {
     selected_skill_ids: string[] | null;
+    active_stock?: ChatSessionStockContext | null;
   };
+}
+
+export interface ChatSessionUpdatePayload {
+  title?: string | null;
+  pinned?: boolean;
+}
+
+export interface ChatSessionUpdateResponse {
+  session_id: string;
+  custom_title: string | null;
+  pinned: boolean;
+}
+
+export interface ResearchResponse {
+  success: boolean;
+  content: string;
+  sources: string[];
+  token_usage: number;
+  error?: string | null;
 }
 
 export const agentApi = {
@@ -92,12 +138,27 @@ export const agentApi = {
     const response = await apiClient.get<Record<string, unknown>>('/api/v1/agent/status');
     return toCamelCase<AgentStatusResponse>(response.data);
   },
-  async getChatSessions(limit = 50): Promise<ChatSessionItem[]> {
-    const response = await apiClient.get<{ sessions: ChatSessionItem[] }>('/api/v1/agent/chat/sessions', { params: { limit } });
+  async getChatSessions(limit = 50, query?: string): Promise<ChatSessionItem[]> {
+    const params: { limit: number; q?: string } = { limit };
+    const normalizedQuery = query?.trim();
+    if (normalizedQuery) {
+      params.q = normalizedQuery;
+    }
+    const response = await apiClient.get<{ sessions: ChatSessionItem[] }>('/api/v1/agent/chat/sessions', { params });
     return response.data.sessions;
   },
   async getChatSessionMessages(sessionId: string): Promise<ChatSessionDetail> {
     const response = await apiClient.get<ChatSessionDetail>(`/api/v1/agent/chat/sessions/${sessionId}`);
+    return response.data;
+  },
+  async updateChatSession(
+    sessionId: string,
+    payload: ChatSessionUpdatePayload,
+  ): Promise<ChatSessionUpdateResponse> {
+    const response = await apiClient.patch<ChatSessionUpdateResponse>(
+      `/api/v1/agent/chat/sessions/${sessionId}`,
+      payload,
+    );
     return response.data;
   },
   async deleteChatSession(sessionId: string): Promise<void> {
@@ -114,6 +175,17 @@ export const agentApi = {
       throw new Error(data.message || '发送失败');
     }
     return { success: true };
+  },
+  async research(question: string, stockCode?: string): Promise<ResearchResponse> {
+    const response = await apiClient.post<ResearchResponse>(
+      '/api/v1/agent/research',
+      {
+        question,
+        ...(stockCode ? { stock_code: stockCode } : {}),
+      },
+      { timeout: 200000 },
+    );
+    return response.data;
   },
   async chatStream(
     payload: ChatStreamRequest,

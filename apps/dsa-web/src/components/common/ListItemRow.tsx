@@ -19,6 +19,8 @@ interface ListItemRowProps {
   title: React.ReactNode;
   /** 右上徽章区（ScoreBadge / 情绪徽章），删除按钮由本组件按需渲染 */
   trailing?: React.ReactNode;
+  /** 额外操作按钮（置顶 / 重命名等），渲染在删除按钮之前 */
+  extraActions?: React.ReactNode;
   onDelete?: () => void;
   deleteAriaLabel?: string;
   deleteDisabled?: boolean;
@@ -45,6 +47,7 @@ export const ListItemRow: React.FC<ListItemRowProps> = ({
   leading,
   title,
   trailing,
+  extraActions,
   onDelete,
   deleteAriaLabel,
   deleteDisabled,
@@ -83,6 +86,11 @@ export const ListItemRow: React.FC<ListItemRowProps> = ({
             <div className="min-w-0 flex-1">{title}</div>
             <div className="flex shrink-0 items-center gap-1" data-testid={actionsTestId}>
               {trailing}
+              {extraActions ? (
+                <span className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                  {extraActions}
+                </span>
+              ) : null}
               {onDelete ? (
                 <Button
                   type="button"

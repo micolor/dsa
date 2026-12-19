@@ -19,7 +19,7 @@ import logging
 import threading
 import time
 from datetime import datetime, date, timedelta, timezone
-from typing import Optional, List, Dict, Any, TYPE_CHECKING, Tuple, Callable, TypeVar, Union
+from typing import Optional, List, Dict, Any, TYPE_CHECKING, Tuple, Callable, Iterable, TypeVar, Union
 
 import pandas as pd
 from sqlalchemy import (
@@ -758,6 +758,31 @@ class ConversationSessionState(Base):
 
     session_id = Column(String(100), primary_key=True)
     selected_skill_ids_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+
+class ConversationMessageMetadata(Base):
+    """Structured metadata for one persisted Agent chat message."""
+
+    __tablename__ = 'conversation_message_metadata'
+
+    message_id = Column(Integer, primary_key=True)
+    session_id = Column(String(100), index=True, nullable=False)
+    metadata_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+
+
+class ConversationSessionMeta(Base):
+    """Per-session UI state: active stock, custom title and pinned flag."""
+
+    __tablename__ = 'conversation_session_meta'
+
+    session_id = Column(String(100), primary_key=True)
+    active_stock_code = Column(String(40), nullable=True)
+    active_stock_name = Column(String(120), nullable=True)
+    custom_title = Column(String(200), nullable=True)
+    pinned = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime, default=datetime.now, nullable=False)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
 
@@ -3950,6 +3975,137 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 return None
             return json.loads(state.selected_skill_ids_json)
 
+    def save_conversation_message_metadata(
+        self,
+        session_id: str,
+        message_id: int,
+        metadata: Dict[str, Any],
+    ) -> None:
+        """Upsert structured metadata for one persisted Agent chat message."""
+        encoded = json.dumps(metadata, ensure_ascii=False)
+        normalized_message_id = int(message_id)
+        with self.session_scope() as session:
+            row = session.get(ConversationMessageMetadata, normalized_message_id)
+            if row is None:
+                session.add(
+                    ConversationMessageMetadata(
+                        message_id=normalized_message_id,
+                        session_id=session_id,
+                        metadata_json=encoded,
+                    )
+                )
+            else:
+                row.session_id = session_id
+                row.metadata_json = encoded
+
+    def get_conversation_message_metadata_map(
+        self,
+        session_id: str,
+        message_ids: Optional[Iterable[int]] = None,
+    ) -> Dict[int, Dict[str, Any]]:
+        """Return metadata keyed by message id for a session (or a subset of ids)."""
+        result: Dict[int, Dict[str, Any]] = {}
+        with self.session_scope() as session:
+            stmt = select(ConversationMessageMetadata).where(
+                ConversationMessageMetadata.session_id == session_id
+            )
+            if message_ids is not None:
+                ids = [int(item) for item in message_ids]
+                if not ids:
+                    return result
+                stmt = stmt.where(ConversationMessageMetadata.message_id.in_(ids))
+            rows = session.execute(stmt).scalars().all()
+            for row in rows:
+                try:
+                    parsed = json.loads(row.metadata_json)
+                except (TypeError, ValueError) as exc:
+                    logger.warning(
+                        "Ignoring invalid conversation message metadata for message %s: %s",
+                        row.message_id,
+                        exc,
+                    )
+                    continue
+                if isinstance(parsed, dict):
+                    result[int(row.message_id)] = parsed
+        return result
+
+    def get_conversation_session_meta(self, session_id: str) -> Dict[str, Any]:
+        """Return persisted session UI state, using defaults when no row exists."""
+        with self.session_scope() as session:
+            row = session.get(ConversationSessionMeta, session_id)
+            if row is None:
+                return {
+                    "active_stock_code": None,
+                    "active_stock_name": None,
+                    "custom_title": None,
+                    "pinned": False,
+                }
+            return {
+                "active_stock_code": row.active_stock_code,
+                "active_stock_name": row.active_stock_name,
+                "custom_title": row.custom_title,
+                "pinned": bool(row.pinned),
+            }
+
+    def set_conversation_session_active_stock(
+        self,
+        session_id: str,
+        stock_code: Optional[str],
+        stock_name: Optional[str] = None,
+    ) -> None:
+        """Upsert the active stock for a session without clobbering title/pin state."""
+        with self.session_scope() as session:
+            row = session.get(ConversationSessionMeta, session_id)
+            if row is None:
+                row = ConversationSessionMeta(
+                    session_id=session_id,
+                    active_stock_code=stock_code,
+                    active_stock_name=stock_name,
+                    custom_title=None,
+                    pinned=False,
+                )
+                session.add(row)
+            else:
+                row.active_stock_code = stock_code
+                row.active_stock_name = stock_name
+
+    def update_conversation_session_title(
+        self,
+        session_id: str,
+        title: Optional[str],
+    ) -> None:
+        """Upsert a custom title; blank or None clears it."""
+        cleaned = title.strip() if isinstance(title, str) else None
+        if not cleaned:
+            cleaned = None
+        with self.session_scope() as session:
+            row = session.get(ConversationSessionMeta, session_id)
+            if row is None:
+                session.add(
+                    ConversationSessionMeta(
+                        session_id=session_id,
+                        custom_title=cleaned,
+                        pinned=False,
+                    )
+                )
+            else:
+                row.custom_title = cleaned
+
+    def set_conversation_session_pinned(self, session_id: str, pinned: bool) -> None:
+        """Upsert the pinned flag for a session."""
+        with self.session_scope() as session:
+            row = session.get(ConversationSessionMeta, session_id)
+            if row is None:
+                session.add(
+                    ConversationSessionMeta(
+                        session_id=session_id,
+                        custom_title=None,
+                        pinned=bool(pinned),
+                    )
+                )
+            else:
+                row.pinned = bool(pinned)
+
     def get_conversation_history(self, session_id: str, limit: int = 20) -> List[Dict[str, Any]]:
         """
         获取 Agent 对话历史
@@ -4152,9 +4308,34 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         covered_message_id: int,
         source_message_count: int,
         estimated_tokens: int,
+        *,
+        require_existing_message: bool = False,
     ) -> None:
-        """Create or update the rolling summary for a conversation session."""
+        """Create or update the rolling summary for a conversation session.
+
+        ``require_existing_message`` guards background prewarm against writing a
+        stale summary after its session was deleted (and possibly recreated):
+        the covered message must still exist in this session.
+        """
         with self.session_scope() as session:
+            if require_existing_message:
+                covered_id = int(covered_message_id or 0)
+                still_exists = session.execute(
+                    select(ConversationMessage.id)
+                    .where(
+                        ConversationMessage.session_id == session_id,
+                        ConversationMessage.id == covered_id,
+                    )
+                    .limit(1)
+                ).scalar()
+                if still_exists is None:
+                    logger.info(
+                        "Skipping stale conversation summary for session %s "
+                        "(covered message %s no longer exists)",
+                        session_id,
+                        covered_id,
+                    )
+                    return
             now = datetime.now()
             values = {
                 "session_id": session_id,
@@ -4653,6 +4834,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         limit: int = 50,
         session_prefix: Optional[str] = None,
         extra_session_ids: Optional[List[str]] = None,
+        query: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         获取聊天会话列表（从 conversation_messages 聚合）
@@ -4664,11 +4846,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ``"telegram_12345"``).
             extra_session_ids: Optional exact session ids to include in
                 addition to the scoped prefix.
+            query: Optional case-insensitive substring matched against the
+                final title or session_id.
 
         Returns:
-            按最近活跃时间倒序的会话列表，每条包含 session_id, title, message_count, last_active
+            置顶会话优先、其内按最近活跃时间倒序的会话列表，每条包含
+            session_id, title, message_count, created_at, last_active,
+            pinned, custom_title
         """
-        from sqlalchemy import func
+        from sqlalchemy import case, func
 
         with self.session_scope() as session:
             normalized_prefix = None
@@ -4676,84 +4862,134 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 normalized_prefix = session_prefix if session_prefix.endswith(":") else f"{session_prefix}:"
             exact_ids = [sid for sid in (extra_session_ids or []) if sid]
 
-            # 聚合每个 session 的消息数和最后活跃时间
-            base = (
-                select(
-                    ConversationMessage.session_id,
-                    func.count(ConversationMessage.id).label("message_count"),
-                    func.min(ConversationMessage.created_at).label("created_at"),
-                    func.max(ConversationMessage.created_at).label("last_active"),
-                )
+            # 聚合每个 session 的消息数和最后活跃时间；排序 / 置顶 / limit 全部在
+            # SQL 完成，避免会话数超过 SQLite 绑定变量上限时再把全部 id 塞进 IN。
+            stats = select(
+                ConversationMessage.session_id.label("session_id"),
+                func.count(ConversationMessage.id).label("message_count"),
+                func.min(ConversationMessage.created_at).label("created_at"),
+                func.max(ConversationMessage.created_at).label("last_active"),
             )
             conditions = []
             if normalized_prefix:
                 conditions.append(ConversationMessage.session_id.startswith(normalized_prefix))
             if exact_ids:
                 conditions.append(ConversationMessage.session_id.in_(exact_ids))
-            base = base.where(
+            stats = stats.where(
                 and_(
                     ~ConversationMessage.session_id.startswith("proactive:"),
                     ~ConversationMessage.session_id.startswith("scheduled:"),
                 )
             )
             if conditions:
-                base = base.where(or_(*conditions))
-            stmt = (
-                base
-                .group_by(ConversationMessage.session_id)
-                .order_by(desc(func.max(ConversationMessage.created_at)))
-                .limit(limit)
-            )
-            rows = session.execute(stmt).all()
-            session_ids = [row.session_id for row in rows]
+                stats = stats.where(or_(*conditions))
+            stats = stats.group_by(ConversationMessage.session_id).subquery()
 
-            # Fetch the first user message per session in one query instead of
-            # one SELECT per session (limit defaults to 50).
-            title_by_session: Dict[str, Optional[str]] = {}
-            if session_ids:
-                ranked_titles = (
-                    select(
-                        ConversationMessage.session_id,
-                        ConversationMessage.content,
-                        func.row_number()
-                        .over(
-                            partition_by=ConversationMessage.session_id,
-                            order_by=(
-                                ConversationMessage.created_at.asc(),
-                                ConversationMessage.id.asc(),
-                            ),
-                        )
-                        .label("rn"),
+            ranked_titles = (
+                select(
+                    ConversationMessage.session_id.label("session_id"),
+                    ConversationMessage.content.label("content"),
+                    func.row_number()
+                    .over(
+                        partition_by=ConversationMessage.session_id,
+                        order_by=(
+                            ConversationMessage.created_at.asc(),
+                            ConversationMessage.id.asc(),
+                        ),
                     )
-                    .where(
-                        ConversationMessage.session_id.in_(session_ids),
-                        ConversationMessage.role == "user",
-                    )
-                    .subquery()
+                    .label("rn"),
                 )
-                title_rows = session.execute(
-                    select(ranked_titles.c.session_id, ranked_titles.c.content).where(
-                        ranked_titles.c.rn == 1
-                    )
-                ).all()
-                title_by_session = {
-                    row.session_id: row.content for row in title_rows
-                }
+                .where(ConversationMessage.role == "user")
+                .subquery()
+            )
+            first_user = (
+                select(
+                    ranked_titles.c.session_id.label("session_id"),
+                    ranked_titles.c.content.label("first_user_content"),
+                )
+                .where(ranked_titles.c.rn == 1)
+                .subquery()
+            )
 
-            results = []
+            pinned_order = case(
+                (ConversationSessionMeta.pinned.is_(True), 0),
+                else_=1,
+            )
+            stmt = (
+                select(
+                    stats.c.session_id,
+                    stats.c.message_count,
+                    stats.c.created_at,
+                    stats.c.last_active,
+                    ConversationSessionMeta.custom_title.label("custom_title"),
+                    func.coalesce(ConversationSessionMeta.pinned, False).label("pinned"),
+                    first_user.c.first_user_content.label("first_user_content"),
+                )
+                .select_from(stats)
+                .outerjoin(
+                    ConversationSessionMeta,
+                    ConversationSessionMeta.session_id == stats.c.session_id,
+                )
+                .outerjoin(
+                    first_user,
+                    first_user.c.session_id == stats.c.session_id,
+                )
+                .order_by(pinned_order, stats.c.last_active.desc())
+            )
+
+            normalized_query = (query or "").strip()
+            if normalized_query:
+                escaped = (
+                    normalized_query.lower()
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                pattern = f"%{escaped}%"
+                stmt = stmt.where(
+                    or_(
+                        func.lower(stats.c.session_id).like(pattern, escape="\\"),
+                        func.lower(
+                            func.coalesce(ConversationSessionMeta.custom_title, "")
+                        ).like(pattern, escape="\\"),
+                        func.lower(
+                            func.coalesce(first_user.c.first_user_content, "")
+                        ).like(pattern, escape="\\"),
+                    )
+                )
+            elif limit is not None:
+                stmt = stmt.limit(max(0, int(limit)))
+
+            rows = session.execute(stmt).all()
+            results: List[Dict[str, Any]] = []
             for row in rows:
                 sid = row.session_id
-                title = DatabaseManager._session_title_from_message(
-                    title_by_session.get(sid)
+                raw_custom_title = row.custom_title
+                custom_title = (
+                    raw_custom_title.strip() if isinstance(raw_custom_title, str) else None
+                ) or None
+                derived_title = DatabaseManager._session_title_from_message(
+                    row.first_user_content
                 )
-
+                title = custom_title or derived_title
+                if normalized_query:
+                    lowered = normalized_query.lower()
+                    if (
+                        lowered not in (title or "").lower()
+                        and lowered not in sid.lower()
+                    ):
+                        continue
                 results.append({
                     "session_id": sid,
                     "title": title,
                     "message_count": row.message_count,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                     "last_active": row.last_active.isoformat() if row.last_active else None,
+                    "pinned": bool(row.pinned),
+                    "custom_title": custom_title,
                 })
+            if normalized_query and limit is not None:
+                results = results[: max(0, int(limit))]
             return results
 
     def get_conversation_messages(self, session_id: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -4775,15 +5011,41 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .limit(limit)
             )
             messages = list(session.execute(stmt).scalars().all())[::-1]
-            return [
-                {
+            metadata_by_id: Dict[int, Dict[str, Any]] = {}
+            message_ids = [int(msg.id) for msg in messages]
+            if message_ids:
+                metadata_rows = session.execute(
+                    select(ConversationMessageMetadata).where(
+                        ConversationMessageMetadata.session_id == session_id,
+                        ConversationMessageMetadata.message_id.in_(message_ids),
+                    )
+                ).scalars().all()
+                for row in metadata_rows:
+                    try:
+                        parsed = json.loads(row.metadata_json)
+                    except (TypeError, ValueError) as exc:
+                        logger.warning(
+                            "Ignoring invalid conversation message metadata for message %s: %s",
+                            row.message_id,
+                            exc,
+                        )
+                        continue
+                    if isinstance(parsed, dict):
+                        metadata_by_id[int(row.message_id)] = parsed
+
+            results: List[Dict[str, Any]] = []
+            for msg in messages:
+                item = {
                     "id": str(msg.id),
                     "role": msg.role,
                     "content": msg.content,
                     "created_at": msg.created_at.isoformat() if msg.created_at else None,
                 }
-                for msg in messages
-            ]
+                metadata = metadata_by_id.get(int(msg.id))
+                if metadata is not None:
+                    item["metadata"] = metadata
+                results.append(item)
+            return results
 
     def delete_conversation_session(self, session_id: str) -> int:
         """
@@ -4793,6 +5055,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             删除的消息数
         """
         with self.session_scope() as session:
+            session.execute(
+                delete(ConversationMessageMetadata).where(
+                    ConversationMessageMetadata.session_id == session_id
+                )
+            )
+            session.execute(
+                delete(ConversationSessionMeta).where(
+                    ConversationSessionMeta.session_id == session_id
+                )
+            )
             session.execute(
                 delete(ConversationSessionState).where(
                     ConversationSessionState.session_id == session_id

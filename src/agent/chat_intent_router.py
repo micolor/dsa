@@ -121,7 +121,11 @@ _TECHNICAL_TOOL_NAMES = (
     "get_analysis_context",
 )
 
-_COMPARE_TOOL_NAMES = _TECHNICAL_TOOL_NAMES
+_COMPARE_TOOL_NAMES = _TECHNICAL_TOOL_NAMES + (
+    "search_stock_news",
+    "search_comprehensive_intel",
+    "get_stock_backtest_summary",
+)
 
 _FULL_TOOL_NAMES = (
     "get_realtime_quote",

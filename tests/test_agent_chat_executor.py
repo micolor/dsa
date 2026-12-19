@@ -79,6 +79,8 @@ def test_runtime_owned_backend_uses_visible_history_and_forwards_cancellation() 
 
     assert result.success is True
     assert result.backend == "codex_app_server"
+    assert result.user_message_id == 1
+    assert result.assistant_message_id == 2
     assert backend.request.history_messages == prepared.history_messages
     assert backend.request.cancel_event is cancel_event
     assert backend.request.max_steps == 7
@@ -104,6 +106,8 @@ def test_dsa_owned_backend_keeps_provider_trace_roundtrip() -> None:
         result = _executor(backend).chat("question", "session")
 
     assert result.backend == "litellm"
+    assert result.user_message_id == 11
+    assert result.assistant_message_id == 12
     assert prepare.call_args.kwargs["include_provider_trace"] is True
     assert prepare.call_args.kwargs["strict_initial_stock_scope"] is False
     persist_trace.assert_called_once()
@@ -130,6 +134,8 @@ def test_cancelled_codex_turn_is_not_persisted_as_analysis_failure() -> None:
         result = _executor(backend).chat("question", "session", cancel_event=threading.Event())
 
     assert result.error_code == "cancelled"
+    assert result.user_message_id == 1
+    assert result.assistant_message_id == 2
     assert add_message.call_args_list[-1].args == (
         "session",
         "assistant",
@@ -155,6 +161,8 @@ def test_cancelled_litellm_turn_is_not_persisted_as_analysis_failure() -> None:
         result = _executor(backend).chat("question", "session", cancel_event=threading.Event())
 
     assert result.error_code == "cancelled"
+    assert result.user_message_id == 1
+    assert result.assistant_message_id == 2
     add_message.assert_called_once_with("session", "assistant", "[已停止] 本次分析已由用户停止。")
 
 
@@ -226,6 +234,8 @@ def test_failed_litellm_turn_keeps_existing_analysis_failure_note() -> None:
         result = _executor(backend).chat("question", "session")
 
     assert result.error_code == "unknown_backend_error"
+    assert result.user_message_id == 1
+    assert result.assistant_message_id == 2
     assert add_message.call_args_list[-1].args == (
         "session",
         "assistant",

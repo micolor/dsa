@@ -134,6 +134,7 @@ def test_chat_session_messages_api_does_not_expose_provider_trace(tmp_path: Path
     ]
     assert response.json()["session_state"] == {
         "selected_skill_ids": ["technical"],
+        "active_stock": None,
     }
     assert "SECRET_REASONING" not in response.text
     assert "SECRET_TOOL_RESULT" not in response.text
@@ -348,6 +349,7 @@ def test_chat_session_messages_returns_null_when_state_is_missing(tmp_path: Path
     assert response.status_code == 200
     assert response.json()["session_state"] == {
         "selected_skill_ids": None,
+        "active_stock": None,
     }
 
 
@@ -458,8 +460,54 @@ def test_stream_prepares_and_persists_before_accepted_then_starts_backend() -> N
         "backend": "codex_app_server",
         "request_id": "accepted-request",
         "session_id": "accepted-session",
+        "user_message_id": None,
     }
     executor.execute_turn.assert_not_called()
+
+
+def test_stream_routed_turn_accepted_carries_inner_user_message_id() -> None:
+    from src.agent.routed_chat_executor import RoutedChatTurn
+
+    executor = _executor(_result(backend="litellm"))
+    executor.prepare_turn.return_value = RoutedChatTurn(
+        delegate=object(),
+        inner=SimpleNamespace(user_message_id=77),
+    )
+
+    with patch("api.v1.endpoints.agent.asyncio.to_thread", side_effect=_immediate_to_thread), \
+         patch("api.v1.endpoints.agent.get_config", return_value=_litellm_config()), \
+         patch("api.v1.endpoints.agent._build_executor", return_value=executor):
+        events = asyncio.run(
+            _collect_stream_events(
+                agent_endpoint.ChatRequest(
+                    message="分析 600519",
+                    session_id="routed-session",
+                    request_id="routed-request",
+                )
+            )
+        )
+
+    assert [event["type"] for event in events] == ["accepted", "done"]
+    assert events[0]["user_message_id"] == 77
+    assert events[1]["user_message_id"] == 77
+
+
+def test_schedule_context_prewarm_falls_back_to_llm_adapter_attribute() -> None:
+    adapter = object()
+    config = SimpleNamespace(agent_context_compression_enabled=True)
+    executor = SimpleNamespace(llm_adapter=adapter)
+
+    with patch(
+        "src.agent.chat_context.schedule_agent_chat_context_prewarm"
+    ) as schedule:
+        agent_endpoint._schedule_context_prewarm(
+            executor, config, "prewarm-session", True
+        )
+        agent_endpoint._schedule_context_prewarm(
+            executor, config, "failed-session", False
+        )
+
+    schedule.assert_called_once_with("prewarm-session", adapter, config)
 
 
 def test_stream_forwards_normalized_skill_selection_to_prepare_turn() -> None:
@@ -1009,3 +1057,351 @@ def test_codex_stream_keeps_no_api_side_deadline() -> None:
 
     assert [event["type"] for event in events] == ["accepted", "done"]
     assert observed == []
+
+
+def _fake_skill_manager(*skills):
+    manager = MagicMock()
+    manager.list_skills.return_value = [
+        SimpleNamespace(name=skill_id, display_name=display_name)
+        for skill_id, display_name in skills
+    ]
+    return manager
+
+
+def test_chat_session_patch_rename_pin_and_clear(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'patch.db'}")
+    db.save_conversation_message("patch-session", "user", "hello")
+
+    with patch("api.middlewares.auth.is_auth_enabled", return_value=False):
+        client = TestClient(create_app(static_dir=tmp_path / "static"))
+        renamed = client.patch(
+            "/api/v1/agent/chat/sessions/patch-session",
+            json={"title": "  我的标题  "},
+        )
+        assert renamed.status_code == 200
+        assert renamed.json() == {
+            "session_id": "patch-session",
+            "custom_title": "我的标题",
+            "pinned": False,
+        }
+
+        pinned = client.patch(
+            "/api/v1/agent/chat/sessions/patch-session",
+            json={"pinned": True},
+        )
+        assert pinned.status_code == 200
+        assert pinned.json() == {
+            "session_id": "patch-session",
+            "custom_title": "我的标题",
+            "pinned": True,
+        }
+
+        cleared = client.patch(
+            "/api/v1/agent/chat/sessions/patch-session",
+            json={"title": "   "},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json() == {
+            "session_id": "patch-session",
+            "custom_title": None,
+            "pinned": True,
+        }
+
+        renamed_again = client.patch(
+            "/api/v1/agent/chat/sessions/patch-session",
+            json={"title": "another"},
+        )
+        assert renamed_again.json()["custom_title"] == "another"
+        cleared_null = client.patch(
+            "/api/v1/agent/chat/sessions/patch-session",
+            json={"title": None},
+        )
+        assert cleared_null.json() == {
+            "session_id": "patch-session",
+            "custom_title": None,
+            "pinned": True,
+        }
+
+        too_long = client.patch(
+            "/api/v1/agent/chat/sessions/patch-session",
+            json={"title": "x" * 121},
+        )
+        assert too_long.status_code == 422
+
+
+def test_chat_sessions_list_supports_search_and_pin_fields(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'sessions.db'}")
+    db.save_conversation_message("plain-session", "user", "plain question")
+    db.save_conversation_message("pinned-session", "user", "pinned question")
+    db.update_conversation_session_title("pinned-session", "Special Report")
+    db.set_conversation_session_pinned("pinned-session", True)
+
+    with patch("api.middlewares.auth.is_auth_enabled", return_value=False):
+        client = TestClient(create_app(static_dir=tmp_path / "static"))
+        all_response = client.get("/api/v1/agent/chat/sessions")
+        assert all_response.status_code == 200
+        sessions = all_response.json()["sessions"]
+        assert [item["session_id"] for item in sessions] == [
+            "pinned-session",
+            "plain-session",
+        ]
+        assert sessions[0]["pinned"] is True
+        assert sessions[0]["custom_title"] == "Special Report"
+        assert sessions[0]["title"] == "Special Report"
+        assert sessions[1]["pinned"] is False
+        assert sessions[1]["custom_title"] is None
+        assert sessions[1]["title"] == "plain question"
+        assert set(sessions[0]) >= {
+            "session_id",
+            "title",
+            "message_count",
+            "created_at",
+            "last_active",
+            "pinned",
+            "custom_title",
+        }
+
+        searched = client.get(
+            "/api/v1/agent/chat/sessions",
+            params={"q": "special"},
+        )
+        assert searched.status_code == 200
+        assert [item["session_id"] for item in searched.json()["sessions"]] == [
+            "pinned-session",
+        ]
+
+        by_id = client.get(
+            "/api/v1/agent/chat/sessions",
+            params={"q": "PLAIN"},
+        )
+        assert [item["session_id"] for item in by_id.json()["sessions"]] == [
+            "plain-session",
+        ]
+
+
+def test_chat_session_detail_restores_message_metadata_and_active_stock(
+    tmp_path: Path,
+) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'detail.db'}")
+    session_id = "detail-session"
+    user_id = db.save_conversation_user_turn(session_id, "question", ["technical"])
+    assistant_id = db.save_conversation_message(session_id, "assistant", "answer")
+    db.save_conversation_message_metadata(
+        session_id,
+        user_id,
+        {"skills": ["technical"], "skill_names": ["技术分析"]},
+    )
+    db.save_conversation_message_metadata(
+        session_id,
+        assistant_id,
+        {
+            "skills": ["technical"],
+            "skill_names": ["技术分析"],
+            "backend": "litellm",
+            "model": "deepseek/deepseek-chat",
+            "provider": "deepseek",
+            "total_steps": 2,
+            "total_tokens": 30,
+            "thinking_steps": [{"type": "thinking", "message": "先看行情"}],
+            "action_proposals": [{"type": "action_proposal", "proposal_id": "p1"}],
+            "action_executions": [{"type": "action_executed", "proposal_id": "p1"}],
+            "action_tasks": [{"type": "action_task", "task_id": "t1"}],
+        },
+    )
+    db.set_conversation_session_active_stock(session_id, "600519", "贵州茅台")
+
+    with patch("api.middlewares.auth.is_auth_enabled", return_value=False):
+        response = TestClient(create_app(static_dir=tmp_path / "static")).get(
+            f"/api/v1/agent/chat/sessions/{session_id}"
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["messages"][0]["metadata"] == {
+        "skills": ["technical"],
+        "skill_names": ["技术分析"],
+    }
+    assert payload["messages"][1]["metadata"]["action_proposals"] == [
+        {"type": "action_proposal", "proposal_id": "p1"}
+    ]
+    assert payload["messages"][1]["metadata"]["total_tokens"] == 30
+    assert payload["session_state"] == {
+        "selected_skill_ids": ["technical"],
+        "active_stock": {"stock_code": "600519", "stock_name": "贵州茅台"},
+    }
+
+
+def test_stream_emits_message_ids_and_persists_rich_metadata(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'stream-meta.db'}")
+    session_id = "stream-meta-session"
+    user_id = db.save_conversation_message(session_id, "user", "分析 600519")
+    assistant_id = db.save_conversation_message(session_id, "assistant", "结论")
+    executor = MagicMock()
+    executor.prepare_turn.return_value = SimpleNamespace(user_message_id=user_id)
+    result = SimpleNamespace(
+        success=True,
+        content="结论",
+        error=None,
+        total_steps=2,
+        total_tokens=123,
+        backend="litellm",
+        error_code=None,
+        model="deepseek/deepseek-chat",
+        provider="deepseek",
+        user_message_id=user_id,
+        assistant_message_id=assistant_id,
+    )
+
+    def _execute(turn, *, progress_callback=None, cancel_event=None):
+        progress_callback({"type": "thinking", "message": "先看行情"})
+        progress_callback(
+            {"type": "tool_start", "tool": "get_realtime_quote", "status": "running"}
+        )
+        progress_callback(
+            {"type": "tool_done", "tool": "get_realtime_quote", "status": "done"}
+        )
+        progress_callback({"type": "content_delta", "delta": "结论"})
+        progress_callback(
+            {"type": "action_proposal", "proposal_id": "p1", "kind": "alert"}
+        )
+        progress_callback(
+            {"type": "action_executed", "proposal_id": "p1", "status": "ok"}
+        )
+        progress_callback({"type": "action_task", "task_id": "t1", "status": "done"})
+        return result
+
+    executor.execute_turn.side_effect = _execute
+    config = _litellm_config()
+
+    async def exercise() -> list[dict]:
+        with patch(
+            "api.v1.endpoints.agent.asyncio.to_thread",
+            side_effect=_immediate_to_thread,
+        ), patch("api.v1.endpoints.agent.get_config", return_value=config), patch(
+            "api.v1.endpoints.agent._build_executor", return_value=executor
+        ), patch(
+            "src.agent.factory.get_skill_manager",
+            return_value=_fake_skill_manager(("risk", "风险分析")),
+        ):
+            response = await agent_endpoint.agent_chat_stream(
+                agent_endpoint.ChatRequest(
+                    message="分析 600519",
+                    session_id=session_id,
+                    request_id="stream-meta-request",
+                    skills=["risk"],
+                    context={"stock_code": "600519", "stock_name": "贵州茅台"},
+                ),
+                session_service=AgentChatSessionService(db),
+            )
+            return [
+                json.loads(chunk.removeprefix("data: ").strip())
+                async for chunk in response.body_iterator
+            ]
+
+    events = asyncio.run(exercise())
+
+    accepted = next(event for event in events if event["type"] == "accepted")
+    done = next(event for event in events if event["type"] == "done")
+    assert accepted["user_message_id"] == user_id
+    assert done["user_message_id"] == user_id
+    assert done["assistant_message_id"] == assistant_id
+    assert done["model"] == "deepseek/deepseek-chat"
+    assert done["provider"] == "deepseek"
+    assert done["total_steps"] == 2
+    assert done["total_tokens"] == 123
+    assert done["backend"] == "litellm"
+    assert done["error_code"] is None
+    assert done["success"] is True
+    assert done["content"] == "结论"
+    assert done["error"] is None
+    tool_start = next(event for event in events if event["type"] == "tool_start")
+    assert tool_start["display_name"] == "获取实时行情"
+
+    metadata = db.get_conversation_message_metadata_map(session_id)
+    assert metadata[user_id] == {
+        "skills": ["risk"],
+        "skill_names": ["风险分析"],
+    }
+    assistant_meta = metadata[assistant_id]
+    assert assistant_meta["skills"] == ["risk"]
+    assert assistant_meta["skill_names"] == ["风险分析"]
+    assert assistant_meta["backend"] == "litellm"
+    assert assistant_meta["model"] == "deepseek/deepseek-chat"
+    assert assistant_meta["provider"] == "deepseek"
+    assert assistant_meta["total_steps"] == 2
+    assert assistant_meta["total_tokens"] == 123
+    assert [step["type"] for step in assistant_meta["thinking_steps"]] == [
+        "thinking",
+        "tool_start",
+        "tool_done",
+    ]
+    assert assistant_meta["thinking_steps"][1]["display_name"] == "获取实时行情"
+    assert assistant_meta["action_proposals"] == [
+        {"type": "action_proposal", "proposal_id": "p1", "kind": "alert"}
+    ]
+    assert assistant_meta["action_executions"] == [
+        {"type": "action_executed", "proposal_id": "p1", "status": "ok"}
+    ]
+    assert assistant_meta["action_tasks"] == [
+        {"type": "action_task", "task_id": "t1", "status": "done"}
+    ]
+    assert db.get_conversation_session_meta(session_id)["active_stock_code"] == "600519"
+    assert db.get_conversation_session_meta(session_id)["active_stock_name"] == "贵州茅台"
+
+    restored = db.get_conversation_messages(session_id)
+    assert restored[0]["metadata"]["skill_names"] == ["风险分析"]
+    assert restored[1]["metadata"]["action_tasks"][0]["task_id"] == "t1"
+
+
+def test_sync_chat_persists_basic_metadata_and_active_stock(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'sync-meta.db'}")
+    session_id = "sync-meta-session"
+    user_id = db.save_conversation_message(session_id, "user", "question")
+    assistant_id = db.save_conversation_message(session_id, "assistant", "answer")
+    executor = MagicMock()
+    executor.chat.return_value = SimpleNamespace(
+        success=True,
+        content="answer",
+        error=None,
+        total_steps=3,
+        total_tokens=45,
+        backend="litellm",
+        model="deepseek/deepseek-chat",
+        provider="deepseek",
+        user_message_id=user_id,
+        assistant_message_id=assistant_id,
+    )
+    config = _litellm_config()
+
+    with patch("api.middlewares.auth.is_auth_enabled", return_value=False), \
+         patch("api.v1.endpoints.agent.get_config", return_value=config), \
+         patch("api.v1.endpoints.agent._build_executor", return_value=executor), \
+         patch(
+             "src.agent.factory.get_skill_manager",
+             return_value=_fake_skill_manager(("risk", "风险分析")),
+         ):
+        response = TestClient(create_app(static_dir=tmp_path / "static")).post(
+            "/api/v1/agent/chat",
+            json={
+                "message": "question",
+                "session_id": session_id,
+                "skills": ["risk"],
+                "context": {"stock_code": "600519", "stock_name": "贵州茅台"},
+            },
+        )
+
+    assert response.status_code == 200
+    metadata = db.get_conversation_message_metadata_map(session_id)
+    assert metadata[user_id] == {"skills": ["risk"], "skill_names": ["风险分析"]}
+    assert metadata[assistant_id] == {
+        "skills": ["risk"],
+        "skill_names": ["风险分析"],
+        "backend": "litellm",
+        "model": "deepseek/deepseek-chat",
+        "provider": "deepseek",
+        "total_steps": 3,
+        "total_tokens": 45,
+    }
+    session_meta = db.get_conversation_session_meta(session_id)
+    assert session_meta["active_stock_code"] == "600519"
+    assert session_meta["active_stock_name"] == "贵州茅台"

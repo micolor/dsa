@@ -128,13 +128,23 @@ def test_site_tool_set_keeps_core_stock_reads_for_mixed_queries() -> None:
         assert required in names
 
 
-def test_technical_and_compare_do_not_expose_news_or_site_tools() -> None:
-    for mode in ("technical", "compare"):
-        names = allowed_tool_names_for_intent(mode, "600519 支撑位")
-        assert names is not None
-        assert "search_stock_news" not in names
-        assert "get_history_view" not in names
-        assert "get_daily_history" in names
+def test_technical_prunes_news_and_compare_adds_news_backtest_without_site_tools() -> None:
+    technical = allowed_tool_names_for_intent("technical", "600519 支撑位")
+    assert technical is not None
+    assert "search_stock_news" not in technical
+    assert "get_history_view" not in technical
+    assert "get_daily_history" in technical
+
+    compare = allowed_tool_names_for_intent("compare", "600519 和 300750 对比")
+    assert compare is not None
+    for required in (
+        "get_daily_history",
+        "search_stock_news",
+        "search_comprehensive_intel",
+        "get_stock_backtest_summary",
+    ):
+        assert required in compare
+    assert "get_history_view" not in compare
 
 
 @pytest.mark.parametrize(

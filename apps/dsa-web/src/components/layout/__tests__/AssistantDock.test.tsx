@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AssistantDock } from '../AssistantDock';
@@ -110,5 +110,38 @@ describe('AssistantDock', () => {
     await waitFor(() => {
       expect(screen.queryByRole('button', { name: '打开站内助手' })).not.toBeInTheDocument();
     });
+  });
+
+  it('exposes modal dialog semantics, traps Tab focus, and restores focus to the launcher', async () => {
+    renderAt('/portfolio');
+
+    const launcher = screen.getByRole('button', { name: '打开站内助手' });
+    launcher.focus();
+    fireEvent.click(launcher);
+
+    const dialog = await screen.findByRole('dialog', { name: '站内助手' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    const buttons = screen.getAllByRole('button', { name: '收起站内助手' });
+    const launcherButton = buttons.find((button) => button.getAttribute('aria-expanded') === 'true');
+    expect(launcherButton).toBeTruthy();
+    // 面板内可聚焦元素：整页打开、关闭（以及可能的其它按钮）；Tab 在首尾之间循环。
+    const focusableButtons = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+    const first = focusableButtons[0];
+    const last = focusableButtons[focusableButtons.length - 1];
+    last.focus();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(first).toHaveFocus();
+
+    first.focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '收起站内助手' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('chat-page-stub')).not.toBeInTheDocument();
+    });
+    expect(launcher).toHaveFocus();
   });
 });

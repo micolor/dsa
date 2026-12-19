@@ -40,12 +40,14 @@ function accepted(
   requestId: string,
   sessionId = 'session-test',
   backend: 'litellm' | 'codex_app_server' = 'litellm',
+  userMessageId?: number | string,
 ) {
   return `data: ${JSON.stringify({
     type: 'accepted',
     backend,
     request_id: requestId,
     session_id: sessionId,
+    ...(userMessageId !== undefined ? { user_message_id: userMessageId } : {}),
   })}`;
 }
 
@@ -68,7 +70,9 @@ beforeEach(() => {
     progressSteps: [],
     sessionId: 'session-test',
     sessions: [],
+    sessionsQuery: '',
     sessionsLoading: false,
+    sessionStockContexts: {},
     sessionSeenAt: {},
     chatError: null,
     currentRoute: '/chat',
@@ -84,6 +88,7 @@ beforeEach(() => {
   });
   vi.clearAllMocks();
   // mockClear 不会清掉 mockResolvedValue，给每个用例一个空历史基线。
+  vi.mocked(agentApi.getChatSessions).mockResolvedValue([]);
   vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue({
     session_id: 'session-test',
     messages: [],
@@ -960,7 +965,7 @@ describe('agentChatStore.switchSession', () => {
     expect(state.abortController).toBeNull();
     expect(state.chatError).toBeNull();
     expect(state.messages).toEqual([
-      { id: 'msg-2', role: 'assistant', content: '历史回复' },
+      { id: 'msg-2', role: 'assistant', content: '历史回复', restored: true },
     ]);
     expect(state.selectedSkillIds).toEqual(['risk']);
     expect(state.sessionStreams['session-test']?.abortController).toBe(ac);
@@ -1167,7 +1172,7 @@ describe('agentChatStore.switchSession', () => {
     const state = useAgentChatStore.getState();
     expect(state.sessionId).toBe('session-b');
     expect(state.messages).toEqual([
-      { id: 'msg-b', role: 'assistant', content: 'B 回复' },
+      { id: 'msg-b', role: 'assistant', content: 'B 回复', restored: true },
     ]);
     expect(state.selectedSkillIds).toEqual(['risk']);
   });
@@ -1233,5 +1238,446 @@ describe('agentChatStore session Skill state', () => {
     useAgentChatStore.getState().startNewChat();
 
     expect(useAgentChatStore.getState().selectedSkillIds).toBeNull();
+  });
+});
+
+describe('agentChatStore restored rich session messages', () => {
+  it('restores rich metadata and action cards from session history', async () => {
+    localStorage.setItem('dsa_chat_session_id', 'rich-session');
+    useAgentChatStore.setState({ hasInitialLoad: false });
+    vi.mocked(agentApi.getChatSessions).mockResolvedValue([
+      {
+        session_id: 'rich-session',
+        title: 'rich',
+        message_count: 2,
+        created_at: null,
+        last_active: null,
+        pinned: true,
+        custom_title: '自定义标题',
+      },
+    ]);
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue({
+      session_id: 'rich-session',
+      messages: [
+        {
+          id: 'm1',
+          role: 'user',
+          content: '分析 600519',
+          created_at: null,
+          metadata: {
+            skills: ['technical'],
+            skill_names: ['技术面'],
+            backend: 'litellm',
+            model: 'deepseek-chat',
+            provider: 'deepseek',
+            total_steps: 4,
+            total_tokens: 321,
+            thinking_steps: [
+              { type: 'thinking', step: 1, message: '分析中' },
+              null,
+              'invalid',
+            ],
+            action_proposals: [
+              {
+                type: 'action_proposal',
+                kind: 'alert_create',
+                summary: '创建告警',
+                proposal: { name: '600519 price above 1800' },
+              },
+              { type: 'action_proposal', kind: 'drop_table', summary: 'bad', proposal: {} },
+            ],
+            action_executions: [
+              {
+                type: 'action_executed',
+                kind: 'fx_refresh',
+                summary: '已刷新汇率',
+                result: { updated: 3 },
+                undo_hint: '再次刷新即可覆盖',
+              },
+              { type: 'action_executed', kind: 'unknown', summary: 'x', result: {}, undo_hint: 'y' },
+            ],
+            action_tasks: [
+              {
+                type: 'action_task',
+                kind: 'stock_analysis',
+                summary: '已提交分析',
+                task_id: 'abc',
+                status_endpoint: '/api/v1/analysis/status/abc',
+                poll_interval_ms: 2000,
+              },
+              { type: 'action_task', kind: 'stock_analysis', summary: 'missing endpoint', task_id: 'bad' },
+            ],
+          },
+        },
+        {
+          id: 'm2',
+          role: 'assistant',
+          content: '历史回复',
+          created_at: null,
+          metadata: null,
+        },
+      ],
+      session_state: {
+        selected_skill_ids: ['technical'],
+        active_stock: { stock_code: '600519', stock_name: '贵州茅台' },
+      },
+    });
+
+    await useAgentChatStore.getState().loadInitialSession();
+
+    const state = useAgentChatStore.getState();
+    expect(state.selectedSkillIds).toEqual(['technical']);
+    expect(state.sessionStockContexts['rich-session']).toEqual({
+      stock_code: '600519',
+      stock_name: '贵州茅台',
+    });
+    const message = state.messages[0];
+    expect(message).toMatchObject({
+      id: 'm1',
+      role: 'user',
+      content: '分析 600519',
+      skills: ['technical'],
+      skill: 'technical',
+      skillNames: ['技术面'],
+      skillName: '技术面',
+      backend: 'litellm',
+      model: 'deepseek-chat',
+      provider: 'deepseek',
+      totalSteps: 4,
+      totalTokens: 321,
+      restored: true,
+    });
+    expect(message.thinkingSteps).toEqual([
+      { type: 'thinking', step: 1, message: '分析中' },
+    ]);
+    expect(message.actionProposals).toEqual([
+      {
+        kind: 'alert_create',
+        summary: '创建告警',
+        proposal: { name: '600519 price above 1800' },
+      },
+    ]);
+    expect(message.actionExecutions).toEqual([
+      {
+        kind: 'fx_refresh',
+        summary: '已刷新汇率',
+        result: { updated: 3 },
+        undoHint: '再次刷新即可覆盖',
+      },
+    ]);
+    expect(message.actionTasks).toEqual([
+      {
+        kind: 'stock_analysis',
+        summary: '已提交分析',
+        taskId: 'abc',
+        statusEndpoint: '/api/v1/analysis/status/abc',
+        pollIntervalMs: 2000,
+      },
+    ]);
+    expect(state.messages[1]).toEqual({
+      id: 'm2',
+      role: 'assistant',
+      content: '历史回复',
+      restored: true,
+    });
+  });
+
+  it('restores active_stock when switching sessions', async () => {
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue({
+      session_id: 'session-2',
+      messages: [
+        { id: 'm2', role: 'assistant', content: '历史回复', created_at: null },
+      ],
+      session_state: {
+        selected_skill_ids: null,
+        active_stock: { stock_code: '000001' },
+      },
+    });
+
+    await useAgentChatStore.getState().switchSession('session-2');
+
+    const state = useAgentChatStore.getState();
+    expect(state.sessionStockContexts['session-2']).toEqual({ stock_code: '000001' });
+    expect(state.messages).toEqual([
+      { id: 'm2', role: 'assistant', content: '历史回复', restored: true },
+    ]);
+  });
+
+  it('does not clobber an existing stock context when legacy detail omits active_stock', async () => {
+    useAgentChatStore.setState({
+      sessionStockContexts: {
+        'session-2': { stock_code: '600519', stock_name: '贵州茅台' },
+      },
+    });
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue({
+      session_id: 'session-2',
+      messages: [
+        { id: 'm2', role: 'assistant', content: '历史回复', created_at: null },
+      ],
+      session_state: { selected_skill_ids: [] },
+    });
+
+    await useAgentChatStore.getState().switchSession('session-2');
+
+    expect(useAgentChatStore.getState().sessionStockContexts['session-2']).toEqual({
+      stock_code: '600519',
+      stock_name: '贵州茅台',
+    });
+  });
+});
+
+describe('agentChatStore stream message ids and runtime metadata', () => {
+  it('applies accepted user_message_id and done assistant_message_id and runtime fields', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-ids', 'session-test', 'litellm', 101),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: '最终分析结果',
+          backend: 'litellm',
+          assistant_message_id: 102,
+          model: 'deepseek-chat',
+          provider: 'deepseek',
+          total_steps: 3,
+          total_tokens: 456,
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '分析茅台',
+      session_id: 'session-test',
+      request_id: 'request-ids',
+    });
+
+    const state = useAgentChatStore.getState();
+    expect(state.messages).toHaveLength(2);
+    expect(state.messages[0]).toMatchObject({
+      id: '101',
+      role: 'user',
+      content: '分析茅台',
+      backend: 'litellm',
+    });
+    expect(state.messages[1]).toMatchObject({
+      id: '102',
+      role: 'assistant',
+      content: '最终分析结果',
+      model: 'deepseek-chat',
+      provider: 'deepseek',
+      totalSteps: 3,
+      totalTokens: 456,
+    });
+  });
+
+  it('applies ids and runtime fields when converging a streamed placeholder', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-placeholder-ids', 'session-test', 'litellm', '201'),
+        'data: {"type":"content_delta","delta":"先导"}',
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: '流式收敛结果',
+          backend: 'litellm',
+          assistant_message_id: '202',
+          model: 'deepseek-chat',
+          provider: 'deepseek',
+          total_steps: 5,
+          total_tokens: 789,
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '分析茅台',
+      session_id: 'session-test',
+      request_id: 'request-placeholder-ids',
+    });
+
+    const state = useAgentChatStore.getState();
+    expect(state.messages).toHaveLength(2);
+    expect(state.messages[0].id).toBe('201');
+    expect(state.messages[1]).toMatchObject({
+      id: '202',
+      role: 'assistant',
+      content: '流式收敛结果',
+      model: 'deepseek-chat',
+      provider: 'deepseek',
+      totalSteps: 5,
+      totalTokens: 789,
+    });
+  });
+
+  it('falls back to done.user_message_id when accepted omits it', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-done-user-id', 'session-test'),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: 'ok',
+          backend: 'litellm',
+          user_message_id: 301,
+          assistant_message_id: 302,
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '问股',
+      session_id: 'session-test',
+      request_id: 'request-done-user-id',
+    });
+
+    const state = useAgentChatStore.getState();
+    expect(state.messages.map((message) => message.id)).toEqual(['301', '302']);
+  });
+
+  it('keeps a generated id when the assistant id duplicates an existing message', async () => {
+    useAgentChatStore.setState({
+      messages: [{ id: 'dup-id', role: 'assistant', content: '旧回复', restored: true }],
+    });
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-duplicate-id', 'session-test', 'litellm', 401),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: '新回复',
+          backend: 'litellm',
+          assistant_message_id: 'dup-id',
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '问股',
+      session_id: 'session-test',
+      request_id: 'request-duplicate-id',
+    });
+
+    const state = useAgentChatStore.getState();
+    const assistant = state.messages.at(-1);
+    expect(state.messages[0].id).toBe('dup-id');
+    expect(assistant?.content).toBe('新回复');
+    expect(assistant?.id).not.toBe('dup-id');
+    expect(assistant?.id).toBeTruthy();
+  });
+});
+
+describe('agentChatStore session search and stock context', () => {
+  it('passes a trimmed query to getChatSessions and reuses it on loadSessions', async () => {
+    const getChatSessions = vi.mocked(agentApi.getChatSessions);
+    getChatSessions.mockResolvedValue([]);
+
+    await useAgentChatStore.getState().setSessionsQuery('  茅台  ');
+    expect(useAgentChatStore.getState().sessionsQuery).toBe('茅台');
+    expect(getChatSessions).toHaveBeenLastCalledWith(50, '茅台');
+
+    getChatSessions.mockClear();
+    await useAgentChatStore.getState().loadSessions();
+    expect(getChatSessions).toHaveBeenCalledWith(50, '茅台');
+
+    getChatSessions.mockClear();
+    await useAgentChatStore.getState().loadSessions('  AAPL ');
+    expect(useAgentChatStore.getState().sessionsQuery).toBe('AAPL');
+    expect(getChatSessions).toHaveBeenCalledWith(50, 'AAPL');
+  });
+
+  it('omits q when the query is cleared', async () => {
+    const getChatSessions = vi.mocked(agentApi.getChatSessions);
+    getChatSessions.mockResolvedValue([]);
+
+    await useAgentChatStore.getState().setSessionsQuery('茅台');
+    getChatSessions.mockClear();
+    await useAgentChatStore.getState().setSessionsQuery('   ');
+
+    expect(useAgentChatStore.getState().sessionsQuery).toBe('');
+    expect(getChatSessions).toHaveBeenCalledWith(50, undefined);
+  });
+
+  it('adds and removes session stock contexts', () => {
+    const store = useAgentChatStore.getState();
+    store.setSessionStockContext('session-a', { stock_code: '600519', stock_name: '贵州茅台' });
+    store.setSessionStockContext('session-b', { stock_code: '000001' });
+
+    expect(useAgentChatStore.getState().sessionStockContexts).toEqual({
+      'session-a': { stock_code: '600519', stock_name: '贵州茅台' },
+      'session-b': { stock_code: '000001' },
+    });
+
+    store.setSessionStockContext('session-a', null);
+
+    expect(useAgentChatStore.getState().sessionStockContexts).toEqual({
+      'session-b': { stock_code: '000001' },
+    });
+  });
+
+  it('records stock context from the stream payload', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-stock-context', 'session-test'),
+        'data: {"type":"done","success":true,"content":"ok"}',
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '分析茅台',
+      session_id: 'session-test',
+      request_id: 'request-stock-context',
+      context: { stock_code: '600519', stock_name: '贵州茅台' },
+    });
+
+    expect(useAgentChatStore.getState().sessionStockContexts['session-test']).toEqual({
+      stock_code: '600519',
+      stock_name: '贵州茅台',
+    });
+  });
+
+  it('ignores stale session search responses that arrive out of order', async () => {
+    const getChatSessions = vi.mocked(agentApi.getChatSessions);
+    const first = createDeferred<Awaited<ReturnType<typeof agentApi.getChatSessions>>>();
+    const second = createDeferred<Awaited<ReturnType<typeof agentApi.getChatSessions>>>();
+    getChatSessions.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+
+    const firstCall = useAgentChatStore.getState().setSessionsQuery('茅');
+    const secondCall = useAgentChatStore.getState().setSessionsQuery('茅台');
+    second.resolve([
+      {
+        session_id: 'new-result',
+        title: '茅台分析',
+        message_count: 2,
+        created_at: null,
+        last_active: null,
+      },
+    ]);
+    await secondCall;
+    first.resolve([
+      {
+        session_id: 'stale-result',
+        title: '旧结果',
+        message_count: 1,
+        created_at: null,
+        last_active: null,
+      },
+    ]);
+    await firstCall;
+
+    expect(useAgentChatStore.getState().sessions.map((item) => item.session_id)).toEqual(['new-result']);
+    expect(useAgentChatStore.getState().sessionsLoading).toBe(false);
+  });
+
+  it('does not record stock context when the stream fails before accepted', async () => {
+    vi.mocked(agentApi.chatStream).mockRejectedValue(new Error('network down'));
+
+    await useAgentChatStore.getState().startStream({
+      message: '分析茅台',
+      session_id: 'session-preaccept',
+      request_id: 'request-preaccept',
+      context: { stock_code: '600519', stock_name: '贵州茅台' },
+    });
+
+    expect(useAgentChatStore.getState().sessionStockContexts['session-preaccept']).toBeUndefined();
   });
 });

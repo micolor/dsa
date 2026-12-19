@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from src.agent.routed_chat_executor import RoutedAgentChatExecutor
+from src.agent.routed_chat_executor import RoutedAgentChatExecutor, RoutedChatTurn
 
 
 class _FakeDelegate:
@@ -110,3 +110,31 @@ def test_timeout_budget_is_exposed_to_the_stream_endpoint() -> None:
     executor, _, _, _ = _build({"agent_orchestrator_timeout_s": 120})
 
     assert executor.timeout_seconds == 120
+
+
+
+def test_routed_turn_exposes_inner_user_message_id() -> None:
+    turn = RoutedChatTurn(
+        delegate=object(),
+        inner=SimpleNamespace(user_message_id=42),
+    )
+
+    assert turn.user_message_id == 42
+
+
+def test_context_adapter_falls_back_to_orchestrator_llm_adapter() -> None:
+    adapter = object()
+    single = _FakeDelegate("single")
+    multi = _FakeDelegate("multi")
+    multi.llm_adapter = adapter
+    executor = RoutedAgentChatExecutor(
+        single_executor=single,
+        multi_executor=multi,
+        config=SimpleNamespace(
+            agent_arch="multi",
+            agent_chat_intent_routing_enabled=True,
+            agent_orchestrator_timeout_s=600,
+        ),
+    )
+
+    assert executor.context_llm_adapter is adapter

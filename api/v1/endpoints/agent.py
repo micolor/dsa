@@ -338,6 +338,163 @@ async def get_skills():
     return _build_skills_response(get_config())
 
 
+_THINKING_STEPS_LIMIT = 200
+_NON_THINKING_EVENT_TYPES = frozenset({
+    "accepted",
+    "content_delta",
+    "done",
+    "error",
+    "action_proposal",
+    "action_executed",
+    "action_task",
+})
+
+
+def _coerce_positive_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _coerce_non_negative_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _resolve_skill_display_names(config, skills: Optional[List[str]]) -> List[str]:
+    skill_ids = [str(item).strip() for item in (skills or []) if str(item).strip()]
+    if not skill_ids:
+        return []
+    from src.agent.factory import get_skill_manager
+
+    try:
+        skill_manager = get_skill_manager(config)
+        display_by_id = {}
+        for skill in skill_manager.list_skills():
+            skill_id = str(getattr(skill, "name", "") or "").strip()
+            if not skill_id:
+                continue
+            display_by_id[skill_id] = str(
+                getattr(skill, "display_name", "") or skill_id
+            ).strip() or skill_id
+    except Exception as exc:
+        logger.warning("Agent chat skill display name lookup failed: %s", exc)
+        display_by_id = {}
+    return [display_by_id.get(skill_id, skill_id) for skill_id in skill_ids]
+
+
+def _build_turn_metadata(
+    config,
+    skills: Optional[List[str]],
+    result: Any,
+    *,
+    backend_id: str,
+    events: Optional[List[dict]] = None,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Build persisted snake_case metadata for the user and assistant messages."""
+    skill_ids = [str(item) for item in (skills or [])]
+    skill_names = _resolve_skill_display_names(config, skill_ids)
+    user_metadata: Dict[str, Any] = {
+        "skills": skill_ids,
+        "skill_names": skill_names,
+    }
+    assistant_metadata: Dict[str, Any] = {
+        "skills": skill_ids,
+        "skill_names": skill_names,
+    }
+
+    backend = str(getattr(result, "backend", "") or backend_id or "").strip()
+    if backend:
+        assistant_metadata["backend"] = backend
+    model = str(getattr(result, "model", "") or "").strip()
+    if model:
+        assistant_metadata["model"] = model
+    provider = str(getattr(result, "provider", "") or "").strip()
+    if provider:
+        assistant_metadata["provider"] = provider
+    total_steps = _coerce_non_negative_int(getattr(result, "total_steps", None))
+    if total_steps:
+        assistant_metadata["total_steps"] = total_steps
+    total_tokens = _coerce_non_negative_int(getattr(result, "total_tokens", None))
+    if total_tokens:
+        assistant_metadata["total_tokens"] = total_tokens
+
+    if events is not None:
+        raw_events = [event for event in events if isinstance(event, dict)]
+        assistant_metadata["thinking_steps"] = [
+            event for event in raw_events
+            if event.get("type") not in _NON_THINKING_EVENT_TYPES
+        ][-_THINKING_STEPS_LIMIT:]
+        assistant_metadata["action_proposals"] = [
+            event for event in raw_events if event.get("type") == "action_proposal"
+        ]
+        assistant_metadata["action_executions"] = [
+            event for event in raw_events if event.get("type") == "action_executed"
+        ]
+        assistant_metadata["action_tasks"] = [
+            event for event in raw_events if event.get("type") == "action_task"
+        ]
+
+    return user_metadata, assistant_metadata
+
+
+def _persist_turn_metadata(
+    session_service: AgentChatSessionService,
+    *,
+    session_id: str,
+    turn: Any,
+    result: Any,
+    config,
+    skills: Optional[List[str]],
+    backend_id: str,
+    context: Optional[Dict[str, Any]],
+    events: Optional[List[dict]] = None,
+) -> None:
+    """Best-effort persistence of active stock and per-message rich metadata."""
+    try:
+        if context is not None:
+            session_service.record_active_stock(session_id, context)
+
+        user_message_id = _coerce_positive_int(
+            getattr(result, "user_message_id", None)
+        ) or _coerce_positive_int(getattr(turn, "user_message_id", None))
+        assistant_message_id = _coerce_positive_int(
+            getattr(result, "assistant_message_id", None)
+        )
+        if not user_message_id and not assistant_message_id:
+            return
+
+        user_metadata, assistant_metadata = _build_turn_metadata(
+            config,
+            skills,
+            result,
+            backend_id=backend_id,
+            events=events,
+        )
+        if user_message_id:
+            session_service.save_message_metadata(
+                session_id, user_message_id, user_metadata
+            )
+        if assistant_message_id:
+            session_service.save_message_metadata(
+                session_id, assistant_message_id, assistant_metadata
+            )
+    except Exception as exc:
+        logger.warning(
+            "Agent chat metadata persistence failed for session %s: %s",
+            session_id,
+            exc,
+        )
+
+
 @router.get("/strategies", response_model=StrategiesResponse, include_in_schema=False)
 async def get_strategies():
     """Compatibility alias for legacy clients."""
@@ -396,6 +553,18 @@ async def agent_chat(
                                   context=ctx, selected_skill_ids=selected_skill_ids),
         )
 
+        _persist_turn_metadata(
+            session_service,
+            session_id=session_id,
+            turn=None,
+            result=result,
+            config=config,
+            skills=skills,
+            backend_id=backend_id,
+            context=ctx,
+        )
+        _schedule_context_prewarm(executor, config, session_id, bool(result.success))
+
         return ChatResponse(
             success=result.success,
             content=result.content,
@@ -417,12 +586,19 @@ class SessionItem(BaseModel):
     message_count: int
     created_at: Optional[str] = None
     last_active: Optional[str] = None
+    pinned: bool = False
+    custom_title: Optional[str] = None
 
 class SessionsResponse(BaseModel):
     sessions: List[SessionItem]
 
 class SessionStateResponse(BaseModel):
     selected_skill_ids: Optional[List[str]]
+    active_stock: Optional[Dict[str, str]] = None
+
+class SessionUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=120)
+    pinned: Optional[bool] = None
 
 class SessionMessagesResponse(BaseModel):
     session_id: str
@@ -434,6 +610,7 @@ class SessionMessagesResponse(BaseModel):
 async def list_chat_sessions(
     limit: int = 50,
     user_id: Optional[str] = None,
+    q: Optional[str] = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """获取聊天会话列表
@@ -445,9 +622,32 @@ async def list_chat_sessions(
             starts with this prefix are returned.  The value must
             include the platform prefix, e.g. ``telegram_12345``,
             ``feishu_ou_abc``.
+        q: Optional case-insensitive substring filter on title or session id.
     """
-    sessions = session_service.list_sessions(limit, user_id)
+    sessions = session_service.list_sessions(limit, user_id, query=q)
     return SessionsResponse(sessions=sessions)
+
+
+@router.patch("/chat/sessions/{session_id}")
+async def update_chat_session(
+    session_id: str,
+    request: SessionUpdateRequest,
+    session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
+):
+    """Update a session's custom title or pinned state."""
+    provided_fields = request.model_fields_set
+    meta = session_service.update_session(
+        session_id,
+        title_provided="title" in provided_fields,
+        title=request.title,
+        pinned_provided="pinned" in provided_fields,
+        pinned=request.pinned,
+    )
+    return {
+        "session_id": session_id,
+        "custom_title": meta.get("custom_title"),
+        "pinned": bool(meta.get("pinned")),
+    }
 
 
 @router.get("/chat/sessions/{session_id}", response_model=SessionMessagesResponse)
@@ -466,6 +666,7 @@ async def get_chat_session_messages(
         messages=detail.messages,
         session_state=SessionStateResponse(
             selected_skill_ids=detail.selected_skill_ids,
+            active_stock=detail.active_stock,
         ),
     )
 
@@ -507,6 +708,27 @@ async def send_chat_to_notification(request: SendChatRequest):
             "message": "未配置通知渠道，请先在设置中配置",
         }
     return {"success": True}
+
+
+def _schedule_context_prewarm(executor, config, session_id: str, success: bool) -> None:
+    """Warm context compression in the background after a successful turn."""
+    if not success:
+        return
+    adapter = getattr(executor, "context_llm_adapter", None)
+    if adapter is None:
+        adapter = getattr(executor, "llm_adapter", None)
+    if adapter is None:
+        return
+    try:
+        from src.agent.chat_context import schedule_agent_chat_context_prewarm
+
+        schedule_agent_chat_context_prewarm(session_id, adapter, config)
+    except Exception as exc:
+        logger.warning(
+            "Agent chat context prewarm scheduling failed for session %s: %s",
+            session_id,
+            exc,
+        )
 
 
 def _build_executor(config, skills: Optional[List[str]] = None):
@@ -723,6 +945,8 @@ async def agent_chat_stream(
             )
         _ACTIVE_AGENT_STREAMS[request_id] = cancel_event
 
+    collected_events: List[dict] = []
+
     def progress_callback(event: dict):
         if cancel_event.is_set():
             return
@@ -730,29 +954,63 @@ async def agent_chat_stream(
         if event.get("type") in ("tool_start", "tool_done"):
             tool = event.get("tool", "")
             event["display_name"] = TOOL_DISPLAY_NAMES.get(tool, tool)
+        if isinstance(event, dict):
+            collected_events.append(event)
         asyncio.run_coroutine_threadsafe(queue.put(event), loop)
 
     def run_sync(executor, turn):
+        try:
+            session_service.record_active_stock(session_id, stream_ctx)
+        except Exception as exc:
+            logger.warning(
+                "Agent chat active stock persistence failed for session %s: %s",
+                session_id,
+                exc,
+            )
         try:
             result = executor.execute_turn(
                 turn,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
             )
+            _persist_turn_metadata(
+                session_service,
+                session_id=session_id,
+                turn=turn,
+                result=result,
+                config=config,
+                skills=skills,
+                backend_id=backend_id,
+                context=None,
+                events=list(collected_events),
+            )
             event = {
                 "type": "done",
                 "success": result.success,
                 "content": result.content,
                 "error": result.error,
-                "total_steps": result.total_steps,
+                "total_steps": _coerce_non_negative_int(
+                    getattr(result, "total_steps", None)
+                ),
+                "total_tokens": _coerce_non_negative_int(
+                    getattr(result, "total_tokens", None)
+                ),
                 "session_id": session_id,
-            }
-            event.update({
+                "user_message_id": (
+                    _coerce_positive_int(getattr(result, "user_message_id", None))
+                    or _coerce_positive_int(getattr(turn, "user_message_id", None))
+                ),
+                "assistant_message_id": _coerce_positive_int(
+                    getattr(result, "assistant_message_id", None)
+                ),
+                "model": getattr(result, "model", "") or "",
+                "provider": getattr(result, "provider", "") or "",
                 "backend": getattr(result, "backend", "") or backend_id,
                 "error_code": getattr(result, "error_code", None),
                 "request_id": request_id,
-            })
+            }
             asyncio.run_coroutine_threadsafe(queue.put(event), loop)
+            _schedule_context_prewarm(executor, config, session_id, bool(result.success))
         except Exception as exc:
             logger.error("Agent stream error: %s", exc)
             event = {
@@ -796,6 +1054,9 @@ async def agent_chat_stream(
                 "backend": backend_id,
                 "request_id": request_id,
                 "session_id": session_id,
+                "user_message_id": _coerce_positive_int(
+                    getattr(turn, "user_message_id", None)
+                ),
             }
             yield "data: " + json.dumps(accepted_event, ensure_ascii=False) + "\n\n"
 

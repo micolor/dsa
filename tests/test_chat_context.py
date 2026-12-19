@@ -860,3 +860,133 @@ def test_generated_summary_validation_rejects_malformed_shapes() -> None:
 def test_token_estimator_falls_back_to_character_heuristic() -> None:
     with patch("src.agent.chat_context.get_effective_agent_primary_model", side_effect=RuntimeError("no model")):
         assert estimate_text_tokens("abcdefg", _config()) == math.ceil(7 / 3)
+
+
+def test_schedule_agent_chat_context_prewarm_runs_in_background_single_flight(tmp_path) -> None:
+    import threading
+    import time
+
+    from src.agent import chat_context
+
+    DatabaseManager.reset_instance()
+    Config.reset_instance()
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'chat-prewarm.db'}")
+    session_id = "chat-prewarm"
+    _add_messages(
+        db,
+        session_id,
+        [("user", "u1"), ("assistant", "a1"), ("user", "u2")],
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _call_text(*_args, **_kwargs):
+        started.set()
+        release.wait(2)
+        return SimpleNamespace(
+            content=_valid_summary(),
+            provider="openai",
+            model="openai/test-model",
+            usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        )
+
+    adapter = MagicMock()
+    adapter.call_text.side_effect = _call_text
+    config = _config(trigger=1, protected=1)
+
+    try:
+        with patch.object(chat_context, "estimate_messages_tokens", return_value=999999):
+            assert chat_context.schedule_agent_chat_context_prewarm(session_id, adapter, config) is True
+            assert started.wait(2)
+            # 同一会话已有预热在跑时不重复启动。
+            assert chat_context.schedule_agent_chat_context_prewarm(session_id, adapter, config) is False
+            release.set()
+            deadline = time.time() + 2
+            while time.time() < deadline and db.get_conversation_summary(session_id) is None:
+                time.sleep(0.01)
+        assert db.get_conversation_summary(session_id) is not None
+        assert adapter.call_text.call_count == 1
+    finally:
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with chat_context._PREWARM_INFLIGHT_LOCK:
+                if session_id not in chat_context._PREWARM_INFLIGHT:
+                    break
+            time.sleep(0.01)
+
+
+def test_schedule_agent_chat_context_prewarm_skips_disabled_config() -> None:
+    from src.agent import chat_context
+
+    _reset_db()
+    adapter = MagicMock()
+    assert chat_context.schedule_agent_chat_context_prewarm(
+        "chat-prewarm-disabled",
+        adapter,
+        _config(enabled=False, trigger=1),
+    ) is False
+    assert chat_context.schedule_agent_chat_context_prewarm(
+        "chat-prewarm-no-adapter",
+        None,
+        _config(enabled=True, trigger=1),
+    ) is False
+    adapter.call_text.assert_not_called()
+
+
+def test_prewarm_does_not_write_summary_after_session_deleted(tmp_path) -> None:
+    import threading
+    import time
+
+    from src.agent import chat_context
+
+    DatabaseManager.reset_instance()
+    Config.reset_instance()
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'chat-prewarm-delete.db'}")
+    session_id = "chat-prewarm-delete"
+    _add_messages(
+        db,
+        session_id,
+        [("user", "u1"), ("assistant", "a1"), ("user", "u2")],
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def _call_text(*_args, **_kwargs):
+        started.set()
+        release.wait(2)
+        return SimpleNamespace(
+            content=_valid_summary(),
+            provider="openai",
+            model="openai/test-model",
+            usage={},
+        )
+
+    adapter = MagicMock()
+    adapter.call_text.side_effect = _call_text
+    config = _config(trigger=1, protected=1)
+
+    try:
+        with patch.object(chat_context, "estimate_messages_tokens", return_value=999999):
+            assert chat_context.schedule_agent_chat_context_prewarm(
+                session_id, adapter, config
+            ) is True
+            assert started.wait(2)
+            # 删除发生在摘要 LLM 调用完成前；预热返回后不能再把旧摘要写回。
+            db.delete_conversation_session(session_id)
+            release.set()
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                with chat_context._PREWARM_INFLIGHT_LOCK:
+                    if session_id not in chat_context._PREWARM_INFLIGHT:
+                        break
+                time.sleep(0.01)
+        assert db.get_conversation_summary(session_id) is None
+    finally:
+        release.set()
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with chat_context._PREWARM_INFLIGHT_LOCK:
+                if session_id not in chat_context._PREWARM_INFLIGHT:
+                    break
+            time.sleep(0.01)

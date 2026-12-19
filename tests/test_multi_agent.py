@@ -2467,9 +2467,13 @@ class TestOrchestratorExecution(unittest.TestCase):
         with patch.object(orch, "_execute_pipeline", return_value=fake_result):
             with patch("src.agent.conversation.conversation_manager.add_user_message") as add_user_message, \
                  patch("src.agent.conversation.conversation_manager.add_message") as add_message:
+                add_user_message.return_value = 101
+                add_message.return_value = 202
                 result = orch.chat("hello", "session-1")
 
         self.assertTrue(result.success)
+        self.assertEqual(result.user_message_id, 101)
+        self.assertEqual(result.assistant_message_id, 202)
         add_user_message.assert_called_once_with("session-1", "hello", None)
         add_message.assert_called_once_with("session-1", "assistant", "assistant reply")
 
@@ -2485,6 +2489,8 @@ class TestOrchestratorExecution(unittest.TestCase):
                 with patch("src.agent.conversation.conversation_manager.get_or_create"):
                     with patch("src.agent.conversation.conversation_manager.add_user_message") as add_user_message, \
                          patch("src.agent.conversation.conversation_manager.add_message") as add_message:
+                        add_user_message.return_value = 301
+                        add_message.return_value = 302
                         turn = orch.prepare_turn(
                             message="hello",
                             session_id="session-accepted",
@@ -2496,11 +2502,14 @@ class TestOrchestratorExecution(unittest.TestCase):
                             "hello",
                             ["technical"],
                         )
+                        self.assertEqual(turn.user_message_id, 301)
                         execute_pipeline.assert_not_called()
 
                         result = orch.execute_turn(turn)
 
         self.assertTrue(result.success)
+        self.assertEqual(result.user_message_id, 301)
+        self.assertEqual(result.assistant_message_id, 302)
         execute_pipeline.assert_called_once_with(
             turn.context,
             parse_dashboard=False,
@@ -2520,11 +2529,15 @@ class TestOrchestratorExecution(unittest.TestCase):
         fake_result = OrchestratorResult(success=False, error="boom")
 
         with patch.object(orch, "_execute_pipeline", return_value=fake_result):
-            with patch("src.agent.conversation.conversation_manager.add_user_message"), \
+            with patch("src.agent.conversation.conversation_manager.add_user_message") as add_user_message, \
                  patch("src.agent.conversation.conversation_manager.add_message") as add_message:
+                add_user_message.return_value = 401
+                add_message.return_value = 402
                 result = orch.chat("hello", "session-2")
 
         self.assertFalse(result.success)
+        self.assertEqual(result.user_message_id, 401)
+        self.assertEqual(result.assistant_message_id, 402)
         add_message.assert_any_call("session-2", "assistant", "[分析失败] boom")
 
     def test_execute_pipeline_fails_when_dashboard_parse_fails(self):

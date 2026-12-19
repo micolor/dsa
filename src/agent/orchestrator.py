@@ -133,6 +133,7 @@ class PreparedOrchestratorChatTurn:
 
     session_id: str
     context: AgentContext
+    user_message_id: int = 0
 
 
 class AgentOrchestrator:
@@ -164,6 +165,11 @@ class AgentOrchestrator:
         self.skill_manager = skill_manager
         self.config = config
         self.strategy_engine = StrategyEngine()
+
+    @property
+    def context_llm_adapter(self) -> Any:
+        """Adapter used by context compression / background summary prewarm."""
+        return self.llm_adapter
 
     def _get_timeout_seconds(self) -> int:
         """Return the pipeline timeout in seconds.
@@ -571,7 +577,7 @@ class AgentOrchestrator:
             ctx.meta["conversation_history"] = history
 
         # Persist user turn
-        conversation_manager.add_user_message(
+        user_message_id = conversation_manager.add_user_message(
             session_id,
             message,
             selected_skill_ids,
@@ -580,6 +586,7 @@ class AgentOrchestrator:
         return PreparedOrchestratorChatTurn(
             session_id=session_id,
             context=ctx,
+            user_message_id=user_message_id,
         )
 
     def execute_turn(
@@ -611,14 +618,16 @@ class AgentOrchestrator:
         if orch_result.cancelled:
             # Mirrors the single-agent branch in chat_executor: a stop is not an
             # analysis failure, and the note is the only thing left in the thread.
-            conversation_manager.add_message(
+            assistant_message_id = conversation_manager.add_message(
                 turn.session_id, "assistant",
                 "[已停止] 本次分析已由用户停止。",
             )
         elif orch_result.success:
-            conversation_manager.add_message(turn.session_id, "assistant", orch_result.content)
+            assistant_message_id = conversation_manager.add_message(
+                turn.session_id, "assistant", orch_result.content
+            )
         else:
-            conversation_manager.add_message(
+            assistant_message_id = conversation_manager.add_message(
                 turn.session_id, "assistant",
                 f"[分析失败] {orch_result.error or '未知错误'}",
             )
@@ -635,6 +644,8 @@ class AgentOrchestrator:
             error=orch_result.error,
             runtime_facts=orch_result.runtime_facts,
             error_code="cancelled" if orch_result.cancelled else None,
+            user_message_id=turn.user_message_id,
+            assistant_message_id=assistant_message_id,
         )
 
     # -----------------------------------------------------------------

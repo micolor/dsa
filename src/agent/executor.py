@@ -63,6 +63,8 @@ class AgentResult:
     backend: str = ""
     error_code: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None
+    user_message_id: Optional[int] = None
+    assistant_message_id: Optional[int] = None
 
 
 # ============================================================
@@ -416,7 +418,7 @@ CHAT_INTENT_MODE_PROMPT_SECTIONS = {
 用户只问技术面/走势/量价/筹码/资金流。只调用需要的技术、量能、筹码、资金流工具（如 get_daily_history、analyze_trend、calculate_ma、get_volume_analysis、analyze_pattern、get_chip_distribution、get_capital_flow）；不要强行执行四阶段、新闻或基本面流程；简明给出关键价位（支撑/压力）和结论。""",
     "compare": """## 回答模式：compare（多股对比）
 
-用户要比较多个标的。必须分析用户提到的每一只股票，为每只都获取可比的真实数据（行情、技术/量价等）；输出紧凑的对比表和相对强弱结论；不要只分析第一只股票。""",
+用户要比较多个标的。必须对用户提到的每一只股票分别获取可比的真实数据：至少行情与关键价位，再按问题需要补充技术/量价、筹码/资金流、估值/基本面、近期新闻催化与风险、历史回测；对每只股票调用同一组指标后再比较。输出紧凑的 Markdown 对比表（如现价/涨跌、趋势均线、量能筹码、资金流、估值基本面、催化/风险），逐项对比后给出相对强弱结论与观察条件；不要只分析第一只股票，缺失的数据如实标注“数据缺失”，不得编造。""",
     "site": """## 回答模式：site（站点数据/操作）
 
 用户询问或操作 DSA 站点数据。优先使用匹配的 get_*_view、站点操作或后台任务工具，基于真实工具返回回答；除非用户明确还要个股分析，否则不要执行个股四阶段流程。""",
@@ -918,8 +920,10 @@ class AgentExecutor:
         )
 
         # Persist assistant reply (or error note) for context continuity
+        result.user_message_id = user_message_id
         if result.success:
             assistant_message_id = conversation_manager.add_message(session_id, "assistant", result.content)
+            result.assistant_message_id = assistant_message_id
             self._persist_provider_trace(
                 session_id=session_id,
                 run_id=run_id,
@@ -930,7 +934,9 @@ class AgentExecutor:
             )
         else:
             error_note = f"[分析失败] {result.error or '未知错误'}"
-            conversation_manager.add_message(session_id, "assistant", error_note)
+            result.assistant_message_id = conversation_manager.add_message(
+                session_id, "assistant", error_note
+            )
 
         return result
 

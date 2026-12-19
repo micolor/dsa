@@ -26,7 +26,9 @@ const {
   mockGetSkills,
   mockGetStatus,
   mockDeleteChatSession,
+  mockUpdateChatSession,
   mockSendChat,
+  mockResearch,
   mockGetSystemConfig,
   mockUpdateSystemConfig,
   mockGetWatchlist,
@@ -41,7 +43,9 @@ const {
   mockGetSkills: vi.fn(),
   mockGetStatus: vi.fn(),
   mockDeleteChatSession: vi.fn(),
+  mockUpdateChatSession: vi.fn(),
   mockSendChat: vi.fn(),
+  mockResearch: vi.fn(),
   mockGetSystemConfig: vi.fn(),
   mockUpdateSystemConfig: vi.fn(),
   mockGetWatchlist: vi.fn(),
@@ -67,6 +71,8 @@ const mockStartStream = vi.fn();
 const mockStopStream = vi.fn();
 const mockClearCompletionBadge = vi.fn();
 const mockStartNewChat = vi.fn();
+const mockSetSessionsQuery = vi.fn();
+const mockSetSessionStockContext = vi.fn();
 
 const mockStoreState = {
   messages: [] as Message[],
@@ -84,6 +90,8 @@ const mockStoreState = {
     },
   ],
   sessionsLoading: false,
+  sessionsQuery: '',
+  sessionStockContexts: {} as Record<string, { stock_code: string; stock_name?: string }>,
   sessionSeenAt: {} as Record<string, string>,
   chatError: null,
   stopping: false,
@@ -95,6 +103,8 @@ const mockStoreState = {
   stopStream: mockStopStream,
   startStream: mockStartStream,
   clearCompletionBadge: mockClearCompletionBadge,
+  setSessionsQuery: mockSetSessionsQuery,
+  setSessionStockContext: mockSetSessionStockContext,
 };
 
 vi.mock('../../api/agent', () => ({
@@ -102,7 +112,9 @@ vi.mock('../../api/agent', () => ({
     getSkills: mockGetSkills,
     getStatus: mockGetStatus,
     deleteChatSession: mockDeleteChatSession,
+    updateChatSession: mockUpdateChatSession,
     sendChat: mockSendChat,
+    research: mockResearch,
   },
 }));
 
@@ -217,6 +229,8 @@ beforeEach(() => {
   mockStoreState.terminalStatus = null;
   mockStoreState.stopError = false;
   mockStoreState.sessionsLoading = false;
+  mockStoreState.sessionsQuery = '';
+  mockStoreState.sessionStockContexts = {};
   mockStoreState.sessionSeenAt = {};
   mockStoreState.sessionId = 'session-1';
   mockStoreState.sessions = [
@@ -250,6 +264,7 @@ beforeEach(() => {
     });
   });
   mockDeleteChatSession.mockResolvedValue(undefined);
+  mockUpdateChatSession.mockResolvedValue(undefined);
   mockSendChat.mockResolvedValue({ success: true });
   mockGetWatchlist.mockResolvedValue([]);
   mockGetSystemConfig.mockResolvedValue({
@@ -643,8 +658,10 @@ describe('ChatPage', () => {
 
     const compressionToggle = await screen.findByRole('checkbox', { name: /上下文压缩/ });
     // 上下文压缩是全局设置：输入区必须显式标出「全局」并说明作用范围。
-    expect(screen.getByText('全局', { exact: true })).toBeInTheDocument();
-    expect(screen.getByTitle('对所有会话生效')).toBeInTheDocument();
+    const globalBadge = screen.getByText('全局', { exact: true });
+    expect(globalBadge).toBeInTheDocument();
+    fireEvent.mouseEnter(globalBadge.parentElement as HTMLElement);
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('对所有会话生效');
 
     await waitFor(() => {
       expect(compressionToggle).not.toBeDisabled();
@@ -2772,6 +2789,71 @@ describe('ChatPage', () => {
     await act(async () => {});
     expect(mockStartStream).not.toHaveBeenCalled();
   });
+  it('runs deep research from the toolbar and renders the report with sources', async () => {
+    mockResearch.mockResolvedValue({
+      success: true,
+      content: '## 研究结论\n\n景气度向上。',
+      sources: ['Sub-question 1: 行业景气度', 'Sub-question 2: 主要风险'],
+      token_usage: 1234,
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '打开深度研究' });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '深度研究' });
+    fireEvent.change(within(dialog).getByLabelText('研究问题'), {
+      target: { value: '分析 AI 算力产业链' },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/关联股票代码/), {
+      target: { value: 'sh600519' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
+
+    await waitFor(() => expect(mockResearch).toHaveBeenCalledWith('分析 AI 算力产业链', '600519'));
+    expect(await within(dialog).findByText('研究结论')).toBeInTheDocument();
+    expect(within(dialog).getByText('消耗 1234 tokens')).toBeInTheDocument();
+    expect(within(dialog).getByText('Sub-question 1: 行业景气度')).toBeInTheDocument();
+    expect(within(dialog).getByText('Sub-question 2: 主要风险')).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: '深度研究' })).not.toBeInTheDocument();
+  });
+
+  it('shows the Deep Research failure reason returned by the API', async () => {
+    mockResearch.mockResolvedValue({
+      success: false,
+      content: '',
+      sources: [],
+      token_usage: 0,
+      error: 'Deep research timed out after 180s',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '打开深度研究' });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '深度研究' });
+    fireEvent.change(within(dialog).getByLabelText('研究问题'), {
+      target: { value: '分析 AI 算力产业链' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
+
+    expect(await within(dialog).findByText('Deep research timed out after 180s')).toBeInTheDocument();
+    expect(within(dialog).queryByText('研究结果')).not.toBeInTheDocument();
+  });
 });
 
 describe('extractStockCodeFromMessage', () => {
@@ -3970,6 +4052,374 @@ describe('ChatPage action execution and task cards', () => {
     }
     expect(callsFor('/api/v1/analysis/status/fast')).toBe(5);
     expect(callsFor('/api/v1/analysis/status/slow')).toBe(1);
+  });
+
+  it('debounces sidebar session search into setSessionsQuery and clears it', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const search = await screen.findByRole('searchbox', { name: '搜索对话' });
+    fireEvent.change(search, { target: { value: '茅台' } });
+    expect(mockSetSessionsQuery).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(mockSetSessionsQuery).toHaveBeenCalledWith('茅台'));
+
+    fireEvent.click(screen.getByRole('button', { name: '清除搜索' }));
+    expect(search).toHaveValue('');
+    expect(mockSetSessionsQuery).toHaveBeenLastCalledWith('');
+  });
+
+  it('distinguishes an empty search result from an empty history', async () => {
+    mockStoreState.sessions = [];
+    mockStoreState.sessionsQuery = '不存在';
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('没有匹配的对话')).toBeInTheDocument();
+    expect(screen.queryByText('暂无历史对话')).not.toBeInTheDocument();
+  });
+
+  it('pins a session without switching to it', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const pinButton = await screen.findByRole('button', { name: '置顶对话 请简要分析 600519' });
+    mockLoadSessions.mockClear();
+    fireEvent.click(pinButton);
+
+    await waitFor(() => {
+      expect(mockUpdateChatSession).toHaveBeenCalledWith('session-1', { pinned: true });
+    });
+    await waitFor(() => expect(mockLoadSessions).toHaveBeenCalled());
+    expect(mockSwitchSession).not.toHaveBeenCalled();
+  });
+
+  it('shows a pinned indicator and unpins a pinned session', async () => {
+    mockStoreState.sessions = [
+      {
+        session_id: 'session-1',
+        title: '请简要分析 600519',
+        message_count: 2,
+        created_at: '2026-03-15T09:00:00Z',
+        last_active: '2026-03-15T09:05:00Z',
+        pinned: true,
+      },
+    ] as unknown as typeof mockStoreState.sessions;
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('session-pinned-indicator-session-1')).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole('button', { name: '取消置顶对话 请简要分析 600519' }));
+
+    await waitFor(() => {
+      expect(mockUpdateChatSession).toHaveBeenCalledWith('session-1', { pinned: false });
+    });
+    expect(mockSwitchSession).not.toHaveBeenCalled();
+  });
+
+  it('renames a session with a trimmed title and allows clearing it', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '重命名对话 请简要分析 600519' }));
+    const dialog = await screen.findByRole('dialog', { name: '重命名对话' });
+    const input = within(dialog).getByLabelText('对话名称');
+    expect(input).toHaveValue('请简要分析 600519');
+
+    fireEvent.change(input, { target: { value: '  茅台跟踪  ' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(mockUpdateChatSession).toHaveBeenCalledWith('session-1', { title: '茅台跟踪' });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '重命名对话' })).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '重命名对话 请简要分析 600519' }));
+    const reopened = await screen.findByRole('dialog', { name: '重命名对话' });
+    fireEvent.change(within(reopened).getByLabelText('对话名称'), { target: { value: '   ' } });
+    fireEvent.click(within(reopened).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(mockUpdateChatSession).toHaveBeenLastCalledWith('session-1', { title: null });
+    });
+  });
+
+  it('renders restored action proposals as read-only history cards', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '给 600519 建价格告警' },
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: '已生成提案',
+        restored: true,
+        actionProposals: [
+          {
+            kind: 'alert_create',
+            summary: '为「600519」创建价格告警',
+            proposal: { name: '600519 price above 1800' },
+          },
+        ],
+      },
+    ] as unknown as Message[];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('为「600519」创建价格告警')).toBeInTheDocument();
+    expect(screen.getByText('历史操作提案')).toBeInTheDocument();
+    expect(screen.getByText(/不可重复执行/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '确认' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '取消' })).not.toBeInTheDocument();
+  });
+
+  it('renders compact runtime metadata on assistant messages', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '分析 600519' },
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: '趋势偏强',
+        model: 'deepseek-chat',
+        provider: 'litellm',
+        totalSteps: 3,
+        totalTokens: 1200,
+      },
+    ] as unknown as Message[];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const meta = await screen.findByTestId('chat-runtime-meta');
+    expect(meta).toHaveTextContent('模型 deepseek-chat');
+    expect(meta).toHaveTextContent('litellm');
+    expect(meta).toHaveTextContent('3 步');
+    expect(meta).toHaveTextContent('1.2k tokens');
+  });
+
+  it('retries the previous user message for a failed assistant reply', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '[分析失败] 上游超时' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const retryButton = await screen.findByRole('button', { name: '重试上一条' });
+    await waitFor(() => expect(retryButton).toBeEnabled());
+    fireEvent.click(retryButton);
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({ message: '请分析 600519' }),
+        expect.any(Object),
+      );
+    });
+  });
+
+  it('puts a user message back into the composer for editing without sending', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '趋势偏强' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '重新编辑这条消息' }));
+    const input = screen.getByPlaceholderText(/分析 600519/);
+    expect(input).toHaveValue('请分析 600519');
+    expect(input).toHaveFocus();
+    expect(mockStartStream).not.toHaveBeenCalled();
+  });
+
+  it('restores active stock context from the store and persists next context on send', async () => {
+    mockStoreState.sessionId = 'session-2';
+    mockStoreState.sessions = [
+      {
+        session_id: 'session-2',
+        title: '苹果跟踪',
+        message_count: 2,
+        created_at: '2026-03-15T09:00:00Z',
+        last_active: '2026-03-15T09:05:00Z',
+      },
+    ];
+    mockStoreState.sessionStockContexts = {
+      'session-2': { stock_code: 'AAPL' },
+    };
+    mockStoreState.messages = [
+      { id: 'm-1', role: 'user', content: '请分析 600519' },
+      { id: 'm-2', role: 'assistant', content: '600519 分析结果' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId('chat-workspace');
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), {
+      target: { value: '继续看支撑位' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          message: '继续看支撑位',
+          context: { stock_code: 'AAPL', stock_name: null },
+        }),
+        expect.any(Object),
+      );
+    });
+    expect(mockSetSessionStockContext).toHaveBeenCalledWith(
+      'session-2',
+      expect.objectContaining({ stock_code: 'AAPL' }),
+    );
+  });
+
+  it('offers follow-up suggestions for the latest assistant reply and sends them', async () => {
+    mockStoreState.sessionStockContexts = {
+      'session-1': { stock_code: '600519', stock_name: '贵州茅台' },
+    };
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '请分析 600519' },
+      { id: 'assistant-1', role: 'assistant', content: '趋势偏强' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const suggestions = await screen.findByTestId('chat-follow-up-suggestions');
+    expect(within(suggestions).getByRole('button', { name: '分析一下技术面' })).toBeInTheDocument();
+    expect(within(suggestions).getByRole('button', { name: '主要风险有哪些？' })).toBeInTheDocument();
+    expect(within(suggestions).getByRole('button', { name: '关键支撑和压力位' })).toBeInTheDocument();
+
+    const techButton = within(suggestions).getByRole('button', { name: '分析一下技术面' });
+    await waitFor(() => expect(techButton).toBeEnabled());
+    fireEvent.click(techButton);
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: '分析一下技术面',
+          context: expect.objectContaining({ stock_code: '600519' }),
+        }),
+        expect.any(Object),
+      );
+    });
+  });
+
+  it('offers site follow-up suggestions when no stock context is active', async () => {
+    mockStoreState.messages = [
+      { id: 'user-1', role: 'user', content: '今天怎么样' },
+      { id: 'assistant-1', role: 'assistant', content: '市场整体平稳' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const suggestions = await screen.findByTestId('chat-follow-up-suggestions');
+    expect(within(suggestions).getByRole('button', { name: '查看我的持仓' })).toBeInTheDocument();
+    expect(within(suggestions).getByRole('button', { name: '今天大盘怎么样' })).toBeInTheDocument();
+    expect(within(suggestions).getByRole('button', { name: '最近有哪些资讯' })).toBeInTheDocument();
+    expect(within(suggestions).queryByRole('button', { name: '分析一下技术面' })).not.toBeInTheDocument();
+  });
+
+  it('shows site-operation quick prompts on the empty state without changing skill selection', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('站内操作')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '我的持仓情况怎么样？' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '现在自选里有哪些股票？' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '今天大盘怎么样？' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '最近有哪些资讯？' })).toBeInTheDocument();
+
+    const portfolioButton = screen.getByRole('button', { name: '我的持仓情况怎么样？' });
+    await waitFor(() => expect(portfolioButton).toBeEnabled());
+    fireEvent.click(portfolioButton);
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({ message: '我的持仓情况怎么样？' }),
+        expect.any(Object),
+      );
+    });
+    expect(screen.getByRole('checkbox', { name: '趋势分析' })).toBeChecked();
+  });
+
+  it('traps focus inside the mobile sidebar and restores it on Escape', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '历史对话' });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '历史对话' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    const buttons = within(dialog).getAllByRole('button');
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+
+    last.focus();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(first).toHaveFocus();
+
+    first.focus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '历史对话' })).not.toBeInTheDocument();
+    });
+    expect(trigger).toHaveFocus();
   });
 
   /**

@@ -148,10 +148,12 @@ class AgentChatExecutor:
             backend=backend_result.backend,
             error_code=backend_result.error_code,
             usage=backend_result.usage,
+            user_message_id=turn.user_message_id,
         )
 
         if result.success:
             assistant_message_id = conversation_manager.add_message(turn.session_id, "assistant", result.content)
+            result.assistant_message_id = assistant_message_id
             if not self.backend.runtime_owns_loop:
                 persist_provider_trace_turns(
                     session_id=turn.session_id,
@@ -173,7 +175,7 @@ class AgentChatExecutor:
                 failure_note = "[已超时] 本次分析已在时间限制内结束。"
             else:
                 failure_note = f"[分析失败] {result.error or '未知错误'}"
-            conversation_manager.add_message(
+            result.assistant_message_id = conversation_manager.add_message(
                 turn.session_id,
                 "assistant",
                 failure_note,

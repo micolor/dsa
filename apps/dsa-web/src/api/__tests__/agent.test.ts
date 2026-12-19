@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentApi } from '../agent';
 
-const get = vi.hoisted(() => vi.fn());
+const { get, post, patch } = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
+  patch: vi.fn(),
+}));
 
 vi.mock('../index', () => ({
   default: {
     get,
-    post: vi.fn(),
+    post,
+    patch,
     delete: vi.fn(),
   },
 }));
@@ -14,6 +19,8 @@ vi.mock('../index', () => ({
 describe('agentApi', () => {
   beforeEach(() => {
     get.mockReset();
+    post.mockReset();
+    patch.mockReset();
   });
 
   it('uses the shared camelCase Agent backend status contract', async () => {
@@ -76,5 +83,98 @@ describe('agentApi', () => {
     const result = await agentApi.getChatSessionMessages('legacy-session');
 
     expect(result.session_state.selected_skill_ids).toBeNull();
+  });
+
+  it('passes a trimmed q param to getChatSessions only when non-empty', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        sessions: [
+          {
+            session_id: 'session-1',
+            title: '茅台分析',
+            message_count: 2,
+            created_at: null,
+            last_active: null,
+            pinned: true,
+            custom_title: '自定义标题',
+          },
+        ],
+      },
+    });
+
+    const sessions = await agentApi.getChatSessions(50, '  茅台 ');
+    expect(get).toHaveBeenLastCalledWith('/api/v1/agent/chat/sessions', {
+      params: { limit: 50, q: '茅台' },
+    });
+    expect(sessions[0]).toMatchObject({
+      session_id: 'session-1',
+      pinned: true,
+      custom_title: '自定义标题',
+    });
+
+    get.mockResolvedValueOnce({ data: { sessions: [] } });
+    await agentApi.getChatSessions(10, '   ');
+    expect(get).toHaveBeenLastCalledWith('/api/v1/agent/chat/sessions', {
+      params: { limit: 10 },
+    });
+  });
+
+  it('updates session title and pinned state with PATCH', async () => {
+    patch.mockResolvedValueOnce({
+      data: {
+        session_id: 'session-1',
+        custom_title: '新标题',
+        pinned: true,
+      },
+    });
+
+    const result = await agentApi.updateChatSession('session-1', {
+      title: '新标题',
+      pinned: true,
+    });
+
+    expect(patch).toHaveBeenCalledWith('/api/v1/agent/chat/sessions/session-1', {
+      title: '新标题',
+      pinned: true,
+    });
+    expect(result).toEqual({
+      session_id: 'session-1',
+      custom_title: '新标题',
+      pinned: true,
+    });
+  });
+  it('posts Deep Research requests with an optional stock code', async () => {
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        content: '## 研究结论',
+        sources: ['Sub-question 1: 行业景气度'],
+        token_usage: 4321,
+      },
+    });
+
+    const result = await agentApi.research('分析 AI 算力产业链', '600519');
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/agent/research',
+      { question: '分析 AI 算力产业链', stock_code: '600519' },
+      { timeout: 200000 },
+    );
+    expect(result.token_usage).toBe(4321);
+    expect(result.sources).toEqual(['Sub-question 1: 行业景气度']);
+  });
+
+  it('omits stock_code from Deep Research requests when not provided', async () => {
+    post.mockResolvedValueOnce({
+      data: { success: true, content: '', sources: [], token_usage: 0 },
+    });
+
+    await agentApi.research('今天市场主线是什么');
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/agent/research',
+      { question: '今天市场主线是什么' },
+      { timeout: 200000 },
+    );
   });
 });

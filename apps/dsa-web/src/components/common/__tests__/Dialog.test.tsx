@@ -55,4 +55,28 @@ describe('Dialog', () => {
     expect(trigger).toHaveFocus();
     trigger.remove();
   });
+
+  it('lets only the topmost dialog trap Tab when dialogs are stacked', () => {
+    render(
+      <>
+        <Dialog isOpen onClose={() => {}} title="底层弹窗" ariaLabel="底层弹窗">
+          <button type="button">底层一</button>
+          <button type="button">底层二</button>
+        </Dialog>
+        <Dialog isOpen onClose={() => {}} title="顶层弹窗" ariaLabel="顶层弹窗">
+          <button type="button">顶层一</button>
+          <button type="button">顶层二</button>
+          <button type="button">顶层三</button>
+        </Dialog>
+      </>,
+    );
+
+    const middle = screen.getByRole('button', { name: '顶层二' });
+    middle.focus();
+
+    // 中间控件不在边界上，顶层陷阱不应拦截；底层陷阱也不能抢走焦点。
+    const notCancelled = fireEvent.keyDown(document, { key: 'Tab' });
+    expect(notCancelled).toBe(true);
+    expect(middle).toHaveFocus();
+  });
 });
