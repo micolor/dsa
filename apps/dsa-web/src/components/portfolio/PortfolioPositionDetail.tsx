@@ -7,6 +7,7 @@ import {
   formatPositionPrice,
   formatPriceDecimal,
   formatSignedPct,
+  isFundSymbol,
 } from '../../utils/portfolioFormat';
 import { getDecisionActionLabel } from '../../utils/decisionAction';
 import type { DecisionSignalItem } from '../../types/decisionSignals';
@@ -32,6 +33,9 @@ export type PortfolioPositionDetailProps = {
 };
 
 export function PortfolioPositionDetail({ text, row: positionDetailRow, stockName, priceHistory, priceHistoryLoading, signal, decisionActionLabels, analysisLoading, onAnalyze, onClose }: PortfolioPositionDetailProps) {
+  // 基金没有个股分析链路：后端会直接拒绝，按钮此前却保持可点，点了像没反应。
+  // 与持仓表里的动作列一致，禁用并说明「基金按净值估值」。
+  const canAnalyze = !isFundSymbol(positionDetailRow.symbol);
   return (
 <div className="space-y-4">
             <div className="flex items-baseline gap-2">
@@ -100,10 +104,10 @@ export function PortfolioPositionDetail({ text, row: positionDetailRow, stockNam
                 variant="primary"
                 size="lg"
                 className="flex-1"
-                disabled={Boolean(analysisLoading)}
+                disabled={Boolean(analysisLoading) || !canAnalyze}
                 onClick={() => onAnalyze()}
               >
-                {analysisLoading ? text.saving : text.submitAnalysis}
+                {canAnalyze ? (analysisLoading ? text.saving : text.submitAnalysis) : text.fundNavValuation}
               </Button>
               <Button type="button" variant="outline" size="lg" onClick={() => onClose}>{text.close}</Button>
             </div>

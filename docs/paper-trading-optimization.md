@@ -551,11 +551,15 @@
 
 ## 22. 已实现盈亏口径与涨跌配色（已实施）
 
-### 22.1 已实现盈亏必须扣卖出费
+### 22.1 已实现盈亏按持仓生命周期记账
 
-- **问题**：`PaperTradingPage` 原来在浏览器里用 `(currentPrice - avgCost) * quantity` 估算已平仓收益。`avgCost` 由 `_open_or_add` 把**买入**佣金摊进成本，但**卖出**侧的佣金 + 印花税没人扣，于是「累计已实现盈亏」每笔多算一份卖出费。实测账户 2：页面显示 +1,138.56，按 `paper_trades` 真实净收益是 1,100.38，差额 38.18 正好等于三笔卖出费（12.13 + 11.86 + 14.19）。
-- **改法**：`PaperRepository.trade_totals_by_code()` 按股票聚合「买入含费成本」与「卖出净回款」，`PaperService._realized_pnl_by_code()` 得到 `realized_pnl = sell_net - buy_cost` 与百分比，随 `GET /api/v1/paper/positions` 的 `realized_pnl` / `realized_pnl_pct` 返回（仅 `status="closed"`）。Web 优先用后端值，老接口/老数据才退回原估值。
-- **口径**：同一只票的多笔买入（加仓）与卖出（减仓/清仓）按累计口径合并；该票全部平仓后 `sell_net - buy_cost` 即完整已实现盈亏，与账户 `cash - 初始资金` 对齐。
+- **问题一：漏扣卖出费**。`PaperTradingPage` 原来在浏览器里用 `(currentPrice - avgCost) * quantity` 估算已平仓收益。`avgCost` 由 `_open_or_add` 把**买入**佣金摊进成本，但**卖出**侧的佣金 + 印花税没人扣，于是「累计已实现盈亏」每笔多算一份卖出费。实测账户 2：页面显示 +1,138.56，按 `paper_trades` 真实净收益是 1,100.38，差额 38.18 正好等于三笔卖出费（12.13 + 11.86 + 14.19）。
+- **问题二：按代码聚合污染历史**。第一版修复用 `trade_totals_by_code()` 按股票代码聚合账户全部买卖流水。同一代码平仓后再次开仓时，新仓位的买入成本会被算进上一条已平仓记录：实测重新买入三环集团、厦门钨业后，它们的历史已实现盈亏从 `-1,027.89 / -339.25` 变成 `-48.66% / -53.21%`（累计已实现盈亏也从 -523.92 变成 -33,714.25）。
+- **改法**：在 `paper_positions` 增加 `realized_pnl` 与 `realized_cost_basis` 两个可空列，减仓/平仓时按**当前仓位**的 `avg_cost × 卖出数量` 计算成本基数、按 `(卖出金额 − 卖出费) − 成本基数` 计算本次已实现盈亏，并累计写回该行（`_accumulated_realized_fields()`）。`GET /api/v1/paper/positions` 直接读取该行的累计值；多次减仓也会累计进最终平仓记录，不再按股票代码聚合。
+- **旧数据回退**：历史已平仓行的两个新列为 NULL，由 `_closed_position_realized()` 用**本行自己的** `avg_cost` / `current_price` / `quantity` 回退计算，并扣除按费用模板估算的卖出费。这样即使同代码后来重新开仓，旧记录也不会再被改写。
+- **兼容**：SQLite 旧库由 `_ensure_paper_position_realized_columns()` 在启动时补列；非 SQLite 库沿用仓库现有策略，需要按模型变更手动迁移。
+- **口径**：`realized_pnl = 卖出净回款 − 买入含费成本`，与账户 `cash − 初始资金` 对齐；`realized_pnl_pct = realized_pnl / 卖出成本基数`。`sell_net` 已扣佣金/印花税/过户费。
+- **验证**：`tests/test_paper_service.py` 的 `test_reopening_same_stock_keeps_closed_position_pnl_isolated` 覆盖「平仓 → 同代码重开 → 再平仓」两轮生命周期，断言两笔已平仓各自只含本轮的买卖流水；并清空第一笔的持久化字段，验证旧数据回退口径一致。`test_closed_position_realized_pnl_deducts_sell_fees` 继续覆盖卖出费扣除。
 
 ### 22.2 涨跌配色统一为红涨绿跌
 

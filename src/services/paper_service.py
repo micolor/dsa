@@ -1055,51 +1055,78 @@ class PaperService:
 
     def get_positions(self, account_id: int, limit: int = 200) -> List[Dict[str, Any]]:
         positions = self.paper_repo.list_positions(account_id, limit=limit)
-        # 已实现盈亏只在有已平仓持仓时才需要；账户全是 open 仓位时省掉一次聚合查询。
-        realized = (
-            self._realized_pnl_by_code(account_id)
-            if any(p.status == "closed" for p in positions)
-            else {}
-        )
-        return [
-            {
-                "stock_code": p.stock_code,
-                "stock_name": p.stock_name,
-                "market": p.market,
-                "quantity": float(p.quantity or 0),
-                "avg_cost": p.avg_cost,
-                "current_price": p.current_price,
-                "market_value": p.market_value,
-                "entry_date": p.entry_date.isoformat() if p.entry_date else None,
-                "stop_loss": p.stop_loss,
-                "target_price": p.target_price,
-                "status": p.status,
-                "realized_pnl": realized.get(p.stock_code, (None, None))[0]
-                if p.status == "closed"
-                else None,
-                "realized_pnl_pct": realized.get(p.stock_code, (None, None))[1]
-                if p.status == "closed"
-                else None,
-            }
-            for p in positions
-        ]
+        rows: List[Dict[str, Any]] = []
+        for p in positions:
+            realized_pnl: Optional[float] = None
+            realized_pnl_pct: Optional[float] = None
+            if p.status == "closed":
+                realized_pnl, realized_pnl_pct = self._closed_position_realized(p)
+            rows.append(
+                {
+                    "stock_code": p.stock_code,
+                    "stock_name": p.stock_name,
+                    "market": p.market,
+                    "quantity": float(p.quantity or 0),
+                    "avg_cost": p.avg_cost,
+                    "current_price": p.current_price,
+                    "market_value": p.market_value,
+                    "entry_date": p.entry_date.isoformat() if p.entry_date else None,
+                    "stop_loss": p.stop_loss,
+                    "target_price": p.target_price,
+                    "status": p.status,
+                    "realized_pnl": realized_pnl,
+                    "realized_pnl_pct": realized_pnl_pct,
+                }
+            )
+        return rows
 
-    def _realized_pnl_by_code(
-        self, account_id: int
-    ) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
-        """已实现盈亏（含卖出费）= 卖出净回款 − 买入含费成本，按股票聚合。
+    def _closed_position_realized(
+        self, position
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Return the realized P&L of one closed position and its percentage.
 
-        卖出侧的佣金/印花税必须从回款里扣掉：`avg_cost` 只含买入费，只看
-        `(close - avg_cost) * quantity` 会每笔多算一份卖出费。
+        New rows carry the accumulated values written when shares were reduced or
+        closed, so partial exits are included. Legacy rows (NULL) fall back to
+        this row's own average cost and close price minus an estimated sell fee.
+
+        Never aggregate by stock code: closing a position and later reopening the
+        same code used to fold the new position's buy cost into the old closed
+        row, retroactively rewriting its P&L.
         """
-        realized: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
-        for code, totals in self.paper_repo.trade_totals_by_code(account_id).items():
-            buy_cost = float(totals.get("buy_cost") or 0.0)
-            sell_net = float(totals.get("sell_net") or 0.0)
-            pnl = round(sell_net - buy_cost, 2)
-            pct = round(pnl / buy_cost * 100, 2) if buy_cost > 0 else None
-            realized[code] = (pnl, pct)
-        return realized
+        if position.realized_pnl is not None:
+            pnl = round(float(position.realized_pnl), 2)
+            basis = float(position.realized_cost_basis or 0.0)
+            return pnl, (round(pnl / basis * 100, 2) if basis > 0 else None)
+
+        cost = position.avg_cost
+        close = position.current_price
+        quantity = position.quantity
+        if cost is None or close is None or quantity is None or quantity <= 0:
+            return None, None
+        basis = float(cost) * float(quantity)
+        proceeds = float(close) * float(quantity)
+        fee = self._fee_for(proceeds, "sell", getattr(position, "market", None))
+        pnl = round(proceeds - fee - basis, 2)
+        return pnl, (round(pnl / basis * 100, 2) if basis > 0 else None)
+
+    @staticmethod
+    def _accumulated_realized_fields(
+        position, quantity: float, sell_amount: float, sell_fee: float
+    ) -> Dict[str, float]:
+        """Fields persisted on one reduce/close.
+
+        Realized = 卖出净回款（扣卖出费）− 本仓位卖出股份的成本基数。`avg_cost`
+        已含买入费，因此不再额外调整买入侧；多次减仓会在这两个字段上累计，
+        后续重新开仓同一代码不会影响已平仓记录的盈亏。
+        """
+        cost_basis = float(getattr(position, "avg_cost", None) or 0.0) * float(quantity)
+        pnl = (float(sell_amount) - float(sell_fee)) - cost_basis
+        previous_pnl = float(getattr(position, "realized_pnl", None) or 0.0)
+        previous_basis = float(getattr(position, "realized_cost_basis", None) or 0.0)
+        return {
+            "realized_pnl": round(previous_pnl + pnl, 2),
+            "realized_cost_basis": round(previous_basis + cost_basis, 2),
+        }
 
     def get_trades(self, account_id: int, page: int = 1, limit: int = 50) -> Dict[str, Any]:
         trades = self.paper_repo.list_trades(account_id, page=page, limit=limit)
@@ -1341,12 +1368,20 @@ class PaperService:
         if quantity <= 0:
             return _LOT_TOO_SMALL
 
+        amount = sell_price * quantity
+        fee = self._fee_for(amount, "sell", market)
+        realized_fields = self._accumulated_realized_fields(position, quantity, amount, fee)
+
         remaining = float(position.quantity or 0) - quantity
         if remaining <= 0:
             self.paper_repo.close_position(
                 account.id,
                 code,
-                {"current_price": sell_price, "market_value": sell_price * quantity},
+                {
+                    "current_price": sell_price,
+                    "market_value": sell_price * quantity,
+                    **realized_fields,
+                },
             )
             side = "sell"
             disposition = "closed"
@@ -1358,13 +1393,12 @@ class PaperService:
                     "quantity": remaining,
                     "current_price": sell_price,
                     "market_value": sell_price * remaining,
+                    **realized_fields,
                 },
             )
             side = "sell"
             disposition = "reduced"
 
-        amount = sell_price * quantity
-        fee = self._fee_for(amount, "sell", market)
         self._apply_cash(account, amount - fee)
         trade = self.paper_repo.add_trade(
             account.id,
@@ -1530,11 +1564,16 @@ class PaperService:
         market = getattr(position, "market", None)
         amount = exit_price * quantity
         fee = self._fee_for(amount, "sell", market)
+        realized_fields = self._accumulated_realized_fields(position, quantity, amount, fee)
         self._apply_cash(account, amount - fee)
         self.paper_repo.close_position(
             account.id,
             position.stock_code,
-            {"current_price": exit_price, "market_value": exit_price * quantity},
+            {
+                "current_price": exit_price,
+                "market_value": exit_price * quantity,
+                **realized_fields,
+            },
         )
         trade = self.paper_repo.add_trade(
             account.id,

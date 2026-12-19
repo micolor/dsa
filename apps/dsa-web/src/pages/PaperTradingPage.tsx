@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, ListChecks, Play, RefreshCw, Sparkles, Wallet } from 'lucide-react';
+import { analysisApi, DuplicateTaskError } from '../api/analysis';
 import { paperApi } from '../api/paper';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { AppPage, Badge, Button, Card, DatePicker, EmptyState, useToastSync } from '../components/common';
@@ -8,10 +9,12 @@ import { EquityCurveChart } from '../components/paper/EquityCurveChart';
 import { PaperClosedPositions } from '../components/paper/PaperClosedPositions';
 import { PaperMetricsCards } from '../components/paper/PaperMetricsCards';
 import { PaperOpenPositions } from '../components/paper/PaperOpenPositions';
+import { PaperPositionDetailDialog } from '../components/paper/PaperPositionDetailDialog';
 import { PaperRecordsList } from '../components/paper/PaperRecordsList';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { formatUiText } from '../i18n/uiText';
 import { PAPER_TRADING_TEXT } from '../locales/featureText';
+import { isFundSymbol } from '../utils/portfolioFormat';
 import type { PaperAccount, PaperPosition, PaperSignalRecord, PaperSnapshot, PaperTrade } from '../types/paper';
 
 const PAGE_SIZE = 20;
@@ -41,6 +44,9 @@ export const PaperTradingPage: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
   const [backfillFrom, setBackfillFrom] = useState('');
   const [activeSection, setActiveSection] = useState<'positions' | 'signals' | 'trades'>('positions');
+  const [detailPosition, setDetailPosition] = useState<PaperPosition | null>(null);
+  const [analyzingCode, setAnalyzingCode] = useState<string | null>(null);
+  const [analysisNotice, setAnalysisNotice] = useState<{ variant: 'success' | 'warning'; message: string } | null>(null);
 
   useEffect(() => {
     document.title = text.documentTitle;
@@ -177,6 +183,54 @@ export const PaperTradingPage: React.FC = () => {
     }
   }, [loadStatic, loadList, activeSection, page, text.autoTradeDone, text.autoTradeDeferred]);
 
+  // 持仓行点击：打开详情弹窗。此前行上有 hover 高亮但没有任何响应，
+  // 用户会以为页面卡住；详情里再提供「提交分析 / 问 AI」两个明确动作。
+  const handleSelectPosition = useCallback((position: PaperPosition) => {
+    setDetailPosition(position);
+  }, []);
+
+  const handleAskAi = useCallback((position: PaperPosition) => {
+    const params = new URLSearchParams({ stock: position.stockCode });
+    if (position.stockName) {
+      params.set('name', position.stockName);
+    }
+    setDetailPosition(null);
+    // 与顶部「AI 建议」入口保持一致，走整页跳转；页面本身不依赖 Router 上下文。
+    window.location.assign(`/chat?${params.toString()}`);
+  }, []);
+
+  const handleAnalyzePosition = useCallback(async (position: PaperPosition) => {
+    if (analyzingCode || isFundSymbol(position.stockCode)) {
+      return;
+    }
+    setAnalyzingCode(position.stockCode);
+    setError(null);
+    try {
+      await analysisApi.analyzeAsync({
+        stockCode: position.stockCode,
+        stockName: position.stockName ?? undefined,
+        reportType: 'detailed',
+        selectionSource: 'manual',
+        originalQuery: position.stockCode,
+      });
+      setAnalysisNotice({
+        variant: 'success',
+        message: formatUiText(text.analysisSubmitted, { symbol: position.stockCode }),
+      });
+    } catch (err) {
+      if (err instanceof DuplicateTaskError) {
+        setAnalysisNotice({
+          variant: 'warning',
+          message: formatUiText(text.analysisAlreadyRunning, { symbol: position.stockCode }),
+        });
+      } else {
+        setError(getParsedApiError(err));
+      }
+    } finally {
+      setAnalyzingCode(null);
+    }
+  }, [analyzingCode, text.analysisSubmitted, text.analysisAlreadyRunning]);
+
   const openPositions = positions.filter((p) => p.status === 'open');
   const closedPositions = positions.filter((p) => p.status === 'closed');
   const latestPoint = curve.length > 0 ? curve[curve.length - 1] : null;
@@ -201,6 +255,15 @@ export const PaperTradingPage: React.FC = () => {
   useToastSync('paper-trading-error', error, (parsed) => ({
     error: parsed,
     onDismiss: () => setError(null),
+  }));
+
+  // 提交分析的结果：成功是绿色、重复任务/已排队是黄色，都不阻断详情弹窗。
+  useToastSync('paper-analysis-notice', analysisNotice, (notice) => ({
+    variant: notice.variant,
+    title: text.analysisTask,
+    message: notice.message,
+    autoDismissMs: 4200,
+    onDismiss: () => setAnalysisNotice(null),
   }));
 
   if (isLoading) {
@@ -357,8 +420,13 @@ export const PaperTradingPage: React.FC = () => {
                 language={language}
                 netValue={snapshot?.netValue ?? null}
                 hasClosed={closedPositions.length > 0}
+                onSelect={handleSelectPosition}
               />
-              <PaperClosedPositions positions={closedPositions} language={language} />
+              <PaperClosedPositions
+                positions={closedPositions}
+                language={language}
+                onSelect={handleSelectPosition}
+              />
             </>
           ) : (
             <PaperRecordsList
@@ -375,6 +443,16 @@ export const PaperTradingPage: React.FC = () => {
           )}
         </div>
       </Card>
+
+      <PaperPositionDetailDialog
+        position={detailPosition}
+        netValue={snapshot?.netValue ?? null}
+        language={language}
+        analyzing={analyzingCode != null && analyzingCode === detailPosition?.stockCode}
+        onClose={() => setDetailPosition(null)}
+        onAnalyze={(position) => void handleAnalyzePosition(position)}
+        onAskAi={handleAskAi}
+      />
     </AppPage>
   );
 };

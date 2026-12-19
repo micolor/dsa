@@ -1,11 +1,13 @@
 import type React from 'react';
-import { Wallet } from 'lucide-react';
+import { ChevronRight, Wallet } from 'lucide-react';
 import { Badge, EmptyState } from '../common';
 import type { PaperPosition } from '../../types/paper';
 import type { UiLanguage } from '../../i18n/uiText';
 import { PAPER_TRADING_TEXT } from '../../locales/featureText';
 import { pnlToneClass } from '../../utils/pnlTone';
+import { signedNumber, signedPct } from '../../utils/paperFormat';
 import { isStockCodeRedundantWithName } from '../../utils/stockName';
+import { PaperRiskTrack } from './PaperRiskTrack';
 
 type Props = {
   positions: PaperPosition[];
@@ -14,25 +16,15 @@ type Props = {
   netValue?: number | null;
   /** 是否有已平仓记录：有时空仓只给一行提示，不再占一整块空态。 */
   hasClosed?: boolean;
+  /** 点击/回车打开持仓详情；不传时整行保持只读。 */
+  onSelect?: (position: PaperPosition) => void;
 };
 
 type PositionRow = PaperPosition & {
   pnl: number | null;
   pnlPct: number | null;
-  toStop: number | null;
-  toTarget: number | null;
   weightPct: number | null;
 };
-
-function signedNumber(value: number | null): string {
-  if (value == null) return '-';
-  return `${value > 0 ? '+' : ''}${value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`;
-}
-
-function signedPct(value: number | null): string {
-  if (value == null) return '-';
-  return `${value > 0 ? '+' : ''}${value.toFixed(2)}%`;
-}
 
 function buildRows(positions: PaperPosition[], netValue?: number | null): PositionRow[] {
   return positions
@@ -43,81 +35,18 @@ function buildRows(positions: PaperPosition[], netValue?: number | null): Positi
       const pnlPct = cost != null && price != null && cost !== 0
         ? ((price - cost) / cost) * 100
         : null;
-      const toStop = position.stopLoss != null && price != null && price !== 0
-        ? ((price - position.stopLoss) / price) * 100
-        : null;
-      const toTarget = position.targetPrice != null && price != null && price !== 0
-        ? ((position.targetPrice - price) / price) * 100
-        : null;
       // 仓位占比帮用户判断集中度：单只占净值多少，比只看市值更直观。
       // 总资产缺失或为 0 时不显示，避免出现 Infinity / NaN。
       const weightPct = netValue != null && netValue > 0 && position.marketValue != null
         ? (position.marketValue / netValue) * 100
         : null;
-      return { ...position, pnl, pnlPct, toStop, toTarget, weightPct };
+      return { ...position, pnl, pnlPct, weightPct };
     });
 }
 
 // 桌面端列模板；移动端整行退化为「标题 + 两列指标 + 风控轨迹」，同一份 DOM，
 // 不再同时渲染「桌面表格 + 移动卡片」两套节点。
 const ROW_GRID = 'md:grid md:grid-cols-[minmax(0,1.4fr)_minmax(0,0.65fr)_minmax(0,0.95fr)_minmax(0,0.95fr)_minmax(0,0.95fr)_minmax(0,1.9fr)] md:items-start md:gap-4';
-
-type PaperText = (typeof PAPER_TRADING_TEXT)[UiLanguage];
-
-/**
- * 风险区间轨迹：把「止损 — 现价 — 目标价」画成一条尺子。
- *
- * 原来的风控列只有四组数字（止损/距离/目标/距离），要心算才知道现价离哪边更近。
- * 轨迹把现价的位置直接画出来：圆点靠右说明离目标近，靠左说明离止损近；
- * 越界（跌破止损 / 涨过目标）时圆点变色，不再只是两行文字。
- */
-const RiskTrack: React.FC<{ row: PositionRow; text: PaperText }> = ({ row, text }) => {
-  const { stopLoss: stop, targetPrice: target, currentPrice: price } = row;
-  const marker = price != null && stop != null && target != null && target > stop
-    ? Math.min(100, Math.max(0, ((price - stop) / (target - stop)) * 100))
-    : null;
-
-  if (marker == null || price == null || stop == null || target == null) {
-    return <div className="pt-1 text-[11px] text-secondary-text">{text.riskNotSet}</div>;
-  }
-
-  const markerTone = price <= stop ? 'bg-danger' : price >= target ? 'bg-success' : 'bg-primary';
-  // 从现价到止损的幅度（负数）与到目标价的幅度（正数），与「红涨绿跌」配色一致。
-  const downside = row.toStop == null ? null : -row.toStop;
-
-  return (
-    <div className="pt-0.5">
-      <div className="flex items-center justify-between gap-2 text-[11px] text-secondary-text">
-        <span>
-          {text.stopLoss}{' '}
-          <span className="tabular-nums text-foreground">{stop.toFixed(2)}</span>
-        </span>
-        <span>
-          {text.targetPrice}{' '}
-          <span className="tabular-nums text-foreground">{target.toFixed(2)}</span>
-        </span>
-      </div>
-      <div
-        className="relative mt-1.5 h-1.5 rounded-full bg-base"
-        role="img"
-        aria-label={`${text.stopLoss} ${stop.toFixed(2)}, ${text.currentPrice} ${price.toFixed(2)}, ${text.targetPrice} ${target.toFixed(2)}`}
-      >
-        <div className="absolute inset-y-0 left-0 rounded-full bg-primary/25" style={{ width: `${marker}%` }} />
-        <span
-          className={`absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-card shadow-sm ${markerTone}`}
-          style={{ left: `${marker}%` }}
-        />
-      </div>
-      <div className="mt-1 flex items-center justify-between gap-2 text-[10px] tabular-nums text-secondary-text/80">
-        <span className={downside == null ? '' : pnlToneClass(downside)}>{signedPct(downside)}</span>
-        <span>
-          {text.currentPrice} {price.toFixed(2)}
-        </span>
-        <span className={pnlToneClass(row.toTarget)}>{signedPct(row.toTarget)}</span>
-      </div>
-    </div>
-  );
-};
 
 /* 指标单元格：移动端是「标签 + 值」两端对齐，桌面端只留值并右对齐（表头已给列名）。 */
 const Metric: React.FC<{
@@ -144,7 +73,13 @@ const Metric: React.FC<{
  * cell each, so the risk plan reads as a single line instead of two far-apart
  * numbers. The same nodes reflow instead of duplicating a mobile copy.
  */
-export const PaperOpenPositions: React.FC<Props> = ({ positions, language, netValue, hasClosed = false }) => {
+export const PaperOpenPositions: React.FC<Props> = ({
+  positions,
+  language,
+  netValue,
+  hasClosed = false,
+  onSelect,
+}) => {
   const text = PAPER_TRADING_TEXT[language];
   const rows = buildRows(positions, netValue);
 
@@ -205,7 +140,27 @@ export const PaperOpenPositions: React.FC<Props> = ({ positions, language, netVa
             ? 'text-secondary-text'
             : pnlToneClass(row.pnl);
           return (
-            <div key={row.stockCode} className={`py-3 ${ROW_GRID}`}>
+            <div
+              key={row.stockCode}
+              {...(onSelect
+                ? {
+                  role: 'button',
+                  tabIndex: 0,
+                  onClick: () => onSelect(row),
+                  onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault();
+                      onSelect(row);
+                    }
+                  },
+                }
+                : {})}
+              className={`py-3 ${ROW_GRID} ${
+                onSelect
+                  ? 'cursor-pointer rounded-lg transition-colors hover:bg-hover/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan/20'
+                  : ''
+              }`}
+            >
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="font-medium text-foreground">{row.stockName || row.stockCode}</div>
@@ -216,8 +171,11 @@ export const PaperOpenPositions: React.FC<Props> = ({ positions, language, netVa
                     {row.entryDate ? <span>{text.entryDate} {row.entryDate}</span> : null}
                   </div>
                 </div>
-                {/* 整个列表都是持仓，「Open」只是状态确认，放回标的旁边即可，不再单占一列。 */}
-                <Badge variant="success" className="shrink-0">{text.open}</Badge>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {/* 整个列表都是持仓，「Open」只是状态确认，放回标的旁边即可，不再单占一列。 */}
+                  <Badge variant="success">{text.open}</Badge>
+                  {onSelect ? <ChevronRight className="h-4 w-4 text-secondary-text/60" aria-hidden="true" /> : null}
+                </div>
               </div>
 
               <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs md:contents">
@@ -240,7 +198,12 @@ export const PaperOpenPositions: React.FC<Props> = ({ positions, language, netVa
                 </Metric>
 
                 <div className="col-span-2 mt-1 rounded-lg bg-base/50 px-3 py-2 md:col-span-1 md:mt-0 md:bg-transparent md:px-0 md:py-0">
-                  <RiskTrack row={row} text={text} />
+                  <PaperRiskTrack
+                    stopLoss={row.stopLoss}
+                    targetPrice={row.targetPrice}
+                    currentPrice={row.currentPrice}
+                    text={text}
+                  />
                 </div>
               </div>
             </div>

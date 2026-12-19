@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { UiLanguageProvider } from '../../../contexts/UiLanguageContext';
 import { PaperClosedPositions } from '../PaperClosedPositions';
 import { PaperOpenPositions } from '../PaperOpenPositions';
@@ -153,5 +153,14 @@ describe('PaperClosedPositions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /^全部/ }));
     expect(screen.getByText('盈利一')).toBeInTheDocument();
+  });
+
+  it('opens details from a closed row and its keyboard-reachable action', () => {
+    const onSelect = vi.fn();
+    renderWithLanguage(<PaperClosedPositions positions={[makeClosed(1)]} language="zh" onSelect={onSelect} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /查看详情/ }));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect.mock.calls[0][0]).toMatchObject({ stockCode: '000001', status: 'closed' });
   });
 });

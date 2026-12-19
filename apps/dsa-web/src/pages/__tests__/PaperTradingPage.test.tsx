@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
 import PaperTradingPage from '../PaperTradingPage';
@@ -13,6 +13,7 @@ const {
   mockRefresh,
   mockBackfill,
   mockAutoTrade,
+  mockAnalyzeAsync,
 } = vi.hoisted(() => ({
   mockGetSnapshot: vi.fn(),
   mockGetPositions: vi.fn(),
@@ -23,6 +24,12 @@ const {
   mockRefresh: vi.fn(),
   mockBackfill: vi.fn(),
   mockAutoTrade: vi.fn(),
+  mockAnalyzeAsync: vi.fn(),
+}));
+
+vi.mock('../../api/analysis', () => ({
+  analysisApi: { analyzeAsync: mockAnalyzeAsync },
+  DuplicateTaskError: class DuplicateTaskError extends Error {},
 }));
 
 vi.mock('../../api/paper', () => ({
@@ -71,6 +78,7 @@ describe('PaperTradingPage', () => {
     mockRefresh.mockResolvedValue({});
     mockBackfill.mockResolvedValue({});
     mockAutoTrade.mockResolvedValue({ status: 'ok', processed: 0 });
+    mockAnalyzeAsync.mockResolvedValue({ taskId: 'task-1', status: 'pending' });
   });
 
   it('renders metrics and empty states for a fresh account', async () => {
@@ -146,6 +154,40 @@ describe('PaperTradingPage', () => {
     await waitFor(() => expect(screen.getByText('600519')).toBeInTheDocument());
     expect(screen.getByText('2000')).toBeInTheDocument();
     expect(screen.getByText('Open')).toBeInTheDocument();
+  });
+
+  it('opens position detail and submits an analysis', async () => {
+    mockGetPositions.mockResolvedValue([
+      {
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        market: 'cn',
+        quantity: 2000,
+        avgCost: 100,
+        currentPrice: 100,
+        marketValue: 200000,
+        entryDate: '2026-01-05',
+        stopLoss: 95,
+        targetPrice: 115,
+        status: 'open',
+      },
+    ]);
+
+    render(
+      <UiLanguageProvider>
+        <PaperTradingPage />
+      </UiLanguageProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('600519')).toBeInTheDocument());
+
+    // 整行是 button：点击后应打开详情，而不是没有反应。
+    fireEvent.click(screen.getByRole('button', { name: /贵州茅台/ }));
+    expect(screen.getByRole('dialog', { name: 'Position detail' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Submit analysis' }));
+    await waitFor(() => expect(mockAnalyzeAsync).toHaveBeenCalledTimes(1));
+    expect(mockAnalyzeAsync).toHaveBeenCalledWith(expect.objectContaining({ stockCode: '600519' }));
   });
 
   it('switches between positions, signals and trades tabs', async () => {

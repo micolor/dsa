@@ -1,5 +1,6 @@
 import type React from 'react';
 import { useState } from 'react';
+import { ChevronRight } from 'lucide-react';
 import { Badge, Button } from '../common';
 import type { PaperPosition } from '../../types/paper';
 import type { UiLanguage } from '../../i18n/uiText';
@@ -11,6 +12,8 @@ import { isStockCodeRedundantWithName } from '../../utils/stockName';
 type Props = {
   positions: PaperPosition[];
   language: UiLanguage;
+  /** 点击/回车打开持仓详情；不传时整行保持只读。 */
+  onSelect?: (position: PaperPosition) => void;
 };
 
 type ClosedRow = PaperPosition & {
@@ -43,7 +46,7 @@ const CLOSED_PREVIEW = 8;
  * 滚动条里很难操作。现在默认展示最近 8 笔，其余按需展开，页面高度只由用户
  * 自己的选择决定。
  */
-export const PaperClosedPositions: React.FC<Props> = ({ positions, language }) => {
+export const PaperClosedPositions: React.FC<Props> = ({ positions, language, onSelect }) => {
   const [expanded, setExpanded] = useState(false);
   // 复盘时最常问的是「哪些亏了」：给账本加一个客户端筛选，不用靠翻页找。
   const [outcome, setOutcome] = useState<'all' | 'win' | 'loss'>('all');
@@ -119,15 +122,23 @@ export const PaperClosedPositions: React.FC<Props> = ({ positions, language }) =
                 <th className="px-2 py-2 text-right font-medium sm:px-3">{text.avgCost} → {text.closePrice}</th>
                 <th className="px-2 py-2 text-right font-medium sm:px-3">{text.realizedPnl}</th>
                 <th className="px-2 py-2 text-right font-medium sm:px-3">{text.pnlPct}</th>
+                <th className="w-8 px-1 py-2 sm:px-2">
+                  <span className="sr-only">{text.viewDetail}</span>
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/50">
-              {visibleRows.map((row) => {
+              {visibleRows.map((row, index) => {
                 const tone = row.pnl == null || row.pnl === 0
                   ? 'text-secondary-text'
                   : pnlToneClass(row.pnl);
                 return (
-                  <tr key={row.stockCode} className="transition-colors hover:bg-hover/40">
+                  <tr
+                    // 同一代码可能有多轮平仓记录，stockCode 不再唯一。
+                    key={`${row.stockCode}-${row.entryDate ?? ''}-${index}`}
+                    onClick={onSelect ? () => onSelect(row) : undefined}
+                    className={`transition-colors hover:bg-hover/40 ${onSelect ? 'cursor-pointer' : ''}`}
+                  >
                     <td className="px-2 py-2.5 sm:px-3">
                       <div className="flex flex-wrap items-center gap-x-2">
                         <span className="font-medium text-foreground">{row.stockName || row.stockCode}</span>
@@ -156,6 +167,21 @@ export const PaperClosedPositions: React.FC<Props> = ({ positions, language }) =
                     </td>
                     <td className={`px-2 py-2.5 text-right tabular-nums sm:px-3 ${tone}`}>
                       {row.pnlPct == null ? '-' : `${row.pnlPct > 0 ? '+' : ''}${row.pnlPct.toFixed(2)}%`}
+                    </td>
+                    <td className="px-1 py-2.5 text-right sm:px-2">
+                      {onSelect ? (
+                        <button
+                          type="button"
+                          aria-label={`${text.viewDetail} ${row.stockName || row.stockCode}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onSelect(row);
+                          }}
+                          className="rounded-md p-1 text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan/20"
+                        >
+                          <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </td>
                   </tr>
                 );

@@ -1643,6 +1643,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_proactive_message_legacy_key()
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_paper_trade_fee_column()
+            self._ensure_paper_position_realized_columns()
             self._ensure_decision_signal_outcome_benchmark_columns()
             self._ensure_fund_nav_review_restore_columns()
             self._ensure_decision_signal_profile_schema()
@@ -2030,6 +2031,66 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         time.sleep(delay)
                     continue
                 raise
+
+    def _ensure_paper_position_realized_columns(self) -> None:
+        """Add per-position realized P&L columns to existing SQLite DBs.
+
+        `create_all` only creates missing tables, so databases created before
+        per-position accounting keep `paper_positions` without these columns.
+        Existing rows stay NULL: the service recomputes a legacy row from its own
+        average cost and close price instead of the old code-wide trade totals,
+        which were retroactively changed by reopening the same stock.
+        """
+        if not self._is_sqlite_engine:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns(PaperPositionRecord.__tablename__)
+            }
+        except Exception as exc:
+            logger.warning(
+                "[paper position] failed to inspect realized P&L columns; "
+                "skipping best-effort SQLite column backfill: %s",
+                exc,
+            )
+            return
+
+        column_sql = {
+            "realized_pnl": "FLOAT",
+            "realized_cost_basis": "FLOAT",
+        }
+        max_retries = self._sqlite_write_retry_max
+        for column, column_type in column_sql.items():
+            if column in existing:
+                continue
+            for attempt in range(max_retries + 1):
+                try:
+                    with self._engine.begin() as connection:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE {PaperPositionRecord.__tablename__} "
+                            f"ADD COLUMN {column} {column_type}"
+                        )
+                    existing.add(column)
+                    break
+                except OperationalError as exc:
+                    if self._is_sqlite_duplicate_column_error(exc, column):
+                        existing.add(column)
+                        break
+                    if self._is_sqlite_locked_error(exc) and attempt < max_retries:
+                        delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
+                        logger.warning(
+                            "[paper position] SQLite realized P&L column backfill locked, "
+                            "retrying: %s (%s/%s, %.2fs)",
+                            column,
+                            attempt + 1,
+                            max_retries,
+                            delay,
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    raise
 
     def _ensure_decision_signal_outcome_benchmark_columns(self) -> None:
         """Add nullable benchmark columns to existing SQLite outcome tables.
@@ -5039,6 +5100,11 @@ class PaperPositionRecord(Base):
     stop_loss = Column(Float)
     target_price = Column(Float)
     status = Column(String(16), nullable=False, default='open', index=True)
+    # 生命周期内累计的已实现盈亏与卖出成本基数：平仓/减仓时按本仓位的均价累计，
+    # 不用按股票代码聚合全部流水（否则同代码重新开仓会改写历史已平仓行的盈亏）。
+    # 旧数据为 NULL，由服务层按本行的均价/平仓价回退计算。
+    realized_pnl = Column(Float)
+    realized_cost_basis = Column(Float)
     created_at = Column(DateTime, default=utc_naive_now, index=True)
     updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now)
 

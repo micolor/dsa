@@ -16,7 +16,7 @@ from src.config import Config
 from src.services import paper_notify as ps_notify
 from src.services import paper_service as ps
 from src.services.paper_service import PaperService, clear_bar_cache_for_tests
-from src.storage import DatabaseManager, DecisionSignalRecord, utc_naive_now
+from src.storage import DatabaseManager, DecisionSignalRecord, PaperPositionRecord, utc_naive_now
 
 
 def setup_function(_function):
@@ -265,6 +265,70 @@ def test_closed_position_realized_pnl_deducts_sell_fees(isolated_db, service):
     price_only = round((closed[0]["current_price"] - closed[0]["avg_cost"]) * closed[0]["quantity"], 2)
     sell_fee = round(sum(t["fee"] for t in trades if t["side"] == "sell"), 2)
     assert price_only - expected == pytest.approx(sell_fee, abs=0.01)
+
+
+def test_reopening_same_stock_keeps_closed_position_pnl_isolated(isolated_db, service):
+    """同一代码重新开仓，不能改写上一笔已平仓记录的盈亏。
+
+    旧实现按股票代码聚合账户全部买卖流水，第二次开仓的买入成本会被算进第一次
+    已平仓的 realized_pnl，导致历史盈亏随新开仓不断变化。
+    """
+    d1, d2, d3, d4 = (date(2026, 1, 5) + timedelta(days=offset) for offset in range(4))
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _seed_daily(isolated_db, "600519", d2, 110, 110, 110, 110)
+    _seed_daily(isolated_db, "600519", d3, 120, 120, 120, 120)
+    _seed_daily(isolated_db, "600519", d4, 130, 130, 130, 130)
+
+    buy1 = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    assert service.process_signal(buy1.id)["disposition"] == "opened"
+    sell1 = _make_signal(isolated_db, action="sell", created_at=datetime(2026, 1, 6))
+    assert service.process_signal(sell1.id)["disposition"] == "closed"
+    buy2 = _make_signal(isolated_db, action="buy", entry_high=120.0, created_at=datetime(2026, 1, 7))
+    assert service.process_signal(buy2.id)["disposition"] == "opened"
+    sell2 = _make_signal(isolated_db, action="sell", created_at=datetime(2026, 1, 8))
+    assert service.process_signal(sell2.id)["disposition"] == "closed"
+
+    account_id = service.get_or_create_account()["account_id"]
+    trades = service.get_trades(account_id, page=1, limit=100)["items"]
+
+    def lifecycle_pnl(buy_day: date, sell_day: date) -> float:
+        buy_cost = sum(
+            t["amount"] + t["fee"]
+            for t in trades
+            if t["side"] == "buy" and t["trade_date"] == buy_day.isoformat()
+        )
+        sell_net = sum(
+            t["amount"] - t["fee"]
+            for t in trades
+            if t["side"] == "sell" and t["trade_date"] == sell_day.isoformat()
+        )
+        return round(sell_net - buy_cost, 2)
+
+    expected_first = lifecycle_pnl(d1, d2)
+    expected_second = lifecycle_pnl(d3, d4)
+
+    closed = [p for p in service.get_positions(account_id) if p["status"] == "closed"]
+    assert len(closed) == 2
+    first = next(p for p in closed if p["avg_cost"] < 105)
+    second = next(p for p in closed if p["avg_cost"] > 115)
+    assert first["realized_pnl"] == pytest.approx(expected_first)
+    assert second["realized_pnl"] == pytest.approx(expected_second)
+    assert first["realized_pnl"] != pytest.approx(second["realized_pnl"])
+
+    # 旧数据没有持久化的 realized 字段时，按本行自己的均价/平仓价回退，
+    # 而不是重新拾起按代码聚合的旧口径。
+    rows = [p for p in service.paper_repo.list_positions(account_id) if p.status == "closed"]
+    first_row = next(p for p in rows if (p.avg_cost or 0) < 105)
+    with isolated_db.get_session() as session:
+        row = session.get(PaperPositionRecord, first_row.id)
+        row.realized_pnl = None
+        row.realized_cost_basis = None
+        session.commit()
+    refreshed = next(
+        p for p in service.get_positions(account_id)
+        if p["status"] == "closed" and p["avg_cost"] < 105
+    )
+    assert refreshed["realized_pnl"] == pytest.approx(expected_first)
 
 
 def test_process_signal_dedup(isolated_db, service):
