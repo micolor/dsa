@@ -94,6 +94,8 @@ describe('PaperTradingPage', () => {
     expect(screen.getAllByText('1,000,000').length).toBeGreaterThan(0);
     expect(screen.getByText('No positions')).toBeInTheDocument();
     expect(screen.getByText('No equity data')).toBeInTheDocument();
+    // 没有已平仓记录时，已平仓切换项不可点。
+    expect(screen.getByRole('button', { name: /^Closed/ })).toBeDisabled();
   });
 
   it('shows a page-level retry when the initial load fails', async () => {
@@ -188,6 +190,72 @@ describe('PaperTradingPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Submit analysis' }));
     await waitFor(() => expect(mockAnalyzeAsync).toHaveBeenCalledTimes(1));
     expect(mockAnalyzeAsync).toHaveBeenCalledWith(expect.objectContaining({ stockCode: '600519' }));
+  });
+
+  it('switches the position ledger between open and closed instead of stacking both', async () => {
+    mockGetSnapshot.mockResolvedValue({
+      ...emptySnapshot,
+      marketValue: 11000,
+      netValue: 1011000,
+      openPositionCount: 1,
+    });
+    mockGetPositions.mockResolvedValue([
+      {
+        stockCode: '600519',
+        stockName: '贵州茅台',
+        market: 'cn',
+        quantity: 100,
+        avgCost: 100,
+        currentPrice: 110,
+        marketValue: 11000,
+        entryDate: '2026-01-05',
+        stopLoss: 95,
+        targetPrice: 115,
+        status: 'open',
+      },
+      {
+        stockCode: '688608',
+        stockName: '恒玄科技',
+        market: 'cn',
+        quantity: 100,
+        avgCost: 124.13,
+        currentPrice: 129.25,
+        marketValue: 12925,
+        entryDate: '2026-12-16',
+        stopLoss: null,
+        targetPrice: null,
+        status: 'closed',
+        realizedPnl: 500.29,
+        realizedPnlPct: 4.03,
+      },
+    ]);
+
+    render(
+      <UiLanguageProvider>
+        <PaperTradingPage />
+      </UiLanguageProvider>
+    );
+
+    await waitFor(() => expect(screen.getByText('贵州茅台')).toBeInTheDocument());
+    // 默认只渲染当前持仓，已平仓不再堆在下方。
+    expect(screen.queryByText('恒玄科技')).not.toBeInTheDocument();
+    const openSwitch = screen.getByRole('button', { name: /^Open/ });
+    const closedSwitch = screen.getByRole('button', { name: /^Closed/ });
+    expect(openSwitch).toHaveAttribute('aria-pressed', 'true');
+    expect(closedSwitch).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText('+1,000')).toBeInTheDocument();
+
+    fireEvent.click(closedSwitch);
+    await waitFor(() => expect(screen.getByText('恒玄科技')).toBeInTheDocument());
+    // 一次只显示一组：切换后当前持仓被卸载。
+    expect(screen.queryByText('贵州茅台')).not.toBeInTheDocument();
+    expect(closedSwitch).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/Win rate/)).toHaveTextContent('100.0%');
+    expect(screen.getByText(/Total realized/)).toHaveTextContent('+500.29');
+
+    fireEvent.click(openSwitch);
+    await waitFor(() => expect(screen.getByText('贵州茅台')).toBeInTheDocument());
+    expect(screen.queryByText('恒玄科技')).not.toBeInTheDocument();
   });
 
   it('switches between positions, signals and trades tabs', async () => {

@@ -14,6 +14,15 @@ import { PaperRecordsList } from '../components/paper/PaperRecordsList';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { formatUiText } from '../i18n/uiText';
 import { PAPER_TRADING_TEXT } from '../locales/featureText';
+import { pnlToneClass } from '../utils/pnlTone';
+import {
+  buildClosedPositionRows,
+  buildOpenPositionRows,
+  signedNumber,
+  signedPct,
+  summarizeClosedPositions,
+  summarizeOpenPositions,
+} from '../utils/paperFormat';
 import { isFundSymbol } from '../utils/portfolioFormat';
 import type { PaperAccount, PaperPosition, PaperSignalRecord, PaperSnapshot, PaperTrade } from '../types/paper';
 
@@ -44,6 +53,7 @@ export const PaperTradingPage: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
   const [backfillFrom, setBackfillFrom] = useState('');
   const [activeSection, setActiveSection] = useState<'positions' | 'signals' | 'trades'>('positions');
+  const [positionStatus, setPositionStatus] = useState<'open' | 'closed'>('open');
   const [detailPosition, setDetailPosition] = useState<PaperPosition | null>(null);
   const [analyzingCode, setAnalyzingCode] = useState<string | null>(null);
   const [analysisNotice, setAnalysisNotice] = useState<{ variant: 'success' | 'warning'; message: string } | null>(null);
@@ -233,14 +243,25 @@ export const PaperTradingPage: React.FC = () => {
 
   const openPositions = positions.filter((p) => p.status === 'open');
   const closedPositions = positions.filter((p) => p.status === 'closed');
+  const openRows = buildOpenPositionRows(openPositions, snapshot?.netValue ?? null);
+  const closedRows = buildClosedPositionRows(closedPositions);
+  const openSummary = summarizeOpenPositions(openRows);
+  const closedSummary = summarizeClosedPositions(closedRows);
+  // 已平仓为空时停在「持仓中」，避免按钮禁用后仍显示一个空账本。
+  const effectivePositionStatus = positionStatus === 'closed' && closedPositions.length > 0 ? 'closed' : 'open';
+  const openSummaryTone = openSummary.totalPnl === 0 ? 'text-secondary-text' : pnlToneClass(openSummary.totalPnl);
+  const closedSummaryTone = closedSummary.totalRealized === 0
+    ? 'text-secondary-text'
+    : pnlToneClass(closedSummary.totalRealized);
   const latestPoint = curve.length > 0 ? curve[curve.length - 1] : null;
   const statusLabel = account?.status === 'active'
     ? text.statusActive
     : account?.status === 'archived'
       ? text.statusArchived
       : account?.status;
+  // 持仓页的计数和汇总由下方状态切换展示，顶部不再重复。
   const summary = activeSection === 'positions'
-    ? formatUiText(text.positionsSummary, { open: openPositions.length, closed: closedPositions.length })
+    ? null
     : formatUiText(text.totalCount, { total: activeSection === 'signals' ? signalTotal : tradeTotal });
 
   // 成功提示（回填 / 刷新）几秒后自动消失；鼠标悬停或键盘焦点停留在其上时暂停计时。
@@ -409,25 +430,95 @@ export const PaperTradingPage: React.FC = () => {
               </button>
             ))}
           </div>
-          <span className="text-[11px] text-secondary-text">{summary}</span>
+          {summary ? <span className="text-[11px] text-secondary-text">{summary}</span> : null}
         </div>
 
         <div className="p-4 sm:p-5">
           {activeSection === 'positions' ? (
-            <>
-              <PaperOpenPositions
-                positions={openPositions}
-                language={language}
-                netValue={snapshot?.netValue ?? null}
-                hasClosed={closedPositions.length > 0}
-                onSelect={handleSelectPosition}
-              />
-              <PaperClosedPositions
-                positions={closedPositions}
-                language={language}
-                onSelect={handleSelectPosition}
-              />
-            </>
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-3">
+                <div
+                  role="group"
+                  aria-label={text.positionScopeAria}
+                  className="inline-flex items-center gap-0.5 rounded-lg border border-border/60 bg-base/40 p-0.5"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={effectivePositionStatus === 'open'}
+                    onClick={() => setPositionStatus('open')}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition-colors ${
+                      effectivePositionStatus === 'open'
+                        ? 'bg-[var(--nav-active-bg)] text-[hsl(var(--primary))]'
+                        : 'text-secondary-text hover:text-foreground'
+                    }`}
+                  >
+                    {text.openPositionsTab}
+                    <span className="tabular-nums opacity-60">{openPositions.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={effectivePositionStatus === 'closed'}
+                    onClick={() => setPositionStatus('closed')}
+                    disabled={closedPositions.length === 0}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                      effectivePositionStatus === 'closed'
+                        ? 'bg-[var(--nav-active-bg)] text-[hsl(var(--primary))]'
+                        : 'text-secondary-text hover:text-foreground'
+                    }`}
+                  >
+                    {text.closedPositionsTab}
+                    <span className="tabular-nums opacity-60">{closedPositions.length}</span>
+                  </button>
+                </div>
+
+                {effectivePositionStatus === 'open' ? (
+                  openRows.length > 0 ? (
+                    <span className="text-xs text-secondary-text">
+                      {text.unrealizedPnl}{' '}
+                      <span className={`font-medium tabular-nums ${openSummaryTone}`}>
+                        {signedNumber(openSummary.totalPnl)}
+                      </span>
+                      {openSummary.totalPct == null ? null : (
+                        <span className={`ml-1 tabular-nums ${openSummaryTone}`}>
+                          ({signedPct(openSummary.totalPct)})
+                        </span>
+                      )}
+                    </span>
+                  ) : null
+                ) : (
+                  <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-secondary-text">
+                    <span>
+                      {text.winRate}{' '}
+                      <span className="font-medium text-foreground">
+                        {closedSummary.winRatePct == null ? '-' : `${closedSummary.winRatePct.toFixed(1)}%`}
+                      </span>
+                    </span>
+                    <span>
+                      {text.totalRealized}{' '}
+                      <span className={`font-medium tabular-nums ${closedSummaryTone}`}>
+                        {signedNumber(closedSummary.totalRealized)}
+                      </span>
+                    </span>
+                  </span>
+                )}
+              </div>
+
+              {effectivePositionStatus === 'open' ? (
+                <PaperOpenPositions
+                  positions={openPositions}
+                  language={language}
+                  netValue={snapshot?.netValue ?? null}
+                  hasClosed={closedPositions.length > 0}
+                  onSelect={handleSelectPosition}
+                />
+              ) : (
+                <PaperClosedPositions
+                  positions={closedPositions}
+                  language={language}
+                  onSelect={handleSelectPosition}
+                />
+              )}
+            </div>
           ) : (
             <PaperRecordsList
               mode={activeSection}

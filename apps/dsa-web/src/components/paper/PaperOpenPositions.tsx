@@ -1,11 +1,11 @@
 import type React from 'react';
 import { ChevronRight, Wallet } from 'lucide-react';
-import { Badge, EmptyState } from '../common';
+import { EmptyState } from '../common';
 import type { PaperPosition } from '../../types/paper';
 import type { UiLanguage } from '../../i18n/uiText';
 import { PAPER_TRADING_TEXT } from '../../locales/featureText';
 import { pnlToneClass } from '../../utils/pnlTone';
-import { signedNumber, signedPct } from '../../utils/paperFormat';
+import { buildOpenPositionRows, signedNumber, signedPct } from '../../utils/paperFormat';
 import { isStockCodeRedundantWithName } from '../../utils/stockName';
 import { PaperRiskTrack } from './PaperRiskTrack';
 
@@ -19,30 +19,6 @@ type Props = {
   /** 点击/回车打开持仓详情；不传时整行保持只读。 */
   onSelect?: (position: PaperPosition) => void;
 };
-
-type PositionRow = PaperPosition & {
-  pnl: number | null;
-  pnlPct: number | null;
-  weightPct: number | null;
-};
-
-function buildRows(positions: PaperPosition[], netValue?: number | null): PositionRow[] {
-  return positions
-    .filter((position) => position.status === 'open')
-    .map((position) => {
-      const { avgCost: cost, currentPrice: price, quantity } = position;
-      const pnl = cost != null && price != null ? (price - cost) * quantity : null;
-      const pnlPct = cost != null && price != null && cost !== 0
-        ? ((price - cost) / cost) * 100
-        : null;
-      // 仓位占比帮用户判断集中度：单只占净值多少，比只看市值更直观。
-      // 总资产缺失或为 0 时不显示，避免出现 Infinity / NaN。
-      const weightPct = netValue != null && netValue > 0 && position.marketValue != null
-        ? (position.marketValue / netValue) * 100
-        : null;
-      return { ...position, pnl, pnlPct, weightPct };
-    });
-}
 
 // 桌面端列模板；移动端整行退化为「标题 + 两列指标 + 风控轨迹」，同一份 DOM，
 // 不再同时渲染「桌面表格 + 移动卡片」两套节点。
@@ -81,7 +57,7 @@ export const PaperOpenPositions: React.FC<Props> = ({
   onSelect,
 }) => {
   const text = PAPER_TRADING_TEXT[language];
-  const rows = buildRows(positions, netValue);
+  const rows = buildOpenPositionRows(positions, netValue);
 
   if (rows.length === 0) {
     // 有已平仓记录时空仓只是「当前没仓位」，一行提示即可；再叠一个整块空态会把
@@ -104,27 +80,8 @@ export const PaperOpenPositions: React.FC<Props> = ({
     );
   }
 
-  const totalPnl = rows.reduce((sum, row) => sum + (row.pnl ?? 0), 0);
-  const totalCost = rows.reduce((sum, row) => sum + (row.avgCost ?? 0) * row.quantity, 0);
-  const totalPct = totalCost > 0 ? (totalPnl / totalCost) * 100 : null;
-  const totalTone = totalPnl === 0 ? 'text-secondary-text' : pnlToneClass(totalPnl);
-
   return (
     <div>
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 pb-2">
-        <h3 className="text-sm font-semibold text-foreground">
-          {text.currentPositions}
-          <span className="ml-1.5 text-xs font-normal text-secondary-text">({rows.length})</span>
-        </h3>
-        <span className="text-xs text-secondary-text">
-          {text.unrealizedPnl}{' '}
-          <span className={`font-medium tabular-nums ${totalTone}`}>{signedNumber(totalPnl)}</span>
-          {totalPct == null ? null : (
-            <span className={`ml-1 tabular-nums ${totalTone}`}>({signedPct(totalPct)})</span>
-          )}
-        </span>
-      </div>
-
       <div className={`hidden border-b border-border/60 pb-2 text-left text-[11px] font-medium text-secondary-text md:grid ${ROW_GRID}`}>
         <span>{text.stock}</span>
         <span className="text-right">{text.quantity}</span>
@@ -172,8 +129,7 @@ export const PaperOpenPositions: React.FC<Props> = ({
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {/* 整个列表都是持仓，「Open」只是状态确认，放回标的旁边即可，不再单占一列。 */}
-                  <Badge variant="success">{text.open}</Badge>
+                  {/* 列表已由顶部状态切换限定为「持仓中」，行内不再重复状态徽章。 */}
                   {onSelect ? <ChevronRight className="h-4 w-4 text-secondary-text/60" aria-hidden="true" /> : null}
                 </div>
               </div>
