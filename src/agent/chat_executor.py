@@ -128,6 +128,7 @@ class AgentChatExecutor:
                 max_wall_clock_seconds=self.timeout_seconds,
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
+                allowed_tool_names=turn.prepared.allowed_tool_names,
             )
         )
         total_tokens = 0

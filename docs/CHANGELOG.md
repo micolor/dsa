@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 问股新增轻量意图分层与按意图裁剪工具集：`classify_chat_intent` 将单 Agent 回合分为 `quote`（仅行情/公司信息）、`technical`（技术/量价/筹码/资金流）、`compare`（多股对比）、`site`（站点数据与操作）和 `general`（闲聊），并在提示词中注入对应回答模式；`quote` 仅暴露 2 个工具、`technical`/`compare` 10 个、`full` 15 个、明显问候 0 个，避免简单问价也携带全部 74 个工具或跑完整四阶段。`quote`/`technical`/`compare` 仍走单 Agent，只有 `full` 进入多 Agent 流水线；中文名称比较会注入已解析的代码映射，避免模型猜代码
+- [改进] 问股工具结果统一限制在 16000 字节以内：超过上限的 JSON 结果返回合法摘要信封（`_truncated` / `_original_bytes` / `_fields` / `_preview` / `_hint`），原始文本保留 UTF-8 安全前缀与截断标记，并提示模型缩小查询范围、降低 `limit` 或增加过滤条件后重试
+- [改进] 问股输入区交互优化：生成期间输入框保持可编辑，支持排队发送下一条消息（单槽、可取消、同会话结束后自动发送，停止或报错/切换会话时丢弃）；上下文压缩增加「全局」标记与「对所有会话生效」说明；顶部「发送」按钮更名为「推送到通知渠道」以避免与对话发送混淆
 - [修复] 问股对话中出现唯一的新股票代码（如「300750 怎么样」「300750 能买吗」）时仍沿用旧标的分析：前端上下文与后端 `stock_scope` 都只在命中「换成/分析/看看」等切换词时切股。现在单只新代码（非比较消息）默认切到新标的，比较意图和旧代码单独出现的行为保持不变
 - [修复] 问股默认链路无法按股票名称/别名识别标的（如「分析贵州茅台」不会进入 multi 流水线，且未把代码注入上下文）：复用本地 `stocks.index.json` 名称与别名（并保留 `STOCK_NAME_MAP` 兜底）做离线解析，同名 CN/HK 两地上市优先 CN，多只 CN 重名时不猜测；`route_chat_intent` 同步支持名称引用，并修正 `刷新` 误伤「刷新高」、`多少` 把报价问句拉进 multi 的问题（带显式标的的简单报价与无当前标的的纯名称多股比较留在单 Agent）
 - [修复] `AGENT_ARCH=multi` 时从报告页「追问 AI」带入的 `previous_analysis_summary` / `previous_strategy` / `previous_price` / `previous_change_pct` 被多 Agent 编排器丢弃：现在与 single 路径共用同一格式化段并注入各阶段 Agent 提示词，显式切股时仍会清理旧上下文

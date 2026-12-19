@@ -12,7 +12,7 @@ import json
 import inspect
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +250,18 @@ class ToolRegistry:
     def list_names(self) -> List[str]:
         """Return all registered tool names."""
         return list(self._tools.keys())
+
+    def filtered(self, allowed_names: Iterable[str]) -> "ToolRegistry":
+        """Return a new registry containing only the allowed registered names.
+
+        Registration order is preserved; unknown names are ignored.
+        """
+        allowed = set(allowed_names)
+        registry = ToolRegistry()
+        for name, tool_def in self._tools.items():
+            if name in allowed:
+                registry.register(tool_def)
+        return registry
 
     def __len__(self) -> int:
         return len(self._tools)

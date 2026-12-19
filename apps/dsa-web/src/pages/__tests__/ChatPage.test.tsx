@@ -642,6 +642,9 @@ describe('ChatPage', () => {
     );
 
     const compressionToggle = await screen.findByRole('checkbox', { name: /上下文压缩/ });
+    // 上下文压缩是全局设置：输入区必须显式标出「全局」并说明作用范围。
+    expect(screen.getByText('全局', { exact: true })).toBeInTheDocument();
+    expect(screen.getByTitle('对所有会话生效')).toBeInTheDocument();
 
     await waitFor(() => {
       expect(compressionToggle).not.toBeDisabled();
@@ -773,7 +776,12 @@ describe('ChatPage', () => {
     // Buttons always render (reserved space keeps layout stable on session switch);
     // they are disabled while the session has no messages.
     expect(screen.getByRole('button', { name: '导出会话为 Markdown 文件' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: '发送到已配置的通知机器人/邮箱' })).toBeDisabled();
+    const pushButton = screen.getByRole('button', { name: '发送到已配置的通知机器人/邮箱' });
+    expect(pushButton).toBeDisabled();
+    // 顶部按钮只负责把会话推送到通知渠道，可见文案不能再和输入框的「发送」混用。
+    expect(pushButton).toHaveTextContent('推送到通知渠道');
+    expect(pushButton).not.toHaveTextContent('发送');
+    expect(screen.getByRole('button', { name: '发送' })).toBeInTheDocument();
   });
 
   it('exports the current session from the header action', async () => {
@@ -2602,6 +2610,168 @@ describe('ChatPage', () => {
 
     expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
   });
+
+  it('keeps the composer editable and offers queueing while a reply is generating', async () => {
+    mockStoreState.loading = true;
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    await waitFor(() => expect(input).toBeEnabled());
+    expect(screen.getByRole('button', { name: '停止分析' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '排队发送' })).not.toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: '下一轮问题' } });
+
+    expect(input).toHaveValue('下一轮问题');
+    expect(screen.getByRole('button', { name: '排队发送' })).toBeEnabled();
+  });
+
+  it('queues the next message during loading and auto-sends it after the turn finishes', async () => {
+    mockStoreState.loading = true;
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: '下一轮问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '排队发送' }));
+
+    expect(screen.getByTestId('chat-queued-message')).toHaveTextContent('下一轮问题');
+    expect(input).toHaveValue('');
+    expect(screen.getByRole('button', { name: '取消排队' })).toBeInTheDocument();
+    expect(mockStartStream).not.toHaveBeenCalled();
+
+    mockStoreState.loading = false;
+    fireEvent.change(input, { target: { value: '继续输入' } });
+
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledTimes(1));
+    expect(mockStartStream.mock.calls[0][0]).toEqual(expect.objectContaining({
+      message: '下一轮问题',
+      session_id: 'session-1',
+    }));
+    expect(screen.queryByTestId('chat-queued-message')).not.toBeInTheDocument();
+    // 排队消息自动发出时，不能顺手擦掉用户已经在输入框里写的下一段草稿。
+    expect(input).toHaveValue('继续输入');
+  });
+
+  it('preserves an attached image and selected skills when a queued message auto-sends', async () => {
+    mockGetSkills.mockResolvedValue({
+      skills: [
+        { id: 'bull_trend', name: '趋势分析', description: '默认趋势' },
+        { id: 'ma_golden_cross', name: '均线金叉', description: '均线交叉' },
+      ],
+      default_skill_id: 'bull_trend',
+    });
+    mockStoreState.loading = true;
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: '均线金叉' }));
+    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'shot.png', { type: 'image/png' });
+    fireEvent.paste(screen.getByRole('textbox'), {
+      clipboardData: { files: [file], items: [], types: ['Files'] },
+    });
+    await screen.findByAltText('待发送的图片');
+    const input = screen.getByPlaceholderText(/分析 600519/);
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: '带图继续问' } });
+    fireEvent.click(screen.getByRole('button', { name: '排队发送' }));
+
+    expect(screen.getByTestId('chat-queued-message')).toHaveTextContent('带图继续问');
+    expect(screen.getByTestId('chat-queued-message')).toHaveTextContent('含图片');
+    expect(screen.queryByAltText('待发送的图片')).not.toBeInTheDocument();
+
+    mockStoreState.loading = false;
+    fireEvent.change(input, { target: { value: 'x' } });
+
+    await waitFor(() => expect(mockStartStream).toHaveBeenCalledTimes(1));
+    const [payload, meta] = mockStartStream.mock.calls[0];
+    expect(payload).toEqual(expect.objectContaining({
+      message: '带图继续问',
+      skills: ['bull_trend', 'ma_golden_cross'],
+      image_mime: 'image/png',
+      image_base64: 'iVBORw==',
+    }));
+    expect(meta).toEqual(expect.objectContaining({
+      imageDataUrl: 'data:image/png;base64,iVBORw==',
+    }));
+  });
+
+  it('drops a queued message when the user stops the current turn', async () => {
+    mockStoreState.loading = true;
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: '停止前排队' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    expect(screen.getByTestId('chat-queued-message')).toHaveTextContent('停止前排队');
+
+    fireEvent.click(screen.getByRole('button', { name: '停止分析' }));
+
+    expect(mockStopStream).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('chat-queued-message')).not.toBeInTheDocument();
+
+    mockStoreState.loading = false;
+    fireEvent.change(input, { target: { value: 'x' } });
+    await act(async () => {});
+    expect(mockStartStream).not.toHaveBeenCalled();
+  });
+
+  it('drops a queued message when switching sessions', async () => {
+    mockStoreState.loading = true;
+    mockStoreState.sessions = [
+      ...mockStoreState.sessions,
+      {
+        session_id: 'session-2',
+        title: '另一条对话',
+        message_count: 1,
+        created_at: '2026-03-15T10:00:00Z',
+        last_active: '2026-03-15T10:05:00Z',
+      },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByPlaceholderText(/分析 600519/);
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: '切换前排队' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('chat-queued-message')).toHaveTextContent('切换前排队');
+
+    fireEvent.click(screen.getByRole('button', { name: /切换到对话 另一条对话/ }));
+    expect(mockSwitchSession).toHaveBeenCalledWith('session-2');
+    expect(screen.queryByTestId('chat-queued-message')).not.toBeInTheDocument();
+
+    await act(async () => {});
+    mockStoreState.loading = false;
+    fireEvent.change(screen.getByPlaceholderText(/分析 600519/), { target: { value: 'x' } });
+    await act(async () => {});
+    expect(mockStartStream).not.toHaveBeenCalled();
+  });
 });
 
 describe('extractStockCodeFromMessage', () => {
@@ -3343,8 +3513,7 @@ describe('chat composer image input', () => {
     // 手法说明：这个 stubbed store 是个普通函数、没有订阅，改 mockStoreState 不会自己触发
     // 重渲染（本文件其它用例都在 render 之前改它）。所以下面两处 fireEvent.change 只是借
     // textarea 的 onChange → setInput 强制重渲染一次，让组件重读 mockStoreState；'x' / 'xy'
-    // 是任意值，断言不依赖它们。副作用是：它向一个此刻渲染成 disabled 的 textarea 派发
-    // change（真实浏览器不会这样做），这里只关心「重读」这一个效果。
+    // 是任意值，断言不依赖它们。
     mockStoreState.loading = true;
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'x' } });
     expect(screen.getByText('正在读取图片…')).toBeInTheDocument();

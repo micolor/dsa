@@ -22,6 +22,12 @@ from src.agent.tools.registry import ToolRegistry
 logger = logging.getLogger(__name__)
 
 _SUMMARY_LIMIT = 500
+DEFAULT_TOOL_RESULT_MAX_BYTES = 16000
+TOOL_RESULT_TRUNCATION_HINT = (
+    "工具结果过大，已截断；请缩小查询范围、降低 limit 参数或增加过滤条件后重新查询。"
+)
+_SHORT_TRUNCATION_HINT = "结果过大已截断，请缩小查询范围或降低 limit 后重试。"
+_ASCII_TRUNCATION_HINT = "Result too large and truncated; narrow the query, reduce limit, or add filters."
 _TOKEN_PATTERN = re.compile(
     r"(?i)\b(?:sk|pk|ghp|gho|github_pat|xox[baprs]?|bearer)[-_a-z0-9]{12,}\b"
 )
@@ -126,6 +132,152 @@ def serialize_tool_result(result: Any) -> str:
         except (TypeError, ValueError):
             return str(result)
     return str(result)
+
+
+def _decode_utf8_prefix(raw: bytes, max_bytes: int) -> str:
+    """Decode at most ``max_bytes`` bytes from ``raw`` without splitting characters."""
+    if max_bytes <= 0 or not raw:
+        return ""
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8", errors="ignore")
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _json_byte_length(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _dump_truncation_envelope(envelope: Dict[str, Any]) -> str:
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _summarize_json_fields(payload: Any, *, max_items: int = 100) -> Any:
+    if isinstance(payload, list):
+        return {"type": "array", "length": len(payload)}
+    if isinstance(payload, dict):
+        keys = list(payload.keys())
+        if max_items <= 0:
+            return [f"...({len(keys)} keys)"] if keys else []
+        if len(keys) <= max_items:
+            return keys
+        return keys[:max_items] + [f"...(+{len(keys) - max_items} more)"]
+    return []
+
+
+def _build_json_truncation_envelope(
+    payload: Any,
+    raw_text: bytes,
+    original_bytes: int,
+    max_bytes: int,
+) -> str:
+    """Build a valid JSON truncation envelope that fits within ``max_bytes``."""
+    configs: List[tuple[Any, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for hint in (TOOL_RESULT_TRUNCATION_HINT, _SHORT_TRUNCATION_HINT, _ASCII_TRUNCATION_HINT, ""):
+        for max_items in (100, 20, 5, 1, 0):
+            fields = _summarize_json_fields(payload, max_items=max_items)
+            config_key = (
+                json.dumps(fields, ensure_ascii=False, sort_keys=True, default=str),
+                hint,
+            )
+            if config_key in seen:
+                continue
+            seen.add(config_key)
+            configs.append((fields, hint))
+
+    for fields, hint in configs:
+        envelope = {
+            "_truncated": True,
+            "_original_bytes": original_bytes,
+            "_max_bytes": max_bytes,
+            "_fields": fields,
+            "_preview": "",
+            "_hint": hint,
+        }
+        base_text = _dump_truncation_envelope(envelope)
+        base_size = _json_byte_length(base_text)
+        if base_size > max_bytes:
+            continue
+
+        # Binary search the largest UTF-8-safe preview prefix that still fits.
+        low = 0
+        high = max_bytes - base_size
+        best_text = base_text
+        while low <= high:
+            mid = (low + high) // 2
+            envelope["_preview"] = _decode_utf8_prefix(raw_text, mid)
+            candidate = _dump_truncation_envelope(envelope)
+            if _json_byte_length(candidate) <= max_bytes:
+                best_text = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best_text
+
+    # Very small cap: degrade gracefully while keeping output valid UTF-8 and within cap.
+    for core in (
+        {
+            "_truncated": True,
+            "_original_bytes": original_bytes,
+            "_max_bytes": max_bytes,
+            "_hint": _ASCII_TRUNCATION_HINT,
+        },
+        {"_truncated": True, "_original_bytes": original_bytes, "_max_bytes": max_bytes},
+        {"_truncated": True},
+    ):
+        text = _dump_truncation_envelope(core)
+        if _json_byte_length(text) <= max_bytes:
+            return text
+    return _decode_utf8_prefix(_dump_truncation_envelope({"_truncated": True}).encode("utf-8"), max_bytes)
+
+
+def _truncate_raw_tool_result(raw: bytes, original_bytes: int, max_bytes: int) -> str:
+    markers = [
+        f"\n...[truncated: original_bytes={original_bytes}, max_bytes={max_bytes}; "
+        f"{TOOL_RESULT_TRUNCATION_HINT}]",
+        f"\n...[truncated original_bytes={original_bytes} max_bytes={max_bytes}]",
+        "\n...<truncated>",
+    ]
+    for marker in markers:
+        marker_bytes = _json_byte_length(marker)
+        if marker_bytes <= max_bytes:
+            prefix = _decode_utf8_prefix(raw, max_bytes - marker_bytes)
+            return f"{prefix}{marker}"
+    return _decode_utf8_prefix(markers[-1].lstrip("\n").encode("utf-8"), max_bytes)
+
+
+def truncate_tool_result(
+    result_text: str,
+    max_bytes: int = DEFAULT_TOOL_RESULT_MAX_BYTES,
+) -> str:
+    """Cap a serialized tool result to at most ``max_bytes`` UTF-8 bytes.
+
+    JSON object/array results are replaced by a valid JSON envelope carrying
+    truncation metadata and a safe preview.  Raw text results keep a safe
+    UTF-8 prefix followed by a truncation marker.  ``max_bytes <= 0`` disables
+    truncation.
+    """
+    if not isinstance(result_text, str):
+        result_text = serialize_tool_result(result_text)
+    max_bytes = int(max_bytes)
+    if max_bytes <= 0:
+        return result_text
+
+    raw = result_text.encode("utf-8")
+    original_bytes = len(raw)
+    if original_bytes <= max_bytes:
+        return result_text
+
+    stripped = result_text.lstrip()
+    if stripped[:1] in ("{", "["):
+        try:
+            parsed = json.loads(result_text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return _build_json_truncation_envelope(parsed, raw, original_bytes, max_bytes)
+
+    return _truncate_raw_tool_result(raw, original_bytes, max_bytes)
 
 
 def _normalize_tool_stock_code(value: Any) -> Any:
@@ -305,14 +457,23 @@ def execute_runner_tool_call(
     tool_registry: ToolRegistry,
     stock_scope: Any = None,
     non_retriable_tool_results: Optional[Dict[str, str]] = None,
+    max_result_bytes: Optional[int] = None,
 ) -> tuple[Any, str, bool, float, bool, Optional[Dict[str, Any]]]:
-    """Execute a single tool call using the legacy runner semantics."""
+    """Execute a single tool call using the legacy runner semantics.
+
+    ``max_result_bytes`` caps the serialized result fed back to the LLM.
+    ``None`` uses :data:`DEFAULT_TOOL_RESULT_MAX_BYTES`; values ``<= 0``
+    disable truncation for backward-compatible raw callers.
+    """
+    effective_max_bytes = (
+        DEFAULT_TOOL_RESULT_MAX_BYTES if max_result_bytes is None else int(max_result_bytes)
+    )
     t0 = time.time()
     cache_key = _build_tool_cache_key(tool_call.name, tool_call.arguments)
     guard_result = _guard_tool_stock_scope(tool_registry, tool_call.name, tool_call.arguments, stock_scope)
     if guard_result is not None:
         dur = round(time.time() - t0, 2)
-        result_str = serialize_tool_result(guard_result)
+        result_str = truncate_tool_result(serialize_tool_result(guard_result), effective_max_bytes)
         if cache_key and non_retriable_tool_results is not None:
             non_retriable_tool_results[cache_key] = result_str
         logger.warning(
@@ -331,16 +492,19 @@ def execute_runner_tool_call(
             tool_call.name,
             tool_call.arguments,
         )
-        return tool_call, non_retriable_tool_results[cache_key], False, dur, True, None
+        cached_result = non_retriable_tool_results[cache_key]
+        if effective_max_bytes > 0:
+            cached_result = truncate_tool_result(cached_result, effective_max_bytes)
+        return tool_call, cached_result, False, dur, True, None
 
     try:
         res = tool_registry.execute(tool_call.name, **tool_call.arguments)
-        res_str = serialize_tool_result(res)
+        res_str = truncate_tool_result(serialize_tool_result(res), effective_max_bytes)
         ok = True
         if cache_key and non_retriable_tool_results is not None and _is_non_retriable_tool_result(res):
             non_retriable_tool_results[cache_key] = res_str
     except Exception as e:
-        res_str = json.dumps({"error": str(e)})
+        res_str = truncate_tool_result(json.dumps({"error": str(e)}), effective_max_bytes)
         ok = False
         logger.warning("Tool '%s' failed: %s", tool_call.name, e)
     dur = round(time.time() - t0, 2)

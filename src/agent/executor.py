@@ -18,15 +18,19 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.config import get_config
 from src.agent.chat_context import build_agent_chat_context_bundle, build_visible_chat_history
+from src.agent.chat_intent_router import (
+    allowed_tool_names_for_intent,
+    classify_chat_intent,
+)
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.provider_trace import persist_provider_trace_turns
 from src.agent.runner import run_agent_loop, parse_dashboard_json
 from src.agent.runtime_facts import AgentRuntimeFacts
-from src.agent.stock_scope import StockScope, resolve_stock_scope
+from src.agent.stock_scope import StockScope, extract_stock_references, resolve_stock_scope
 from src.storage import get_db
 from src.agent.tools.registry import ToolRegistry
 from src.report_language import normalize_report_language
@@ -403,6 +407,29 @@ CHAT_RESPONSE_STYLE_SECTION = """## 回答优先级（先于下面的分析流�
 
 """
 
+CHAT_INTENT_MODE_PROMPT_SECTIONS = {
+    "quote": """## 回答模式：quote（报价/公司信息）
+
+用户只问行情报价或公司基本信息。只调用 get_realtime_quote（必要时 get_stock_info）获取真实数据，用 1-3 句话直接回答；不要执行四阶段分析流程，不要调用新闻、筹码、战法或回测工具。""",
+    "technical": """## 回答模式：technical（技术面）
+
+用户只问技术面/走势/量价/筹码/资金流。只调用需要的技术、量能、筹码、资金流工具（如 get_daily_history、analyze_trend、calculate_ma、get_volume_analysis、analyze_pattern、get_chip_distribution、get_capital_flow）；不要强行执行四阶段、新闻或基本面流程；简明给出关键价位（支撑/压力）和结论。""",
+    "compare": """## 回答模式：compare（多股对比）
+
+用户要比较多个标的。必须分析用户提到的每一只股票，为每只都获取可比的真实数据（行情、技术/量价等）；输出紧凑的对比表和相对强弱结论；不要只分析第一只股票。""",
+    "site": """## 回答模式：site（站点数据/操作）
+
+用户询问或操作 DSA 站点数据。优先使用匹配的 get_*_view、站点操作或后台任务工具，基于真实工具返回回答；除非用户明确还要个股分析，否则不要执行个股四阶段流程。""",
+}
+
+
+def build_chat_intent_prompt_section(mode: str) -> str:
+    """Return the concise mode prompt section for modes that need one."""
+    section = CHAT_INTENT_MODE_PROMPT_SECTIONS.get(str(mode or "").strip().lower(), "")
+    if not section:
+        return ""
+    return f"\n\n{section}\n"
+
 LEGACY_DEFAULT_CHAT_SYSTEM_PROMPT = CHAT_RESPONSE_STYLE_SECTION + """你是一位专注于趋势交易的{market_role}投资分析 Agent，拥有数据工具和交易技能，负责解答用户的股票投资问题。
 
 {market_guidelines}
@@ -577,6 +604,8 @@ class PreparedAgentChat:
     system_prompt: str
     history_messages: List[Dict[str, Any]]
     stock_scope: Optional[StockScope]
+    intent_mode: str = "general"
+    allowed_tool_names: Optional[Tuple[str, ...]] = None
 
 
 def format_previous_analysis_context_section(context: Optional[Dict[str, Any]]) -> str:
@@ -628,6 +657,12 @@ def prepare_agent_chat(
         strict_initial_scope=strict_initial_stock_scope,
     )
     effective_context = scope_resolution.effective_context
+    intent_mode = classify_chat_intent(message, effective_context or context)
+    allowed_tool_names = (
+        None
+        if use_codex_prompt
+        else allowed_tool_names_for_intent(intent_mode, message)
+    )
 
     skills_section = ""
     if skill_instructions:
@@ -654,6 +689,9 @@ def prepare_agent_chat(
     # 否则模型会调用不存在/已撤销的工具。``config`` 可能为 None，默认视为开启。
     if not bool(getattr(config, "agent_chat_site_operations_enabled", True)):
         system_prompt = f"{system_prompt}{SITE_OPERATIONS_DISABLED_NOTICE}"
+
+    if not use_codex_prompt:
+        system_prompt = f"{system_prompt}{build_chat_intent_prompt_section(intent_mode)}"
 
     try:
         from src.services.risk_profile import from_config, prompt_section
@@ -711,10 +749,38 @@ def prepare_agent_chat(
                 ]
             )
 
+    if intent_mode == "compare":
+        references = extract_stock_references(message)
+        if len(references) > 1:
+            reference_lines = []
+            for reference in references:
+                label = f"- {reference.code}"
+                if reference.name:
+                    label += f"（{reference.name}）"
+                reference_lines.append(label)
+            if reference_lines:
+                history_messages.extend(
+                    [
+                        {
+                            "role": "user",
+                            "content": (
+                                "[系统已识别的股票引用，可直接作为工具 stock_code 使用]\n"
+                                + "\n".join(reference_lines)
+                            ),
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "好的，我已确认这些股票代码。",
+                        },
+                    ]
+                )
+
     return PreparedAgentChat(
         system_prompt=system_prompt,
         history_messages=history_messages,
         stock_scope=scope_resolution.stock_scope,
+        intent_mode=intent_mode,
+        allowed_tool_names=allowed_tool_names,
     )
 
 
@@ -833,13 +899,22 @@ class AgentExecutor:
         # Persist the user turn immediately so the session appears in history during processing
         user_message_id = conversation_manager.add_message(session_id, "user", message)
 
-        tool_decls = self.tool_registry.to_openai_tools()
+        active_registry = self.tool_registry
+        if prepared.allowed_tool_names is not None:
+            filtered = getattr(active_registry, "filtered", None)
+            if callable(filtered):
+                active_registry = filtered(prepared.allowed_tool_names)
+        tool_decls = active_registry.to_openai_tools()
+        loop_kwargs: Dict[str, Any] = {}
+        if prepared.allowed_tool_names is not None:
+            loop_kwargs["tool_registry"] = active_registry
         result = self._run_loop(
             messages,
             tool_decls,
             parse_dashboard=False,
             progress_callback=progress_callback,
             stock_scope=prepared.stock_scope,
+            **loop_kwargs,
         )
 
         # Persist assistant reply (or error note) for context continuity
@@ -887,6 +962,7 @@ class AgentExecutor:
         parse_dashboard: bool,
         progress_callback: Optional[Callable] = None,
         stock_scope: Optional[StockScope] = None,
+        tool_registry: Optional[ToolRegistry] = None,
     ) -> AgentResult:
         """Delegate to the shared runner and adapt the result.
 
@@ -895,7 +971,7 @@ class AgentExecutor:
         """
         loop_result = run_agent_loop(
             messages=messages,
-            tool_registry=self.tool_registry,
+            tool_registry=tool_registry if tool_registry is not None else self.tool_registry,
             llm_adapter=self.llm_adapter,
             max_steps=self.max_steps,
             progress_callback=progress_callback,

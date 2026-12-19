@@ -6,31 +6,48 @@ The multi-agent pipeline is a stock-analysis workflow (technical -> intelligence
 but running it for "你好" or "我的持仓" wastes several LLM calls and data-source
 timeouts, and its stage agents cannot reach the site-operation tools.
 
-This router is deliberately rule based and cheap: it must not add another LLM
-call before every message.  Only an explicit stock scope plus analysis intent
-goes to multi; greetings, site queries, actions, market-wide questions and fund
-questions stay on the general single Agent.
+The router is deliberately rule based and cheap: it must not add another LLM
+call before every message.  ``classify_chat_intent`` further splits single
+Agent turns into lightweight modes (quote / technical / compare / site /
+general) so the single Agent can expose only the tools that mode needs.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from src.agent.stock_scope import extract_stock_references
 
 
-# Explicit analysis intent.  Keep these specific: generic words such as
-# "看看" or "怎么样" would otherwise pull casual questions into the pipeline.
-_ANALYSIS_KEYWORDS = (
-    "分析", "技术面", "基本面", "走势", "趋势", "买", "卖", "目标价",
-    "支撑", "压力", "止损", "止盈", "估值", "k线", "均线", "macd", "rsi",
-    "缠论", "波浪", "策略", "信号", "风险", "财报", "业绩", "资金流",
-    "筹码", "形态", "金叉", "死叉", "回踩", "突破", "放量", "缩量",
-    "比较", "对比", "哪个好", "哪只", "怎么看", "怎么样", "能买",
-    "值得买", "持有", "新闻", "公告", "消息", "情报", "分红", "除权",
-    "机构", "主力",
+# Explicit full-analysis intent.  These requests go to the multi pipeline and
+# justify a broad stock-analysis tool surface.
+_FULL_KEYWORDS = (
+    "分析", "能买", "值得买", "买吗", "卖吗", "买入", "卖出", "持有", "目标价",
+    "止损", "止盈", "估值", "基本面", "财报", "业绩", "新闻", "公告", "消息",
+    "情报", "机构", "主力", "风险", "策略", "信号", "分红", "除权", "怎么看",
+    "怎么样", "缠论", "波浪",
 )
+
+# Technical-analysis-only questions do not need news/fundamental flow.
+_TECHNICAL_KEYWORDS = (
+    "技术面", "技术分析", "技术指标", "走势", "趋势", "K线", "均线", "MACD",
+    "RSI", "支撑", "压力", "量价", "量能", "成交量", "放量", "缩量", "筹码",
+    "资金流", "形态", "金叉", "死叉", "回踩", "突破", "布林", "KDJ",
+)
+
+# Simple quote / company-profile questions.
+_QUOTE_KEYWORDS = (
+    "多少钱", "价格", "现价", "股价", "报价", "涨跌幅", "涨跌", "现在多少",
+    "市值", "是什么公司", "什么公司", "哪家公司", "哪个公司", "股票代码",
+    "上市",
+)
+
+# Compare questions analyze every mentioned stock side by side.
+_COMPARE_KEYWORDS = (
+    "比较", "对比", "哪个好", "哪只",
+)
+_COMPARE_ASCII_RE = re.compile(r"(?<![a-z0-9])(?:vs|pk)(?![a-z0-9])", re.IGNORECASE)
 
 # Questions about DSA's own data or operations.  These must go to the single
 # Agent because the site-operation tools are not registered on stage agents.
@@ -67,13 +84,233 @@ _FUND_KEYWORDS = (
     "债券基金", "混合基金",
 )
 
-_SHORT_FOLLOW_UP_RE = re.compile(r"[？?]|吗|呢|如何|哪里|继续|然后")
+# Obvious smalltalk / capability questions need no tools at all.
+_GENERAL_SMALLTALK_KEYWORDS = (
+    "你好", "您好", "嗨", "哈喽", "早上好", "晚上好", "再见", "拜拜",
+    "谢谢", "感谢", "多谢", "在吗", "你能做什么", "你会做什么",
+    "你能干什么", "你会什么", "有什么功能", "怎么用", "使用说明",
+    "帮助", "介绍一下你", "你是谁",
+)
+_GENERAL_SMALLTALK_ASCII_RE = re.compile(
+    r"\b(?:hi|hello|hey|thanks|thank\s+you)\b",
+    re.IGNORECASE,
+)
+
+_SHORT_FOLLOW_UP_RE = re.compile(r"[？?]|吗|呢|如何|哪里|继续|然后|再说说")
 _STRIP_WHITESPACE_RE = re.compile(r"\s+")
+
+# ---------------------------------------------------------------------------
+# Per-intent tool subsets
+# ---------------------------------------------------------------------------
+
+_QUOTE_TOOL_NAMES = (
+    "get_realtime_quote",
+    "get_stock_info",
+)
+
+_TECHNICAL_TOOL_NAMES = (
+    "get_realtime_quote",
+    "get_daily_history",
+    "analyze_trend",
+    "calculate_ma",
+    "get_volume_analysis",
+    "analyze_pattern",
+    "get_chip_distribution",
+    "get_capital_flow",
+    "get_stock_info",
+    "get_analysis_context",
+)
+
+_COMPARE_TOOL_NAMES = _TECHNICAL_TOOL_NAMES
+
+_FULL_TOOL_NAMES = (
+    "get_realtime_quote",
+    "get_daily_history",
+    "get_chip_distribution",
+    "get_analysis_context",
+    "get_stock_info",
+    "get_capital_flow",
+    "analyze_trend",
+    "calculate_ma",
+    "get_volume_analysis",
+    "analyze_pattern",
+    "search_stock_news",
+    "search_comprehensive_intel",
+    "get_stock_backtest_summary",
+    "get_skill_backtest_summary",
+    "get_strategy_backtest_summary",
+)
+
+_SITE_TOOL_NAMES = (
+    # Site read views
+    "get_history_view",
+    "get_alert_view",
+    "get_analysis_task_view",
+    "get_config_view",
+    "get_backtest_view",
+    "get_screening_view",
+    "get_signal_view",
+    "get_fund_review_view",
+    "get_paper_view",
+    "get_portfolio_ledger_view",
+    "get_intelligence_view",
+    "get_scheduler_view",
+    "get_usage_view",
+    "get_data_quality_view",
+    "get_notification_delivery_view",
+    "get_inbox_view",
+    "get_scheduled_tasks_view",
+    # Market views
+    "get_market_indices",
+    "get_sector_rankings",
+    # Direct low-risk actions
+    "manage_watchlist",
+    "set_alert_rule_enabled",
+    "dry_run_alert_rule",
+    "refresh_fx_rates",
+    "refresh_paper_valuation",
+    "test_intelligence_source",
+    "test_llm_channel",
+    # Scheduled tasks
+    "create_scheduled_task",
+    "update_scheduled_task",
+    "set_scheduled_task_enabled",
+    "run_scheduled_task_now",
+    # Proposals
+    "propose_portfolio_trade",
+    "propose_portfolio_ledger_entry",
+    "propose_portfolio_account_change",
+    "propose_signal_change",
+    "propose_paper_reset",
+    "propose_history_deletion",
+    "propose_intelligence_source_change",
+    "propose_config_update",
+    "propose_scheduler_run",
+    "propose_notification_test",
+    "propose_portfolio_trade_delete",
+    "propose_alert_rule_change",
+    "propose_scheduled_task_delete",
+    # Background tasks
+    "start_stock_analysis",
+    "start_market_review",
+    "run_backtest",
+    "start_screening",
+    "fetch_intelligence",
+    "backfill_fund_nav_reviews",
+    "run_fund_nav_reviews",
+    "run_signal_outcomes",
+    "backfill_paper_signals",
+    "run_proactive_brief",
+    "run_proactive_events",
+    "run_proactive_weekly",
+    "run_proactive_opportunity",
+    "run_proactive_data_refresh",
+    "run_paper_auto_trade",
+    # Core reads so mixed queries like "我的持仓里的中芯国际怎么样" work
+    "get_portfolio_snapshot",
+    "get_realtime_quote",
+    "get_stock_info",
+    "get_daily_history",
+    "analyze_trend",
+    "get_chip_distribution",
+    "get_capital_flow",
+    "get_analysis_context",
+)
+
+_INTENT_TOOL_NAMES: Dict[str, Tuple[str, ...]] = {
+    "quote": _QUOTE_TOOL_NAMES,
+    "technical": _TECHNICAL_TOOL_NAMES,
+    "compare": _COMPARE_TOOL_NAMES,
+    "full": _FULL_TOOL_NAMES,
+    "site": _SITE_TOOL_NAMES,
+}
 
 
 def _contains_any(text: str, keywords: tuple[str, ...]) -> bool:
     lowered = text.lower()
     return any(keyword.lower() in lowered for keyword in keywords)
+
+
+def _is_smalltalk(message: str) -> bool:
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _contains_any(text, _GENERAL_SMALLTALK_KEYWORDS):
+        return True
+    return bool(_GENERAL_SMALLTALK_ASCII_RE.search(text))
+
+
+def classify_chat_intent(
+    message: str,
+    context: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return ``quote`` / ``technical`` / ``full`` / ``compare`` / ``site`` / ``general``."""
+    text = (message or "").strip()
+    if not text:
+        return "general"
+
+    # Site/action/schedule/fund questions always own the turn, even when a
+    # stock code is present (e.g. "把 600519 加入自选").
+    if text.lower().startswith("fund:") or _contains_any(text, _FUND_KEYWORDS):
+        return "site"
+    if _contains_any(text, _SCHEDULE_KEYWORDS):
+        return "site"
+    if _contains_any(text, _ACTION_KEYWORDS):
+        return "site"
+    if _contains_any(text, _SITE_KEYWORDS):
+        return "site"
+
+    references = extract_stock_references(text)
+    context_code = str((context or {}).get("stock_code") or "").strip()
+
+    # A market-wide question ("今天大盘怎么样") is not a stock job.
+    if not references and not context_code and _contains_any(text, _MARKET_KEYWORDS):
+        return "site"
+
+    if not references and not context_code:
+        return "general"
+
+    if (
+        len(references) > 1
+        or _contains_any(text, _COMPARE_KEYWORDS)
+        or _COMPARE_ASCII_RE.search(text)
+    ):
+        return "compare"
+
+    if _contains_any(text, _FULL_KEYWORDS):
+        return "full"
+
+    if _contains_any(text, _TECHNICAL_KEYWORDS):
+        return "technical"
+
+    # Follow-ups such as "那现在呢？" / "继续" / "再说说" keep the current stock
+    # context and full-analysis behavior.
+    compact = _STRIP_WHITESPACE_RE.sub("", text)
+    if (
+        context_code
+        and not references
+        and len(compact) <= 40
+        and _SHORT_FOLLOW_UP_RE.search(text)
+    ):
+        return "full"
+
+    # Explicit quote keywords or explicit stock scope without analysis intent.
+    return "quote"
+
+
+def allowed_tool_names_for_intent(
+    mode: str,
+    message: str = "",
+) -> Optional[Tuple[str, ...]]:
+    """Return the allowed tool names for an intent mode.
+
+    ``None`` keeps the full registry (fallback for unknown general turns);
+    an empty tuple exposes zero tools (obvious smalltalk).
+    """
+    normalized = str(mode or "").strip().lower()
+    if normalized == "general":
+        return () if _is_smalltalk(message) else None
+    return _INTENT_TOOL_NAMES.get(normalized)
 
 
 def route_chat_intent(
@@ -82,7 +319,7 @@ def route_chat_intent(
     *,
     agent_arch: str = "single",
 ) -> str:
-    """Return ``"multi"`` for stock analysis, otherwise ``"single"``."""
+    """Return ``"multi"`` only for full stock-analysis mode, else ``"single"``."""
     if str(agent_arch or "").strip().lower() != "multi":
         return "single"
 
@@ -90,46 +327,4 @@ def route_chat_intent(
     if not text:
         return "single"
 
-    if text.lower().startswith("fund:") or _contains_any(text, _FUND_KEYWORDS):
-        return "single"
-    if _contains_any(text, _SCHEDULE_KEYWORDS):
-        return "single"
-    if _contains_any(text, _ACTION_KEYWORDS):
-        return "single"
-    if _contains_any(text, _SITE_KEYWORDS):
-        return "single"
-
-    references = extract_stock_references(text)
-    context_code = str((context or {}).get("stock_code") or "").strip()
-
-    # 没有当前标的、也没有显式代码、一次点了多只股票名称时交给通用单 Agent：
-    # 多 Agent 流水线围绕单个 ctx.stock_code 编排，缺代码时无法可靠分析多只标的。
-    if (
-        not context_code
-        and len(references) > 1
-        and not any(reference.source == "code" for reference in references)
-    ):
-        return "single"
-
-    # A market-wide question ("今天大盘怎么样") is not a stock pipeline job.
-    if not references and not context_code and _contains_any(text, _MARKET_KEYWORDS):
-        return "single"
-
-    if not references and not context_code:
-        return "single"
-
-    if _contains_any(text, _ANALYSIS_KEYWORDS):
-        return "multi"
-
-    # Follow-ups such as "那现在呢？" / "继续" keep the current stock context.
-    # 带显式个股引用的报价问句（如 "600519 现在多少钱"）不能被短追问规则拉进 multi。
-    compact = _STRIP_WHITESPACE_RE.sub("", text)
-    if (
-        context_code
-        and not references
-        and len(compact) <= 40
-        and _SHORT_FOLLOW_UP_RE.search(text)
-    ):
-        return "multi"
-
-    return "single"
+    return "multi" if classify_chat_intent(text, context) == "full" else "single"

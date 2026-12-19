@@ -61,6 +61,23 @@ import { formatUiText } from '../i18n/uiText';
 // Quick question examples shown on empty state
 type ActiveStockContext = Pick<ChatFollowUpContext, 'stock_code' | 'stock_name'>;
 
+type PendingChatImage = {
+  dataUrl: string;
+  base64: string;
+  mime: string;
+};
+
+// 流式回复期间用户输入的下一轮消息。整轮结束后按快照恢复发送，
+// 避免排队消息被中途变化的输入框、技能选择或会话切换污染。
+type QueuedChatMessage = {
+  id: number;
+  message: string;
+  skillIds: string[] | null;
+  stockContextOverride?: ActiveStockContext;
+  image: PendingChatImage | null;
+  sessionId: string;
+};
+
 type ActionProposalStatus = 'pending' | 'applying' | 'applied' | 'error' | 'cancelled';
 
 // 这两个常量是后端契约的副本，必须同步改：
@@ -476,7 +493,10 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [input, setInput] = useState('');
-  const [pendingImage, setPendingImage] = useState<{ dataUrl: string; base64: string; mime: string } | null>(null);
+  const [pendingImage, setPendingImage] = useState<PendingChatImage | null>(null);
+  const [queuedMessage, setQueuedMessage] = useState<QueuedChatMessage | null>(null);
+  const queuedMessageSeqRef = useRef(0);
+  const lastAutoSentQueuedIdRef = useRef<number | null>(null);
   const [readingImage, setReadingImage] = useState(false);
   // 被点开查看的已发送图片（dataUrl）；null 表示查看器关着。
   const [viewImage, setViewImage] = useState<string | null>(null);
@@ -1100,6 +1120,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const handleStartNewChat = useCallback(() => {
     clearAllCopyTimers();
     followUpContextRef.current = null;
+    setQueuedMessage(null);
     setActiveStockContext(null);
     setActiveStockCode(null);
     requestScrollToBottom('auto');
@@ -1114,6 +1135,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     }
     clearAllCopyTimers();
     followUpContextRef.current = null;
+    setQueuedMessage(null);
     setActiveStockContext(null);
     setActiveStockCode(null);
     requestScrollToBottom('auto');
@@ -1222,19 +1244,24 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const handleSend = useCallback(
     async (
       overrideMessage?: string,
-      overrideSkillIds?: string[],
+      overrideSkillIds?: string[] | null,
       overrideStockContext?: ActiveStockContext,
+      options?: { queuedImage?: PendingChatImage | null; fromQueue?: boolean },
     ) => {
+      const fromQueue = options?.fromQueue === true;
       const msgText = (overrideMessage ?? input).trim();
+      const imageForSend = fromQueue ? (options?.queuedImage ?? null) : pendingImage;
       // 只贴图不打字是受支持的一轮（后端为此把 message 改成可选），所以不能在这里用空文本拦掉。
-      if ((!msgText && !pendingImage) || loading || !agentAvailable || !agentStatus) return;
+      if ((!msgText && !imageForSend) || loading || !agentAvailable || !agentStatus) return;
       // 悬浮面板已有自己的首屏引导，这条「向 AI 询问个股分析」的整页提示会浮在
       // 页面右上角、盖在面板外面，第一次发送时看起来像是弹错了地方。
       if (!isDock) showIntroToast();
-      if (overrideMessage !== undefined) {
+      if (overrideMessage !== undefined && !fromQueue) {
         setInput(msgText);
       }
-      const requestedSkillIds = overrideSkillIds ?? sessionSelectedSkillIds;
+      const requestedSkillIds = overrideSkillIds !== undefined
+        ? overrideSkillIds
+        : sessionSelectedSkillIds;
       const usedSkillIds = normalizeSelectedSkillIds(
         requestedSkillIds ?? selectedSkillIds,
       );
@@ -1280,16 +1307,16 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           ? { skills: normalizeSelectedSkillIds(requestedSkillIds) }
           : {}),
         // 有图才带这两个字段（后端要求成对）
-        ...(pendingImage ? { image_base64: pendingImage.base64, image_mime: pendingImage.mime } : {}),
+        ...(imageForSend ? { image_base64: imageForSend.base64, image_mime: imageForSend.mime } : {}),
         context: contextForSend ?? undefined,
       };
       // 后端在流开始之前完成读图，所以 accepted 到达即意味着读图阶段结束。
-      if (pendingImage) setReadingImage(true);
+      if (imageForSend) setReadingImage(true);
       await startStream(payload, {
         skillNames: usedSkillNames,
         skillName: usedSkillNames.join('、'),
         // 只走 meta：后端没有这个字段，混进 payload 会被 Pydantic 静默忽略。
-        imageDataUrl: pendingImage?.dataUrl,
+        imageDataUrl: imageForSend?.dataUrl,
         onAccepted: () => {
           setReadingImage(false);
           // 后台会话的流被接受时，当前页面可能已经切到别的会话；
@@ -1304,10 +1331,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             setActiveStockContext(nextActiveStockContext);
             setActiveStockCode(nextActiveStockContext.stock_code);
           }
-          setInput('');
-          // chip 只代表「还没发出去的图」。这一轮已被后端接受（消息气泡里也已经带着这张图），
-          // 再留一个缩略图在 composer 里会被读成「还排着队」，所以和清空输入框一起清掉。
-          setPendingImage(null);
+          if (!fromQueue) {
+            // 回复生成期间输入框保持可编辑：只有输入框里仍然是本轮刚发的内容时才清空，
+            // 否则会把用户已经在为下一轮输入的草稿一起擦掉。
+            setInput((current) => (current.trim() === msgText ? '' : current));
+            // chip 只代表「还没发出去的图」。这一轮已被后端接受（消息气泡里也已经带着这张图），
+            // 再留一个缩略图在 composer 里会被读成「还排着队」，所以和清空输入框一起清掉。
+            setPendingImage((current) => (current === imageForSend ? null : current));
+          }
           setMobileSkillPickerOpen(false);
           requestScrollToBottom('smooth');
         },
@@ -1315,6 +1346,66 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     },
     [activeStockContext, agentAvailable, agentStatus, getSkillNames, input, isDock, loading, normalizeSelectedSkillIds, pendingImage, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, showIntroToast, startStream, stockIndex],
   );
+
+  const handleQueueMessage = useCallback(() => {
+    const msgText = input.trim();
+    if ((!msgText && !pendingImage) || !loading || !agentAvailable || !agentStatus || stopping) return;
+    if (!isDock) showIntroToast();
+    queuedMessageSeqRef.current += 1;
+    setQueuedMessage({
+      id: queuedMessageSeqRef.current,
+      message: msgText,
+      skillIds: sessionSelectedSkillIds,
+      image: pendingImage,
+      sessionId,
+    });
+    setInput('');
+    setPendingImage(null);
+    setMobileSkillPickerOpen(false);
+    requestScrollToBottom('smooth');
+  }, [agentAvailable, agentStatus, input, isDock, loading, pendingImage, requestScrollToBottom, sessionId, sessionSelectedSkillIds, showIntroToast, stopping]);
+
+  const handleStopAnalysis = useCallback(() => {
+    // 用户明确点了停止：排队消息不能在这轮结束后自动续发。
+    setQueuedMessage(null);
+    void stopStream();
+  }, [stopStream]);
+
+  const handleCancelQueuedMessage = useCallback(() => {
+    const queued = queuedMessage;
+    if (!queued) return;
+    setQueuedMessage(null);
+    // 取消排队时把内容还给输入框，避免用户手滑丢掉刚排好的文字/图片。
+    setInput((current) => (current.trim() ? current : queued.message));
+    setPendingImage((current) => current ?? queued.image);
+  }, [queuedMessage]);
+
+  // 当前一轮正常结束后自动发送排队消息。只在同一会话、agent 仍可用且不是
+  // 停止/报错/超时终态时触发；发送前先清空排队状态并用 id 去重，避免重复发送。
+  useEffect(() => {
+    if (!queuedMessage) return;
+    if (queuedMessage.sessionId !== sessionId) {
+      setQueuedMessage(null);
+      return;
+    }
+    if (loading || stopping || !agentAvailable || !agentStatus) {
+      return;
+    }
+    if (chatError || terminalStatus) {
+      setQueuedMessage(null);
+      return;
+    }
+    if (lastAutoSentQueuedIdRef.current === queuedMessage.id) {
+      return;
+    }
+    lastAutoSentQueuedIdRef.current = queuedMessage.id;
+    const queued = queuedMessage;
+    setQueuedMessage(null);
+    void handleSend(queued.message, queued.skillIds, queued.stockContextOverride, {
+      queuedImage: queued.image,
+      fromQueue: true,
+    });
+  }, [agentAvailable, agentStatus, chatError, handleSend, loading, queuedMessage, sessionId, stopping, terminalStatus]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // 输入法选词确认的回车不是发送：拼音/假名/韩文候选词上屏时也会带 Enter。
@@ -1325,7 +1416,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      if (loading) {
+        handleQueueMessage();
+      } else {
+        void handleSend();
+      }
     }
   };
 
@@ -2160,7 +2255,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                         />
                       </svg>
                     )}
-                    {t('chat.send')}
+                    {t('chat.pushToChannel')}
                   </Button>
                 </span>
               </Tooltip>
@@ -2515,6 +2610,12 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     className="chat-skill-checkbox"
                   />
                   <span className="font-medium">{t('chat.contextCompression')}</span>
+                  <span
+                    className="inline-flex items-center rounded-md border border-primary/30 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary"
+                    title={t('chat.contextCompressionGlobalHint')}
+                  >
+                    {t('chat.contextCompressionGlobal')}
+                  </span>
                   <span className="text-[11px] text-muted-text">
                     {contextCompressionSaving
                       ? t('chat.compressionSaving')
@@ -2615,6 +2716,29 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
               </div>
               )}
 
+              {queuedMessage && (
+                <div className="flex items-center gap-2 px-1 pb-1.5" data-testid="chat-queued-message">
+                  <div className="inline-flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-primary/25 bg-primary/10 px-2.5 py-1 text-xs">
+                    <span className="flex-shrink-0 font-medium text-primary">{t('chat.queuedMessage')}</span>
+                    <span className="min-w-0 truncate text-foreground">
+                      {queuedMessage.message || t('chat.pendingImageAlt')}
+                    </span>
+                    {queuedMessage.image && (
+                      <span className="flex-shrink-0 text-[11px] text-muted-text">{t('chat.queuedImage')}</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelQueuedMessage}
+                    aria-label={t('chat.cancelQueued')}
+                    title={t('chat.cancelQueued')}
+                    className="chat-composer-icon-btn flex-shrink-0 rounded-full"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
               {pendingImage && (
                 <div className="relative w-fit">
                   <img
@@ -2656,28 +2780,42 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                   }}
                   // 悬浮面板只有 ~400px 宽，整页的长示例会折成三行把输入框撑高。
                   placeholder={isDock ? t('chat.inputPlaceholderDock') : t('chat.inputPlaceholder')}
-                  disabled={loading || !agentAvailable}
+                  disabled={!agentAvailable}
                   rows={1}
                   className="flex-1 min-h-[44px] max-h-[200px] w-full resize-none rounded-xl border-0 bg-transparent px-3 py-2.5 text-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
                   onInput={resizeInputTextarea}
                 />
                 {loading ? (
-                  <button
-                    type="button"
-                    onClick={stopStream}
-                    disabled={stopping}
-                    aria-label={stopping ? t('chat.stoppingAnalysis') : t('chat.stopAnalysis')}
-                    className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full border border-danger/40 bg-danger/10 text-danger transition-colors hover:bg-danger/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {stopping ? (
-                      <span
-                        className="h-4 w-4 animate-spin rounded-full border-2 border-danger/30 border-t-danger"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                  <div className="flex flex-shrink-0 items-center gap-2">
+                    {Boolean(input.trim() || pendingImage) && (
+                      <button
+                        type="button"
+                        onClick={handleQueueMessage}
+                        disabled={stopping || !agentAvailable}
+                        aria-label={t('chat.queueSend')}
+                        title={t('chat.queueSendHint')}
+                        className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full border border-border/70 bg-card text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <ArrowUp className="h-5 w-5" aria-hidden="true" />
+                      </button>
                     )}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleStopAnalysis}
+                      disabled={stopping}
+                      aria-label={stopping ? t('chat.stoppingAnalysis') : t('chat.stopAnalysis')}
+                      className="inline-flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-full border border-danger/40 bg-danger/10 text-danger transition-colors hover:bg-danger/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/50 disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {stopping ? (
+                        <span
+                          className="h-4 w-4 animate-spin rounded-full border-2 border-danger/30 border-t-danger"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"

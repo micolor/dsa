@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.agent.llm_adapter import LLMToolAdapter
 from src.agent.runner import run_agent_loop
@@ -65,6 +65,7 @@ class AgentRunRequest:
     max_wall_clock_seconds: Optional[float]
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None
     cancel_event: Optional[threading.Event] = None
+    allowed_tool_names: Optional[Tuple[str, ...]] = None
 
 
 @dataclass
@@ -109,9 +110,14 @@ class LiteLLMAgentBackend(AgentBackend):
             *request.history_messages,
             {"role": "user", "content": request.user_message},
         ]
+        tool_registry = self.tool_registry
+        if request.allowed_tool_names is not None:
+            filtered = getattr(tool_registry, "filtered", None)
+            if callable(filtered):
+                tool_registry = filtered(request.allowed_tool_names)
         loop_result = run_agent_loop(
             messages=messages,
-            tool_registry=self.tool_registry,
+            tool_registry=tool_registry,
             llm_adapter=self.llm_adapter,
             max_steps=request.max_steps,
             progress_callback=request.progress_callback,
