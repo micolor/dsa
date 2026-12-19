@@ -11,6 +11,7 @@ from src.agent.chat_context import (  # noqa: E402
     SUMMARY_USER_PREFIX,
     VisibleMessage,
     _split_protected_tail,
+    _validate_generated_summary,
     build_agent_chat_context_bundle,
     build_visible_chat_history,
     estimate_text_tokens,
@@ -49,6 +50,16 @@ def _config(
 def _add_messages(db: DatabaseManager, session_id: str, messages: list[tuple[str, str]]) -> None:
     for role, content in messages:
         db.save_conversation_message(session_id, role, content)
+
+
+def _valid_summary(detail: str = "新摘要") -> str:
+    return (
+        f"## 会话摘要\n{detail}\n"
+        "## 当前关注标的\n暂无明确标的\n"
+        "## 用户偏好与约束\n暂无新增约束\n"
+        "## 已有判断与操作条件\n暂无明确判断\n"
+        "## 风险、数据时效与未决问题\n暂无未决问题"
+    )
 
 
 def teardown_function() -> None:
@@ -481,7 +492,7 @@ def test_over_trigger_generates_summary_and_updates_covered_message_id() -> None
     )
     adapter = MagicMock()
     adapter.call_text.return_value = SimpleNamespace(
-        content="## 会话摘要\n新摘要",
+        content=_valid_summary(),
         provider="openai",
         model="openai/test-model",
         usage={"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
@@ -512,7 +523,7 @@ def test_summary_compression_does_not_persist_agent_usage_without_provider_usage
     )
     adapter = MagicMock()
     adapter.call_text.return_value = SimpleNamespace(
-        content="## 会话摘要\n新摘要",
+        content=_valid_summary(),
         provider="openai",
         model="openai/test-model",
         usage={},
@@ -540,7 +551,7 @@ def test_summary_compression_does_not_persist_metadata_only_provider_usage() -> 
     )
     adapter = MagicMock()
     adapter.call_text.return_value = SimpleNamespace(
-        content="## 会话摘要\n新摘要",
+        content=_valid_summary(),
         provider="openai",
         model="openai/test-model",
         usage=normalize_litellm_usage(
@@ -572,7 +583,7 @@ def test_summary_compression_persists_invalid_provider_usage_diagnostics() -> No
     usage = normalize_litellm_usage({"prompt_tokens": -1}, model="openai/gpt-4o")
     adapter = MagicMock()
     adapter.call_text.return_value = SimpleNamespace(
-        content="## 会话摘要\n新摘要",
+        content=_valid_summary(),
         provider="openai",
         model="openai/test-model",
         usage=usage,
@@ -602,7 +613,7 @@ def test_summary_compression_persists_agent_usage_with_provider_usage() -> None:
     usage = {"total_tokens": 3}
     adapter = MagicMock()
     adapter.call_text.return_value = SimpleNamespace(
-        content="## 会话摘要\n新摘要",
+        content=_valid_summary(),
         provider="openai",
         model="openai/test-model",
         usage=usage,
@@ -632,7 +643,7 @@ def test_second_request_only_summarizes_incremental_unprotected_messages() -> No
     )
     db.upsert_conversation_summary(session_id, "old summary", 2, 2, 10)
     adapter = MagicMock()
-    adapter.call_text.return_value = SimpleNamespace(content="new summary", provider="openai", model="m", usage={})
+    adapter.call_text.return_value = SimpleNamespace(content=_valid_summary("new summary"), provider="openai", model="m", usage={})
 
     with patch("src.agent.chat_context.estimate_messages_tokens", return_value=999999):
         build_visible_chat_history(session_id, adapter, _config(trigger=1, protected=1))
@@ -724,6 +735,126 @@ def test_summary_failure_with_old_summary_returns_candidate() -> None:
 
     assert history[0]["content"].startswith(SUMMARY_USER_PREFIX)
     assert [msg["content"] for msg in history[1:]] == ["u2"]
+
+
+def test_generated_tool_call_summary_is_rejected_and_falls_back_to_recent_20() -> None:
+    db = _reset_db()
+    session_id = "chat-summary-tool-call"
+    _add_messages(db, session_id, [("user", f"msg-{idx}") for idx in range(25)])
+    adapter = MagicMock()
+    adapter.call_text.return_value = SimpleNamespace(
+        content='<tool_call>\n{"name": "ui_theme_preference", "arguments": {"color_mode": "light"}}\n</tool_call>',
+        provider="openai",
+        model="openai/test-model",
+        usage={},
+    )
+
+    with patch("src.agent.chat_context.estimate_messages_tokens", return_value=999999):
+        with patch("src.agent.chat_context.logger.warning") as warning:
+            history = build_visible_chat_history(session_id, adapter, _config(trigger=1, protected=1))
+
+    assert db.get_conversation_summary(session_id) is None
+    assert len(history) == 20
+    assert history[0]["content"] == "msg-5"
+    assert history[-1]["content"] == "msg-24"
+    assert all("tool_call" not in msg["content"] for msg in history)
+    assert warning.called
+
+
+def test_rejected_summary_with_old_summary_falls_back_to_candidate() -> None:
+    db = _reset_db()
+    session_id = "chat-summary-tool-call-old"
+    _add_messages(db, session_id, [("user", "u1"), ("assistant", "a1"), ("user", "u2")])
+    db.upsert_conversation_summary(session_id, "old summary", 2, 2, 10)
+    adapter = MagicMock()
+    adapter.call_text.return_value = SimpleNamespace(
+        content='<tool_call>\n{"name": "ui_theme_preference", "arguments": {"color_mode": "light"}}\n</tool_call>',
+        provider="openai",
+        model="openai/test-model",
+        usage={},
+    )
+
+    with patch("src.agent.chat_context.estimate_messages_tokens", return_value=999999):
+        history = build_visible_chat_history(session_id, adapter, _config(trigger=1, protected=1))
+
+    summary = db.get_conversation_summary(session_id)
+    assert summary is not None
+    assert summary["summary"] == "old summary"
+    assert summary["covered_message_id"] == 2
+    assert history[0]["content"].startswith(SUMMARY_USER_PREFIX)
+    assert [msg["content"] for msg in history[1:]] == ["u2"]
+
+
+def test_malformed_stored_summary_is_deleted_and_full_history_used_under_trigger() -> None:
+    db = _reset_db()
+    session_id = "chat-malformed-summary-under"
+    _add_messages(db, session_id, [("user", f"msg-{idx}") for idx in range(5)])
+    db.upsert_conversation_summary(
+        session_id,
+        '<tool_call>\n{"name": "ui_theme_preference", "arguments": {"color_mode": "light"}}\n</tool_call>',
+        4,
+        4,
+        10,
+    )
+    adapter = MagicMock()
+
+    history = build_visible_chat_history(session_id, adapter, _config(trigger=999999))
+
+    assert [msg["content"] for msg in history] == [f"msg-{idx}" for idx in range(5)]
+    assert all("tool_call" not in msg["content"] for msg in history)
+    assert db.get_conversation_summary(session_id) is None
+    adapter.call_text.assert_not_called()
+
+
+def test_malformed_stored_summary_is_deleted_and_all_messages_resummarized_over_trigger() -> None:
+    db = _reset_db()
+    session_id = "chat-malformed-summary-over"
+    _add_messages(
+        db,
+        session_id,
+        [
+            ("user", "u1"),
+            ("assistant", "a1"),
+            ("user", "u2"),
+            ("assistant", "a2"),
+            ("user", "u3"),
+        ],
+    )
+    malformed = '<tool_call>\n{"name": "ui_theme_preference", "arguments": {"color_mode": "light"}}\n</tool_call>'
+    db.upsert_conversation_summary(session_id, malformed, 4, 4, 10)
+    adapter = MagicMock()
+    adapter.call_text.return_value = SimpleNamespace(
+        content=_valid_summary("rebuilt"),
+        provider="openai",
+        model="openai/test-model",
+        usage={},
+    )
+
+    with patch("src.agent.chat_context.estimate_messages_tokens", return_value=999999):
+        history = build_visible_chat_history(session_id, adapter, _config(trigger=1, protected=1))
+
+    payload = adapter.call_text.call_args.args[0][1]["content"]
+    assert "tool_call" not in payload
+    for content in ("u1", "a1", "u2", "a2"):
+        assert content in payload
+    assert "u3" not in payload
+    summary = db.get_conversation_summary(session_id)
+    assert summary is not None
+    assert summary["summary"] == _valid_summary("rebuilt")
+    assert summary["covered_message_id"] == 4
+    assert history[0]["content"].startswith(SUMMARY_USER_PREFIX)
+    assert [msg["content"] for msg in history[1:]] == ["u3"]
+
+
+def test_generated_summary_validation_rejects_malformed_shapes() -> None:
+    assert _validate_generated_summary(_valid_summary()) is None
+    assert _validate_generated_summary("太短") is not None
+    assert _validate_generated_summary("## 会话摘要\n" + "长" * 9000) is not None
+    missing_heading = _valid_summary().replace("## 当前关注标的\n暂无明确标的\n", "")
+    assert _validate_generated_summary(missing_heading) is not None
+    assert _validate_generated_summary("```json\n{\"name\": \"tool\", \"arguments\": {}}\n```") is not None
+    assert _validate_generated_summary('{"name": "tool", "arguments": {}}') is not None
+    assert _validate_generated_summary(_valid_summary() + "\n<tool_result>ok</tool_result>") is not None
 
 
 def test_token_estimator_falls_back_to_character_heuristic() -> None:

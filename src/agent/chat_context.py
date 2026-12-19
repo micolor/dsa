@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -31,19 +33,38 @@ VISIBLE_ROLES = {"user", "assistant"}
 SUMMARY_USER_PREFIX = "[系统生成的历史对话摘要，仅供延续本会话]"
 SUMMARY_LLM_TIMEOUT_SECONDS = 20
 
-SUMMARY_SYSTEM_PROMPT = """你是股票问答系统的会话压缩器，只能总结已经出现过的用户可见对话内容。
+SUMMARY_REQUIRED_HEADINGS: Tuple[str, ...] = (
+    "## 会话摘要",
+    "## 当前关注标的",
+    "## 用户偏好与约束",
+    "## 已有判断与操作条件",
+    "## 风险、数据时效与未决问题",
+)
+SUMMARY_MIN_CHARS = 80
+SUMMARY_MAX_CHARS = 8000
+SUMMARY_TOOL_MARKERS: Tuple[str, ...] = (
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_result>",
+    "</tool_result>",
+    "<tool_use>",
+    "</tool_use>",
+    "<function_call>",
+    "</function_call>",
+)
+_FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_TOOL_PAYLOAD_KEYS = ("name", "arguments", "tool_calls", "function", "tool_call_id")
 
-硬性规则：
-- 只总结已有对话，不新增行情、新闻、财务数据或投资建议。
-- 不推断未出现的事实，不补充新的买卖建议。
-- 必须保留标的、持仓成本、周期、风险偏好、策略视角、关键判断、操作条件、止损止盈、数据时效、工具失败和未决问题。
-- 输出必须使用 Markdown，并严格包含以下 5 个二级标题：
-  ## 会话摘要
-  ## 当前关注标的
-  ## 用户偏好与约束
-  ## 已有判断与操作条件
-  ## 风险、数据时效与未决问题
-"""
+# 提示词与校验共用 SUMMARY_REQUIRED_HEADINGS，避免标题要求发生漂移。
+SUMMARY_SYSTEM_PROMPT = (
+    "你是股票问答系统的会话压缩器，只能总结已经出现过的用户可见对话内容。\n\n"
+    "硬性规则：\n"
+    "- 只总结已有对话，不新增行情、新闻、财务数据或投资建议。\n"
+    "- 不推断未出现的事实，不补充新的买卖建议。\n"
+    "- 必须保留标的、持仓成本、周期、风险偏好、策略视角、关键判断、操作条件、止损止盈、数据时效、工具失败和未决问题。\n"
+    f"- 输出必须使用 Markdown，并严格包含以下 {len(SUMMARY_REQUIRED_HEADINGS)} 个二级标题：\n"
+    + "".join(f"  {heading}\n" for heading in SUMMARY_REQUIRED_HEADINGS)
+)
 
 
 @dataclass(frozen=True)
@@ -250,6 +271,14 @@ def _build_visible_history_state(
     summary_record = db.get_conversation_summary(session_id)
     previous_summary = (summary_record or {}).get("summary") or ""
     covered_message_id = _coerce_int((summary_record or {}).get("covered_message_id"), default=0)
+    if summary_record is not None and _is_malformed_stored_summary(previous_summary):
+        logger.warning(
+            "Discarding malformed conversation summary for session %s; resetting coverage for re-summarization",
+            session_id,
+        )
+        db.delete_conversation_summary(session_id)
+        previous_summary = ""
+        covered_message_id = 0
     preset = get_agent_context_compression_preset(
         getattr(config, "agent_context_compression_profile", None)
     )
@@ -425,7 +454,73 @@ def _generate_summary(
     content = (getattr(response, "content", None) or "").strip()
     if getattr(response, "provider", "") == "error" or not content:
         return None, response
+    validation_error = _validate_generated_summary(content)
+    if validation_error:
+        logger.warning("Rejected generated conversation summary: %s", validation_error)
+        return None, response
     return content, response
+
+
+def _contains_tool_markers(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in SUMMARY_TOOL_MARKERS)
+
+
+def _is_fenced_code_only(text: str) -> bool:
+    stripped = text.strip()
+    if "```" not in stripped:
+        return False
+    return not _FENCED_CODE_BLOCK_RE.sub("", stripped).strip()
+
+
+def _looks_like_tool_payload(text: str) -> bool:
+    """判断输出是否像工具调用 JSON 载荷，而不是自然语言摘要。"""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return False
+    try:
+        payload = json.loads(stripped)
+    except (TypeError, ValueError):
+        return False
+    items = payload if isinstance(payload, list) else [payload]
+    return any(
+        isinstance(item, dict) and any(key in item for key in _TOOL_PAYLOAD_KEYS)
+        for item in items
+    )
+
+
+def _validate_generated_summary(summary_text: str) -> Optional[str]:
+    """校验新生成的滚动摘要，返回拒绝原因；通过时返回 None。"""
+    text = (summary_text or "").strip()
+    if not text:
+        return "empty"
+    if len(text) < SUMMARY_MIN_CHARS:
+        return f"too short ({len(text)} chars)"
+    if len(text) > SUMMARY_MAX_CHARS:
+        return f"too long ({len(text)} chars)"
+    if _contains_tool_markers(text):
+        return "contains tool-call markers"
+    if _is_fenced_code_only(text) or _looks_like_tool_payload(text):
+        return "tool-like output"
+    lines = {line.strip() for line in text.splitlines()}
+    missing = [heading for heading in SUMMARY_REQUIRED_HEADINGS if heading not in lines]
+    if missing:
+        return "missing required headings: " + ", ".join(missing)
+    return None
+
+
+def _is_malformed_stored_summary(summary_text: Any) -> bool:
+    """判断已持久化的摘要是否明显损坏。
+
+    读路径只拦截空摘要、工具调用标记、纯代码块或工具 JSON 载荷这类明确异常，
+    保留历史上不含固定标题的普通摘要，避免误删旧数据。
+    """
+    text = str(summary_text or "").strip()
+    if not text:
+        return True
+    if _contains_tool_markers(text):
+        return True
+    return _is_fenced_code_only(text) or _looks_like_tool_payload(text)
 
 
 def _to_chat_messages(

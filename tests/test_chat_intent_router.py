@@ -41,13 +41,35 @@ def test_general_or_site_questions_stay_on_single_agent(message, context) -> Non
         ("比较 600519 和 000858", None),
         ("用缠论分析 600519", None),
         ("帮我看下 AAPL 的支撑位", None),
+        ("分析贵州茅台", None),
+        ("分析贵州茅台", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("茅台现在能买吗", None),
         ("茅台现在能买吗", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("比较贵州茅台和五粮液", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("分析 600519 的股价是否刷新高", None),
         ("那现在呢？", {"stock_code": "600519", "stock_name": "贵州茅台"}),
         ("再说说风险", {"stock_code": "600519", "stock_name": "贵州茅台"}),
     ],
 )
 def test_stock_analysis_questions_use_multi_pipeline(message, context) -> None:
     assert route_chat_intent(message, context, agent_arch="multi") == "multi"
+
+
+@pytest.mark.parametrize(
+    ("message", "context"),
+    [
+        ("600519 现在多少钱", None),
+        ("600519 现在多少钱？", None),
+        ("600519 现在多少钱", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("600519 现在多少钱？", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("茅台现在多少钱", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("帮我刷新汇率", {"stock_code": "600519", "stock_name": "贵州茅台"}),
+        ("刷新行情数据", None),
+        ("比较贵州茅台和五粮液", None),
+    ],
+)
+def test_quote_questions_and_explicit_refresh_actions_stay_on_single_agent(message, context) -> None:
+    assert route_chat_intent(message, context, agent_arch="multi") == "single"
 
 
 def test_single_arch_never_routes_to_multi() -> None:

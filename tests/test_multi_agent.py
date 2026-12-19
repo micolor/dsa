@@ -2344,6 +2344,72 @@ class TestOrchestratorExecution(unittest.TestCase):
         self.assertEqual(ctx.meta["stock_scope"].mode, "switch")
         self.assertEqual(ctx.meta["stock_scope"].expected_stock_code, "AAPL")
 
+    def test_chat_injects_previous_analysis_context_for_multi_agent_stage(self):
+        from src.agent.orchestrator import OrchestratorResult
+
+        orch = self._make_orchestrator()
+        captured = {}
+
+        def fake_execute(ctx, parse_dashboard=False, progress_callback=None, cancel_event=None):
+            captured["ctx"] = ctx
+            return OrchestratorResult(success=True, content="assistant reply")
+
+        with patch.object(orch, "_execute_pipeline", side_effect=fake_execute):
+            with patch("src.agent.orchestrator.build_visible_chat_history", return_value=[]):
+                with patch("src.agent.conversation.conversation_manager.get_or_create"):
+                    with patch("src.agent.conversation.conversation_manager.add_user_message"), \
+                         patch("src.agent.conversation.conversation_manager.add_message"):
+                        orch.chat(
+                            "继续分析",
+                            "session-1",
+                            context={
+                                "stock_code": "600519",
+                                "stock_name": "贵州茅台",
+                                "previous_analysis_summary": {"summary": "old"},
+                                "previous_strategy": {"action": "hold"},
+                                "previous_price": 1800,
+                                "previous_change_pct": 1.2,
+                                "market_structure_context": {
+                                    "schema_version": "market-structure-v1",
+                                    "status": "ok",
+                                    "market_theme_context": {"active_themes": [{"name": "白酒"}]},
+                                    "stock_market_position": {
+                                        "primary_theme": {"name": "白酒"},
+                                        "theme_phase": "expansion",
+                                        "stock_role": "leader",
+                                    },
+                                },
+                            },
+                        )
+
+        ctx = captured["ctx"]
+        self.assertEqual(ctx.meta["previous_analysis_summary"], {"summary": "old"})
+        self.assertEqual(ctx.meta["previous_strategy"], {"action": "hold"})
+        self.assertEqual(ctx.meta["previous_price"], 1800)
+        self.assertEqual(ctx.meta["previous_change_pct"], 1.2)
+        self.assertIn("market_structure_context", ctx.meta)
+
+        from src.agent.agents.base_agent import BaseAgent
+
+        class DummyAgent(BaseAgent):
+            agent_name = "dummy"
+
+            def system_prompt(self, ctx):
+                return "system"
+
+            def build_user_message(self, ctx):
+                return "current turn"
+
+        messages = DummyAgent(tool_registry=MagicMock(), llm_adapter=MagicMock())._build_messages(ctx)
+        injected = "\n".join(
+            message["content"] for message in messages if message["role"] == "user"
+        )
+        self.assertIn("上次分析摘要", injected)
+        self.assertIn("上次策略分析", injected)
+        self.assertIn("上次分析价格: 1800", injected)
+        self.assertIn("上次涨跌幅: 1.2%", injected)
+        self.assertIn("## 市场结构上下文", injected)
+
     def test_chat_does_not_read_or_write_provider_trace(self):
         from src.agent.orchestrator import OrchestratorResult
 

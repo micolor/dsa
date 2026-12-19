@@ -138,30 +138,6 @@ type ActiveStockResolution = {
   useForCurrentSend: boolean;
 };
 
-const resolveUniqueStockNameContext = (
-  message: string,
-  index: StockIndexItem[],
-): ActiveStockContext | null => {
-  const normalizedMessage = message.trim().toLocaleLowerCase();
-  if (!normalizedMessage) return null;
-
-  const matches = new Map<string, ActiveStockContext>();
-  for (const item of index) {
-    if (!item.active) continue;
-    const terms = [item.nameZh, item.nameEn, ...(item.aliases || [])]
-      .map((term) => term?.trim())
-      .filter((term): term is string => Boolean(term))
-      .filter((term) => /[\u3400-\u9fff]/.test(term) ? term.length >= 2 : term.length >= 3);
-    if (!terms.some((term) => normalizedMessage.includes(term.toLocaleLowerCase()))) {
-      continue;
-    }
-    const stockCode = normalizeStockCode(item.canonicalCode);
-    matches.set(stockCode, { stock_code: stockCode, stock_name: item.nameZh || null });
-  }
-
-  return matches.size === 1 ? [...matches.values()][0] : null;
-};
-
 const getMessageSkillNames = (msg: Message): string[] => {
   if (msg.skillNames?.length) return msg.skillNames;
   if (msg.skillName) return [msg.skillName];
@@ -333,6 +309,75 @@ const isCompareStockMessage = (
   return hasNewStock && LINKED_COMPARE_STOCK_MESSAGE_RE.test(message);
 };
 
+type StockNameMatch = {
+  context: ActiveStockContext;
+  market: StockIndexItem['market'];
+  matchedTerms: Set<string>;
+};
+
+const resolveUniqueStockNameContext = (
+  message: string,
+  index: StockIndexItem[],
+): ActiveStockContext | null => {
+  const normalizedMessage = message.trim().toLocaleLowerCase();
+  if (!normalizedMessage) return null;
+
+  const stockCodes = extractStockCodesFromMessage(message);
+  // 多代码或显式对比交给代码解析处理；名称匹配只负责单一名称的兜底。
+  if (stockCodes.length > 1 || isCompareStockMessage(message, stockCodes, undefined)) {
+    return null;
+  }
+
+  const matches = new Map<string, StockNameMatch>();
+  for (const item of index) {
+    if (!item.active) continue;
+    const terms = [item.nameZh, item.nameEn, ...(item.aliases || [])]
+      .map((term) => term?.trim())
+      .filter((term): term is string => Boolean(term))
+      .filter((term) => /[\u3400-\u9fff]/.test(term) ? term.length >= 2 : term.length >= 3);
+    const matchedTerms = terms
+      .map((term) => term.toLocaleLowerCase())
+      .filter((term) => normalizedMessage.includes(term));
+    if (matchedTerms.length === 0) continue;
+
+    const stockCode = normalizeStockCode(item.canonicalCode);
+    const existing = matches.get(stockCode);
+    if (existing) {
+      matchedTerms.forEach((term) => existing.matchedTerms.add(term));
+    } else {
+      matches.set(stockCode, {
+        context: { stock_code: stockCode, stock_name: item.nameZh || null },
+        market: item.market,
+        matchedTerms: new Set(matchedTerms),
+      });
+    }
+  }
+
+  if (matches.size === 0) return null;
+  const entries = [...matches.values()];
+  if (entries.length === 1) {
+    // 消息里同时点名了代码和另一个名称时，不能猜成其中一只。
+    if (stockCodes.length === 1 && stockCodes[0] !== entries[0].context.stock_code) {
+      return null;
+    }
+    return entries[0].context;
+  }
+
+  // 同为一只股票的多地上市（如 CN + HK）命中的是同一名称；若消息里是多个不同名称，
+  // 说明用户一次提到多只股票，保持原有对比/不猜测行为。
+  const sharedTerms = [...entries[0].matchedTerms].filter((term) =>
+    entries.every((entry) => entry.matchedTerms.has(term)),
+  );
+  if (sharedTerms.length === 0) return null;
+
+  if (stockCodes.length === 1) {
+    return entries.find((entry) => entry.context.stock_code === stockCodes[0])?.context ?? null;
+  }
+
+  const cnMatches = entries.filter((entry) => entry.market === 'CN');
+  return cnMatches.length === 1 ? cnMatches[0].context : null;
+};
+
 const resolveActiveStockContextFromMessage = (
   message: string,
   currentContext: ActiveStockContext | null,
@@ -344,6 +389,9 @@ const resolveActiveStockContextFromMessage = (
   }
 
   const isCompare = isCompareStockMessage(message, stockCodes, currentContext?.stock_code);
+  if (isCompare) {
+    return null;
+  }
   const isSwitch = SWITCH_STOCK_MESSAGE_RE.test(message);
   const currentStockCode = currentContext?.stock_code
     ? normalizeStockCode(currentContext.stock_code)
@@ -351,16 +399,16 @@ const resolveActiveStockContextFromMessage = (
   const newStockCodes = currentStockCode
     ? stockCodes.filter((code) => code !== currentStockCode)
     : stockCodes;
-  // Explicit switches can mention the old stock; use the single new code when present.
-  const targetStockCode = isSwitch && newStockCodes.length === 1
+  // 有活跃标的时，只提到旧代码或无代码的追问都不切换。
+  if (currentStockCode && newStockCodes.length === 0) {
+    return null;
+  }
+  // 消息里出现唯一的新代码就切过去（"300750 怎么样" 也明确指向一只新股票）；
+  // 同时提到旧代码时仍以这个新代码为目标。
+  const targetStockCode = newStockCodes.length === 1
     ? newStockCodes[0]
     : stockCode;
   const isDifferentStock = currentStockCode !== targetStockCode;
-
-  // Compare messages and implicit follow-ups must not rewrite the active stock context.
-  if (isCompare || (currentContext && !isSwitch)) {
-    return null;
-  }
 
   return {
     context: {
@@ -369,8 +417,9 @@ const resolveActiveStockContextFromMessage = (
         ? currentContext.stock_name
         : null,
     },
-    // Only explicit switches should affect the context sent with the current request.
-    useForCurrentSend: isSwitch && isDifferentStock,
+    // 已有活跃标的时，明确出现的新代码会影响当前这轮请求的上下文；
+    // 没有活跃标的时保持旧行为，只有显式切换才强制替换已水合上下文。
+    useForCurrentSend: isDifferentStock && (Boolean(currentStockCode) || isSwitch),
   };
 };
 
@@ -488,9 +537,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const terminalActionTaskKeysRef = useRef<Set<string>>(new Set());
   // 每个任务最近一次开始轮询的时间，用于按剩余间隔重排 timer；否则短间隔任务会不断重置长间隔任务。
   const actionTaskLastPolledRef = useRef<Record<string, number>>({});
-  const { index: stockIndex } = useStockIndex(
-    agentStatus?.backend === 'codex_app_server',
-  );
+  const { index: stockIndex } = useStockIndex();
   const watchlistMessageTimerRef = useRef<number | null>(null);
   const copyResetTimerRef = useRef<Partial<Record<string, number>>>({});
   const messagesViewportRef = useRef<HTMLDivElement>(null);
@@ -1204,15 +1251,22 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       if (stockResolution) {
         nextActiveStockContext = stockResolution.context;
         useActiveContextForThisSend = stockResolution.useForCurrentSend;
-      } else if (
-        agentStatus?.backend === 'codex_app_server'
-        && !codexStockContext
-        && (!nextActiveStockContext || SWITCH_STOCK_MESSAGE_RE.test(msgText))
-      ) {
+      } else if (!codexStockContext && !overrideStockContext) {
+        // 快捷问题自带的 stockContext 仍只走 Codex；其余后端的自由文本才按名称索引解析。
         const nameContext = resolveUniqueStockNameContext(msgText, stockIndex);
         if (nameContext) {
-          nextActiveStockContext = nameContext;
-          useActiveContextForThisSend = true;
+          const currentStockCode = nextActiveStockContext?.stock_code
+            ? normalizeStockCode(nextActiveStockContext.stock_code)
+            : null;
+          const resolvedStockCode = normalizeStockCode(nameContext.stock_code);
+          if (currentStockCode && currentStockCode === resolvedStockCode) {
+            // 追问同一只股票时不能顶掉已水合的报告上下文，沿用 followUpContextRef。
+            nextActiveStockContext = nameContext;
+            useActiveContextForThisSend = false;
+          } else {
+            nextActiveStockContext = nameContext;
+            useActiveContextForThisSend = true;
+          }
         }
       }
       const contextForSend = useActiveContextForThisSend

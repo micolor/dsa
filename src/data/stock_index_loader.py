@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from typing import Dict, Iterable, Optional
@@ -21,8 +22,21 @@ _STOCK_INDEX_FILENAME = "stocks.index.json"
 _STOCK_INDEX_CACHE: Dict[str, str] | None = None
 _STOCK_CODE_LOOKUP_CACHE: Dict[str, str] | None = None
 _STOCK_CODE_CANDIDATES_CACHE: Dict[str, tuple[str, ...]] | None = None
+_STOCK_NAME_LOOKUP_CACHE: tuple["StockNameLookupEntry", ...] | None = None
+_STOCK_NAME_LOOKUP_MAP_CACHE: Dict[str, tuple["StockNameLookupEntry", ...]] | None = None
 _REMOTE_INDEX_VALIDITY_CACHE: tuple[Path, float, int, bool] | None = None
 _STOCK_INDEX_CACHE_LOCK = RLock()
+
+
+@dataclass(frozen=True)
+class StockNameLookupEntry:
+    """One active stock index item used for local name/alias resolution."""
+
+    canonical_code: str
+    display_code: str
+    name: str
+    aliases: tuple[str, ...]
+    market: str
 
 
 def get_stock_index_candidate_paths() -> tuple[Path, ...]:
@@ -162,6 +176,56 @@ def _build_stock_code_candidates(raw_items: list) -> dict[str, set[str]]:
     return candidates
 
 
+def _build_stock_name_lookup_entries(raw_items: list) -> tuple[StockNameLookupEntry, ...]:
+    """Build active name/alias lookup entries from raw stock index rows."""
+    entries: list[StockNameLookupEntry] = []
+    for item in raw_items:
+        if not isinstance(item, list) or len(item) < 3:
+            continue
+        if len(item) > 8 and item[8] is False:
+            continue
+
+        canonical_code = str(item[0] or "").strip().upper()
+        display_code = str(item[1] or "").strip()
+        name_zh = str(item[2] or "").strip()
+        if not canonical_code or not is_meaningful_stock_name(name_zh, display_code or canonical_code):
+            continue
+
+        raw_aliases = item[5] if len(item) > 5 and isinstance(item[5], list) else ()
+        aliases = tuple(
+            str(alias).strip()
+            for alias in raw_aliases
+            if isinstance(alias, str) and str(alias).strip()
+        )
+        market = str(item[6] or "").strip().lower() if len(item) > 6 else ""
+        entries.append(
+            StockNameLookupEntry(
+                canonical_code=canonical_code,
+                display_code=display_code,
+                name=name_zh,
+                aliases=aliases,
+                market=market,
+            )
+        )
+    return tuple(entries)
+
+
+def _build_stock_name_lookup_map(
+    entries: tuple[StockNameLookupEntry, ...],
+) -> Dict[str, tuple[StockNameLookupEntry, ...]]:
+    """Index lookup entries by casefolded Chinese name and alias terms."""
+    terms: dict[str, list[StockNameLookupEntry]] = {}
+    for entry in entries:
+        for term in (entry.name, *entry.aliases):
+            key = str(term or "").strip().casefold()
+            if not key:
+                continue
+            bucket = terms.setdefault(key, [])
+            if entry not in bucket:
+                bucket.append(entry)
+    return {key: tuple(values) for key, values in terms.items()}
+
+
 def _load_stock_index_file(index_path: Path) -> Dict[str, str]:
     return _build_stock_name_map(_load_stock_index_payload(index_path))
 
@@ -274,6 +338,50 @@ def get_stock_name_index_map() -> Dict[str, str]:
         return _STOCK_INDEX_CACHE
 
 
+def get_stock_name_lookup_entries() -> tuple[StockNameLookupEntry, ...]:
+    """Lazily load and cache active stock-name/alias lookup entries."""
+    global _STOCK_NAME_LOOKUP_CACHE
+
+    if _STOCK_NAME_LOOKUP_CACHE is not None:
+        return _STOCK_NAME_LOOKUP_CACHE
+
+    with _STOCK_INDEX_CACHE_LOCK:
+        if _STOCK_NAME_LOOKUP_CACHE is not None:
+            return _STOCK_NAME_LOOKUP_CACHE
+
+        remote_path = get_remote_stock_index_cache_path()
+        for index_path in _get_fresh_stock_index_candidates(get_stock_index_candidate_paths(), remote_path):
+            try:
+                raw_items = _load_stock_index_payload(index_path)
+                if _same_path(index_path, remote_path):
+                    validate_stock_index_payload(raw_items)
+                _STOCK_NAME_LOOKUP_CACHE = _build_stock_name_lookup_entries(raw_items)
+                return _STOCK_NAME_LOOKUP_CACHE
+            except (OSError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "[股票名称] 读取股票名称索引失败 %s: %s",
+                    index_path,
+                    exc,
+                )
+
+        _STOCK_NAME_LOOKUP_CACHE = ()
+        return _STOCK_NAME_LOOKUP_CACHE
+
+
+def get_stock_name_lookup_map() -> Dict[str, tuple[StockNameLookupEntry, ...]]:
+    """Lazily load and cache a casefolded name/alias -> entries lookup."""
+    global _STOCK_NAME_LOOKUP_MAP_CACHE
+
+    if _STOCK_NAME_LOOKUP_MAP_CACHE is not None:
+        return _STOCK_NAME_LOOKUP_MAP_CACHE
+
+    with _STOCK_INDEX_CACHE_LOCK:
+        if _STOCK_NAME_LOOKUP_MAP_CACHE is not None:
+            return _STOCK_NAME_LOOKUP_MAP_CACHE
+        _STOCK_NAME_LOOKUP_MAP_CACHE = _build_stock_name_lookup_map(get_stock_name_lookup_entries())
+        return _STOCK_NAME_LOOKUP_MAP_CACHE
+
+
 def get_index_stock_name(stock_code: str) -> str | None:
     """Resolve a stock name from the generated frontend stock index."""
     code = str(stock_code or "").strip()
@@ -377,10 +485,13 @@ def clear_stock_index_cache() -> None:
     """Clear the in-process stock index lookup cache."""
     global _REMOTE_INDEX_VALIDITY_CACHE
     global _STOCK_CODE_CANDIDATES_CACHE, _STOCK_CODE_LOOKUP_CACHE, _STOCK_INDEX_CACHE
+    global _STOCK_NAME_LOOKUP_CACHE, _STOCK_NAME_LOOKUP_MAP_CACHE
     with _STOCK_INDEX_CACHE_LOCK:
         _STOCK_INDEX_CACHE = None
         _STOCK_CODE_LOOKUP_CACHE = None
         _STOCK_CODE_CANDIDATES_CACHE = None
+        _STOCK_NAME_LOOKUP_CACHE = None
+        _STOCK_NAME_LOOKUP_MAP_CACHE = None
         _REMOTE_INDEX_VALIDITY_CACHE = None
 
 

@@ -232,6 +232,20 @@ class BaseAgent(ABC):
         if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
             messages.append({"role": "user", "content": analysis_context_pack_summary})
 
+        from src.agent.executor import format_previous_analysis_context_section
+
+        previous_analysis_section = format_previous_analysis_context_section(ctx.meta)
+        if previous_analysis_section:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "[系统提供的历史分析上下文，可供参考对比]\n"
+                        f"{previous_analysis_section}"
+                    ),
+                }
+            )
+
         # Inject pre-fetched data as a synthetic assistant context
         cached_data = self._inject_cached_data(ctx)
         if cached_data:

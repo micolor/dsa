@@ -676,6 +676,25 @@ class TestStorage(unittest.TestCase):
 
         DatabaseManager.reset_instance()
 
+    def test_delete_conversation_summary_removes_row_and_is_safe_when_absent(self):
+        DatabaseManager.reset_instance()
+        db = DatabaseManager(db_url="sqlite:///:memory:")
+
+        db.save_conversation_message("summary-delete-session", "user", "hello")
+        db.upsert_conversation_summary(
+            "summary-delete-session",
+            "summary to remove",
+            covered_message_id=1,
+            source_message_count=1,
+            estimated_tokens=10,
+        )
+
+        self.assertEqual(db.delete_conversation_summary("summary-delete-session"), 1)
+        self.assertIsNone(db.get_conversation_summary("summary-delete-session"))
+        self.assertEqual(db.delete_conversation_summary("summary-delete-session"), 0)
+
+        DatabaseManager.reset_instance()
+
     def test_conversation_message_save_returns_id(self):
         DatabaseManager.reset_instance()
         db = DatabaseManager(db_url="sqlite:///:memory:")

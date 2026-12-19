@@ -579,6 +579,34 @@ class PreparedAgentChat:
     stock_scope: Optional[StockScope]
 
 
+def format_previous_analysis_context_section(context: Optional[Dict[str, Any]]) -> str:
+    """格式化报告「追问 AI」带入的上一次分析上下文。
+
+    Single Agent 与 multi 阶段 Agent 共用同一套字段与中文标签，避免两条链路
+    对 ``previous_*`` 字段的展示发生漂移。
+    """
+    if not context:
+        return ""
+    parts: List[str] = []
+    if context.get("previous_price"):
+        parts.append(f"上次分析价格: {context['previous_price']}")
+    if context.get("previous_change_pct"):
+        parts.append(f"上次涨跌幅: {context['previous_change_pct']}%")
+    if context.get("previous_analysis_summary"):
+        summary = context["previous_analysis_summary"]
+        summary_text = (
+            json.dumps(summary, ensure_ascii=False) if isinstance(summary, dict) else str(summary)
+        )
+        parts.append(f"上次分析摘要:\n{summary_text}")
+    if context.get("previous_strategy"):
+        strategy = context["previous_strategy"]
+        strategy_text = (
+            json.dumps(strategy, ensure_ascii=False) if isinstance(strategy, dict) else str(strategy)
+        )
+        parts.append(f"上次策略分析:\n{strategy_text}")
+    return "\n".join(parts)
+
+
 def prepare_agent_chat(
     *,
     message: str,
@@ -654,18 +682,9 @@ def prepare_agent_chat(
             context_parts.append(f"股票代码: {effective_context['stock_code']}")
         if effective_context.get("stock_name"):
             context_parts.append(f"股票名称: {effective_context['stock_name']}")
-        if effective_context.get("previous_price"):
-            context_parts.append(f"上次分析价格: {effective_context['previous_price']}")
-        if effective_context.get("previous_change_pct"):
-            context_parts.append(f"上次涨跌幅: {effective_context['previous_change_pct']}%")
-        if effective_context.get("previous_analysis_summary"):
-            summary = effective_context["previous_analysis_summary"]
-            summary_text = json.dumps(summary, ensure_ascii=False) if isinstance(summary, dict) else str(summary)
-            context_parts.append(f"上次分析摘要:\n{summary_text}")
-        if effective_context.get("previous_strategy"):
-            strategy = effective_context["previous_strategy"]
-            strategy_text = json.dumps(strategy, ensure_ascii=False) if isinstance(strategy, dict) else str(strategy)
-            context_parts.append(f"上次策略分析:\n{strategy_text}")
+        previous_context = format_previous_analysis_context_section(effective_context)
+        if previous_context:
+            context_parts.append(previous_context)
         daily_market_context_section = format_daily_market_context_prompt_section(
             effective_context.get("daily_market_context"),
             report_language=report_language,

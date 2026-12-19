@@ -1383,6 +1383,14 @@ class AgentOrchestrator:
             analysis_context_pack_summary = context.get("analysis_context_pack_summary")
             if isinstance(analysis_context_pack_summary, str) and analysis_context_pack_summary:
                 ctx.meta["analysis_context_pack_summary"] = analysis_context_pack_summary
+            for previous_key in (
+                "previous_analysis_summary",
+                "previous_strategy",
+                "previous_price",
+                "previous_change_pct",
+            ):
+                if context.get(previous_key):
+                    ctx.meta[previous_key] = context[previous_key]
 
             # Pre-populate data fields that the caller already has
             for data_key in ("realtime_quote", "daily_history", "chip_distribution",

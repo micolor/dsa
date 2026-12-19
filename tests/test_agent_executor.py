@@ -410,8 +410,18 @@ class TestAgentExecutor(unittest.TestCase):
 
         self.assertIsNone(result.stock_scope)
 
-    def test_strict_initial_scope_without_code_remains_unscoped(self):
+    def test_strict_initial_scope_resolves_name_reference(self):
         result = resolve_stock_scope("分析茅台", None, strict_initial_scope=True)
+
+        self.assertIsNotNone(result.stock_scope)
+        self.assertEqual(result.stock_scope.mode, "switch")
+        self.assertEqual(result.stock_scope.expected_stock_code, "600519")
+        self.assertEqual(result.stock_scope.allowed_stock_codes, {"600519"})
+        self.assertEqual(result.effective_context["stock_code"], "600519")
+        self.assertEqual(result.effective_context["stock_name"], "贵州茅台")
+
+    def test_strict_initial_scope_unknown_name_remains_unscoped(self):
+        result = resolve_stock_scope("分析不存在的公司", None, strict_initial_scope=True)
 
         self.assertIsNone(result.stock_scope)
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Optional
 
-from src.agent.stock_scope import extract_stock_codes
+from src.agent.stock_scope import extract_stock_references
 
 
 # Explicit analysis intent.  Keep these specific: generic words such as
@@ -44,7 +44,8 @@ _SITE_KEYWORDS = (
 _ACTION_KEYWORDS = (
     "加入自选", "移出自选", "加自选", "删自选", "启停", "启用告警",
     "创建", "新建", "修改", "编辑", "停用", "启用",
-    "停用告警", "试运行", "刷新", "删除", "重置", "导入", "导出",
+    "停用告警", "试运行", "刷新汇率", "刷新行情", "刷新数据", "刷新估值",
+    "刷新自选", "刷新模拟盘", "刷新缓存", "删除", "重置", "导入", "导出",
     "立即执行", "跑一次", "提交任务", "测试渠道",
 )
 
@@ -66,7 +67,7 @@ _FUND_KEYWORDS = (
     "债券基金", "混合基金",
 )
 
-_SHORT_FOLLOW_UP_RE = re.compile(r"[？?]|吗|呢|如何|多少|哪里|继续|然后")
+_SHORT_FOLLOW_UP_RE = re.compile(r"[？?]|吗|呢|如何|哪里|继续|然后")
 _STRIP_WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -98,22 +99,37 @@ def route_chat_intent(
     if _contains_any(text, _SITE_KEYWORDS):
         return "single"
 
-    codes = extract_stock_codes(text)
+    references = extract_stock_references(text)
     context_code = str((context or {}).get("stock_code") or "").strip()
 
-    # A market-wide question ("今天大盘怎么样") is not a stock pipeline job.
-    if not codes and not context_code and _contains_any(text, _MARKET_KEYWORDS):
+    # 没有当前标的、也没有显式代码、一次点了多只股票名称时交给通用单 Agent：
+    # 多 Agent 流水线围绕单个 ctx.stock_code 编排，缺代码时无法可靠分析多只标的。
+    if (
+        not context_code
+        and len(references) > 1
+        and not any(reference.source == "code" for reference in references)
+    ):
         return "single"
 
-    if not codes and not context_code:
+    # A market-wide question ("今天大盘怎么样") is not a stock pipeline job.
+    if not references and not context_code and _contains_any(text, _MARKET_KEYWORDS):
+        return "single"
+
+    if not references and not context_code:
         return "single"
 
     if _contains_any(text, _ANALYSIS_KEYWORDS):
         return "multi"
 
     # Follow-ups such as "那现在呢？" / "继续" keep the current stock context.
+    # 带显式个股引用的报价问句（如 "600519 现在多少钱"）不能被短追问规则拉进 multi。
     compact = _STRIP_WHITESPACE_RE.sub("", text)
-    if context_code and len(compact) <= 40 and _SHORT_FOLLOW_UP_RE.search(text):
+    if (
+        context_code
+        and not references
+        and len(compact) <= 40
+        and _SHORT_FOLLOW_UP_RE.search(text)
+    ):
         return "multi"
 
     return "single"

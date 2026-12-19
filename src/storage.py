@@ -4172,6 +4172,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             )
 
+    def delete_conversation_summary(self, session_id: str) -> int:
+        """Delete the rolling summary for a conversation session, if present."""
+        with self.session_scope() as session:
+            result = session.execute(
+                delete(ConversationSummary).where(
+                    ConversationSummary.session_id == session_id
+                )
+            )
+            return int(result.rowcount or 0)
+
     def conversation_session_exists(self, session_id: str) -> bool:
         """Return True when at least one message exists for the given session."""
         with self.session_scope() as session:
