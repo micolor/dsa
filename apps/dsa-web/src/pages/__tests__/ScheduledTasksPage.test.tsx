@@ -1,9 +1,9 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderWithToastHost as render } from '../../testUtils/renderWithToastHost';
 import ScheduledTasksPage from '../ScheduledTasksPage';
 
-const { listTasks, calendar, createTask, updateTask, removeTask, setEnabled, runNow } = vi.hoisted(() => ({
+const { listTasks, calendar, createTask, updateTask, removeTask, setEnabled, runNow, runs } = vi.hoisted(() => ({
   listTasks: vi.fn(),
   calendar: vi.fn(),
   createTask: vi.fn(),
@@ -11,6 +11,7 @@ const { listTasks, calendar, createTask, updateTask, removeTask, setEnabled, run
   removeTask: vi.fn(),
   setEnabled: vi.fn(),
   runNow: vi.fn(),
+  runs: vi.fn(),
 }));
 
 vi.mock('../../api/scheduledTasks', () => ({
@@ -22,7 +23,7 @@ vi.mock('../../api/scheduledTasks', () => ({
     remove: removeTask,
     setEnabled,
     runNow,
-    runs: vi.fn(),
+    runs,
   },
 }));
 
@@ -76,6 +77,7 @@ describe('ScheduledTasksPage', () => {
     vi.clearAllMocks();
     listTasks.mockResolvedValue([agentTask, fixedTask]);
     createTask.mockResolvedValue(agentTask);
+    runs.mockResolvedValue([]);
   });
 
   it('renders the task list with cycle, next run and last status instead of a calendar', async () => {
@@ -119,8 +121,44 @@ describe('ScheduledTasksPage', () => {
         template: 'reminder_digest',
         autonomy: 'advisory',
         inbox: true,
+        timeout_seconds: 180,
+        max_steps: 10,
       }),
     }));
+  });
+
+  it('opens run history with budget, tools, and message details', async () => {
+    runs.mockResolvedValueOnce([
+      {
+        id: 9,
+        taskId: 1,
+        triggerSource: 'manual',
+        status: 'success',
+        message: '## 评估结果\n暂无需要操作的变化。',
+        scheduledFor: null,
+        createdAt: '2026-12-20T10:00:00',
+        finishedAt: '2026-12-20T10:00:03',
+        taskQueueId: 'scheduled-task-1-run-abc',
+        summary: {
+          budget: { timeoutSeconds: 45, maxSteps: 3 },
+          toolCalls: 2,
+          totalTokens: 321,
+          tools: ['get_portfolio_snapshot', 'get_daily_history'],
+        },
+      },
+    ]);
+    render(<ScheduledTasksPage />);
+
+    const card = await screen.findByTestId('scheduled-task-1');
+    fireEvent.click(within(card).getByRole('button', { name: /运行历史/ }));
+
+    expect(await screen.findByTestId('scheduled-task-run-9')).toBeInTheDocument();
+    expect(runs).toHaveBeenCalledWith(1, 50);
+    expect(screen.getByText(/暂无需要操作的变化/)).toBeInTheDocument();
+    expect(screen.getByText('预算：超时 45s / 最多 3 步')).toBeInTheDocument();
+    expect(screen.getByText('工具调用 2')).toBeInTheDocument();
+    expect(screen.getByText('Tokens 321')).toBeInTheDocument();
+    expect(screen.getByText(/scheduled-task-1-run-abc/)).toBeInTheDocument();
   });
 
   it('shows type-specific fields when changing task type', async () => {

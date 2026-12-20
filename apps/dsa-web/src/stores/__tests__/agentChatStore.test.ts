@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { useAgentChatStore } from '../agentChatStore';
+import { mapChatSessionMessageToMessage, useAgentChatStore } from '../agentChatStore';
 
 vi.mock('../../api/agent', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/agent')>();
@@ -1870,5 +1870,118 @@ describe('agentChatStore edit-and-resend replacement', () => {
     expect(messages).toHaveLength(4);
     expect(messages.map((message) => message.id)).toEqual(['10', '11', '30', '31']);
     expect(messages[3]).toMatchObject({ content: 'rewritten answer' });
+  });
+});
+
+
+describe('agentChatStore evidence and feedback', () => {
+  it('restores persisted evidence and feedback from session history metadata', () => {
+    const message = mapChatSessionMessageToMessage({
+      id: '77',
+      role: 'assistant',
+      content: '回答',
+      created_at: null,
+      metadata: {
+        evidence: {
+          generated_at: '2026-12-20T10:00:00+08:00',
+          tools: [
+            { tool: 'get_realtime_quote', display_name: '获取实时行情', success: true, duration: 0.2 },
+          ],
+          data_gaps: [{ type: 'tool_timeout', message: '工具超时' }],
+        },
+      },
+      feedback: {
+        message_id: 77,
+        session_id: 'session-test',
+        rating: 'down',
+        reason_code: 'wrong_data',
+        comment: '价格不对',
+      },
+    });
+
+    expect(message.evidence).toMatchObject({
+      generatedAt: '2026-12-20T10:00:00+08:00',
+      tools: [{ tool: 'get_realtime_quote', displayName: '获取实时行情', success: true }],
+      dataGaps: [{ type: 'tool_timeout', message: '工具超时' }],
+    });
+    expect(message.feedback).toMatchObject({
+      messageId: 77,
+      rating: 'down',
+      reasonCode: 'wrong_data',
+      comment: '价格不对',
+    });
+  });
+
+  it('attaches evidence from the stream done event', async () => {
+    useAgentChatStore.setState({
+      sessionId: 'session-evidence',
+      messages: [],
+      loading: false,
+      sessionStreams: {},
+    });
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-evidence', 'session-evidence', 'litellm', 401),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: '基于行情的回答',
+          backend: 'litellm',
+          assistant_message_id: 402,
+          evidence: {
+            generated_at: '2026-12-20T10:00:00+08:00',
+            tools: [
+              { tool: 'get_portfolio_snapshot', display_name: '获取持仓快照', success: true },
+            ],
+            data_gaps: [],
+          },
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '持仓怎么样',
+      session_id: 'session-evidence',
+      request_id: 'request-evidence',
+    });
+
+    const assistant = useAgentChatStore.getState().messages[1];
+    expect(assistant.id).toBe('402');
+    expect(assistant.evidence?.tools[0].displayName).toBe('获取持仓快照');
+  });
+
+  it('updates feedback on matching messages in active and cached streams', () => {
+    useAgentChatStore.setState({
+      messages: [{ id: '501', role: 'assistant', content: '回答' }],
+      sessionStreams: {
+        'session-test': {
+          messages: [{ id: '501', role: 'assistant', content: '回答' }],
+          selectedSkillIds: null,
+          loading: false,
+          progressSteps: [],
+          chatError: null,
+          abortController: null,
+          activeRequestId: null,
+          serverCancellation: false,
+          stopping: false,
+          terminalStatus: null,
+          stopError: false,
+        },
+      },
+    });
+
+    useAgentChatStore.getState().updateMessageFeedback('501', {
+      messageId: 501,
+      sessionId: 'session-test',
+      rating: 'up',
+      reasonCode: null,
+      comment: null,
+      createdAt: null,
+      updatedAt: null,
+    });
+
+    const state = useAgentChatStore.getState();
+    expect(state.messages[0].feedback?.rating).toBe('up');
+    expect(state.sessionStreams['session-test'].messages[0].feedback?.rating).toBe('up');
   });
 });

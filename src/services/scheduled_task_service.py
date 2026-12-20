@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+import time as time_module
+import uuid
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -29,6 +31,7 @@ AGENT_TASK_AUTONOMY_MODES = ("advisory", "auto_paper")
 SCHEDULE_MODES = ("fixed", "interval")
 MAX_INTERVAL_MINUTES = 43200
 RUN_STATUS_LABELS = {
+    "running": "执行中",
     "submitted": "已提交",
     "success": "成功",
     "failed": "失败",
@@ -37,6 +40,13 @@ RUN_STATUS_LABELS = {
     "scheduled": "待执行",
 }
 MAX_RANGE_DAYS = 92
+AGENT_TIMEOUT_SECONDS_DEFAULT = 180
+AGENT_TIMEOUT_SECONDS_MIN = 10
+AGENT_TIMEOUT_SECONDS_MAX = 1800
+AGENT_MAX_STEPS_DEFAULT = 10
+AGENT_MAX_STEPS_MIN = 1
+AGENT_MAX_STEPS_MAX = 30
+AGENT_TASK_TYPES = ("agent_task", "agent_prompt")
 
 
 class ScheduledTaskValidationError(ValueError):
@@ -122,6 +132,26 @@ def _market_for_task(task_type: str, payload: Dict[str, Any]) -> str:
     if task_type in ("screening", "data_refresh"):
         return str(payload.get("market") or "cn").strip().lower()
     return "cn"
+
+
+def _normalize_agent_budget(data: Dict[str, Any]) -> Dict[str, int]:
+    try:
+        timeout_seconds = int(data.get("timeout_seconds", AGENT_TIMEOUT_SECONDS_DEFAULT))
+    except (TypeError, ValueError):
+        raise ScheduledTaskValidationError("timeout_seconds 必须是整数") from None
+    if not AGENT_TIMEOUT_SECONDS_MIN <= timeout_seconds <= AGENT_TIMEOUT_SECONDS_MAX:
+        raise ScheduledTaskValidationError(
+            f"timeout_seconds 必须在 {AGENT_TIMEOUT_SECONDS_MIN}-{AGENT_TIMEOUT_SECONDS_MAX} 之间"
+        )
+    try:
+        max_steps = int(data.get("max_steps", AGENT_MAX_STEPS_DEFAULT))
+    except (TypeError, ValueError):
+        raise ScheduledTaskValidationError("max_steps 必须是整数") from None
+    if not AGENT_MAX_STEPS_MIN <= max_steps <= AGENT_MAX_STEPS_MAX:
+        raise ScheduledTaskValidationError(
+            f"max_steps 必须在 {AGENT_MAX_STEPS_MIN}-{AGENT_MAX_STEPS_MAX} 之间"
+        )
+    return {"timeout_seconds": timeout_seconds, "max_steps": max_steps}
 
 
 def normalize_payload(task_type: str, payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -212,6 +242,7 @@ def normalize_payload(task_type: str, payload: Optional[Dict[str, Any]]) -> Dict
             "lookback_days": lookback_days,
             "notify": bool(data.get("notify", False)),
             "inbox": bool(data.get("inbox", True)),
+            **_normalize_agent_budget(data),
         }
 
     prompt = str(data.get("prompt") or "").strip()
@@ -219,7 +250,11 @@ def normalize_payload(task_type: str, payload: Optional[Dict[str, Any]]) -> Dict
         raise ScheduledTaskValidationError("agent_prompt 的 prompt 至少 5 个字符")
     if len(prompt) > 2000:
         raise ScheduledTaskValidationError("agent_prompt 的 prompt 不能超过 2000 个字符")
-    return {"prompt": prompt, "notify": bool(data.get("notify", False))}
+    return {
+        "prompt": prompt,
+        "notify": bool(data.get("notify", False)),
+        **_normalize_agent_budget(data),
+    }
 
 
 class ScheduledTaskService:
@@ -508,24 +543,64 @@ class ScheduledTaskService:
             if scheduled_for is not None
             else None
         )
+        payload = task.get("payload") or {}
+        background_agent = task.get("task_type") in AGENT_TASK_TYPES
+        queue_task_id = (
+            f"scheduled-task-{task_id}-run-{uuid.uuid4().hex[:8]}"
+            if background_agent
+            else None
+        )
+        initial_summary: Dict[str, Any] = {"task_type": task.get("task_type")}
+        if background_agent:
+            initial_summary["budget"] = {
+                "timeout_seconds": payload.get("timeout_seconds", AGENT_TIMEOUT_SECONDS_DEFAULT),
+                "max_steps": payload.get("max_steps", AGENT_MAX_STEPS_DEFAULT),
+            }
         run_id = self.db.save_scheduled_task_run(
             task_id=task_id,
             trigger_source=trigger_source,
             status="running",
             scheduled_for=scheduled_for,
             slot_key=slot_key,
+            task_queue_id=queue_task_id,
+            summary=initial_summary,
         )
         if run_id is None:
             return {"task_id": task_id, "status": "skipped", "message": "该时点已执行过"}
 
+        if task["trading_day_only"] and not self._is_trading_day(task, scheduled_for.date() if scheduled_for else None):
+            status, message = "skipped", "非交易日，跳过执行"
+            self.db.finish_scheduled_task_run(run_id, status=status, message=message)
+            self.db.update_scheduled_task_state(task_id, status=status, message=message)
+            return {"task_id": task_id, "run_id": run_id, "status": status, "message": message}
+
+        if background_agent:
+            try:
+                message = self._submit_agent_background(
+                    task,
+                    run_id=run_id,
+                    queue_task_id=str(queue_task_id),
+                    budget=initial_summary["budget"],
+                )
+            except Exception as exc:
+                status = "failed"
+                message = str(exc)
+                logger.warning("[ScheduledTask] agent task %s submit failed: %s", task_id, exc, exc_info=True)
+                self.db.finish_scheduled_task_run(run_id, status=status, message=message)
+                self.db.update_scheduled_task_state(task_id, status=status, message=message)
+                return {"task_id": task_id, "run_id": run_id, "status": status, "message": message}
+            return {
+                "task_id": task_id,
+                "run_id": run_id,
+                "task_queue_id": queue_task_id,
+                "status": "submitted",
+                "message": message,
+            }
+
         status = "success"
         message = ""
         try:
-            if task["trading_day_only"] and not self._is_trading_day(task, scheduled_for.date() if scheduled_for else None):
-                status = "skipped"
-                message = "非交易日，跳过执行"
-            else:
-                status, message = self._dispatch(task)
+            status, message = self._dispatch(task)
         except Exception as exc:  # pragma: no cover - defensive branch
             status = "failed"
             message = str(exc)
@@ -534,6 +609,66 @@ class ScheduledTaskService:
         self.db.finish_scheduled_task_run(run_id, status=status, message=message)
         self.db.update_scheduled_task_state(task_id, status=status, message=message)
         return {"task_id": task_id, "run_id": run_id, "status": status, "message": message}
+
+    def _submit_agent_background(
+        self,
+        task: Dict[str, Any],
+        *,
+        run_id: int,
+        queue_task_id: str,
+        budget: Dict[str, Any],
+    ) -> str:
+        """Submit an Agent scheduled task to the shared background queue."""
+        from src.services.task_queue import get_task_queue
+
+        task_id = int(task["id"])
+        task_name = str(task.get("name") or f"#{task_id}")
+        submitted_message = f"定时任务「{task_name}」已提交后台执行"
+        # Write the visible "submitted" state before the worker can finish.
+        self.db.update_scheduled_task_state(task_id, status="submitted", message=submitted_message)
+
+        def run_agent() -> Dict[str, Any]:
+            started = time_module.monotonic()
+            try:
+                status, message, summary = self._run_agent_task(task)
+            except Exception as exc:
+                status, message = "failed", str(exc)
+                summary = {"error": str(exc)[:500]}
+                logger.warning(
+                    "[ScheduledTask] agent task %s failed in background: %s",
+                    task_id,
+                    exc,
+                    exc_info=True,
+                )
+            merged_summary = {
+                "task_type": task.get("task_type"),
+                "budget": budget,
+                **summary,
+                "duration_ms": int((time_module.monotonic() - started) * 1000),
+            }
+            self.db.finish_scheduled_task_run(
+                run_id,
+                status=status,
+                message=message,
+                summary=merged_summary,
+            )
+            self.db.update_scheduled_task_state(task_id, status=status, message=message)
+            return {
+                "task_id": task_id,
+                "run_id": run_id,
+                "status": status,
+                "message": message,
+            }
+
+        queued = get_task_queue().submit_background_task(
+            run_agent,
+            stock_code=f"scheduled_agent:{task_id}",
+            stock_name=task_name[:120],
+            report_type=f"scheduled_{task.get('task_type')}",
+            message=submitted_message,
+            task_id=queue_task_id,
+        )
+        return f"{submitted_message}（{queued.task_id}）"
 
     def _is_trading_day(self, task: Dict[str, Any], day: Optional[date]) -> bool:
         from src.services.proactive_market_guard import is_trading_day
@@ -649,7 +784,60 @@ class ScheduledTaskService:
             return "submitted", "回测任务已提交"
         if task_type == "agent_task":
             return self._dispatch_agent_task(task)
+        return self._dispatch_agent_prompt(task)
 
+    @staticmethod
+    def _apply_agent_budget(executor: Any, payload: Dict[str, Any]) -> Dict[str, int]:
+        budget = {
+            "timeout_seconds": int(
+                payload.get("timeout_seconds") or AGENT_TIMEOUT_SECONDS_DEFAULT
+            ),
+            "max_steps": int(payload.get("max_steps") or AGENT_MAX_STEPS_DEFAULT),
+        }
+        try:
+            if hasattr(executor, "timeout_seconds"):
+                executor.timeout_seconds = budget["timeout_seconds"]
+            if hasattr(executor, "max_steps"):
+                executor.max_steps = budget["max_steps"]
+        except Exception as exc:  # pragma: no cover - defensive for custom executors
+            logger.debug("[ScheduledTask] apply agent budget failed: %s", exc)
+        return budget
+
+    @staticmethod
+    def _agent_result_summary(result: Any) -> Dict[str, Any]:
+        tool_calls = getattr(result, "tool_calls_log", None) or []
+        tools: List[str] = []
+        if isinstance(tool_calls, (list, tuple)):
+            for entry in tool_calls[:20]:
+                if isinstance(entry, dict):
+                    name = str(entry.get("tool") or entry.get("name") or "").strip()
+                    if name:
+                        tools.append(name)
+        summary: Dict[str, Any] = {
+            "tool_calls": len(tool_calls) if isinstance(tool_calls, (list, tuple)) else 0,
+            "tools": tools,
+        }
+        for key in ("model", "provider", "backend", "error_code"):
+            value = getattr(result, key, None)
+            if value:
+                summary[key] = str(value)
+        for key in ("total_steps", "total_tokens"):
+            value = getattr(result, key, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                summary[key] = value
+        return summary
+
+    def _run_agent_task(self, task: Dict[str, Any]) -> tuple[str, str, Dict[str, Any]]:
+        if task.get("task_type") == "agent_task":
+            return self._execute_agent_task(task)
+        return self._execute_agent_prompt(task)
+
+    def _dispatch_agent_prompt(self, task: Dict[str, Any]) -> tuple[str, str]:
+        status, message, _ = self._execute_agent_prompt(task)
+        return status, message
+
+    def _execute_agent_prompt(self, task: Dict[str, Any]) -> tuple[str, str, Dict[str, Any]]:
+        payload = task.get("payload") or {}
         prompt = str(payload.get("prompt") or "").strip()
         from src.agent.factory import build_general_chat_executor
 
@@ -657,11 +845,15 @@ class ScheduledTaskService:
         # multi-agent pipeline can take minutes and is meant for interactive
         # stock analysis, not background instructions.
         executor = build_general_chat_executor(self.config)
+        budget = self._apply_agent_budget(executor, payload)
         result = executor.chat(message=prompt, session_id=f"scheduled:{task['id']}")
+        summary = {"budget": budget, **self._agent_result_summary(result)}
+        if getattr(result, "success", True) is False:
+            return "failed", str(getattr(result, "error", "") or "助手任务执行失败"), summary
         content = str(getattr(result, "content", "") or "").strip()
         if not content:
-            return "success", "助手任务已执行，但没有返回内容"
-        return "success", content[:4000]
+            return "success", "助手任务已执行，但没有返回内容", summary
+        return "success", content[:4000], summary
 
     @staticmethod
     def _build_agent_task_prompt(task: Dict[str, Any]) -> str:
@@ -707,10 +899,14 @@ class ScheduledTaskService:
         return prompt
 
     def _dispatch_agent_task(self, task: Dict[str, Any]) -> tuple[str, str]:
+        status, message, _ = self._execute_agent_task(task)
+        return status, message
+
+    def _execute_agent_task(self, task: Dict[str, Any]) -> tuple[str, str, Dict[str, Any]]:
         payload = task.get("payload") or {}
         prompt = self._build_agent_task_prompt(task)
         if not prompt:
-            return "failed", "助手任务缺少可执行指令"
+            return "failed", "助手任务缺少可执行指令", {}
         from src.agent.factory import build_general_chat_executor, get_tool_registry
 
         registry = get_tool_registry()
@@ -724,16 +920,18 @@ class ScheduledTaskService:
         else:
             allowed_tools = read_only_tools
         executor = build_general_chat_executor(self.config)
+        budget = self._apply_agent_budget(executor, payload)
         result = executor.chat(
             message=prompt,
             session_id=f"scheduled:{task['id']}",
             tool_allowlist=allowed_tools,
         )
+        summary = {"budget": budget, **self._agent_result_summary(result)}
         if getattr(result, "success", True) is False:
-            return "failed", str(getattr(result, "error", "") or "助手任务执行失败")
+            return "failed", str(getattr(result, "error", "") or "助手任务执行失败"), summary
         content = str(getattr(result, "content", "") or "").strip()
         if not content:
-            return "success", "助手任务已执行，但没有返回内容"
+            return "success", "助手任务已执行，但没有返回内容", summary
 
         message_id: Optional[int] = None
         if bool(payload.get("inbox", True)):
@@ -742,6 +940,7 @@ class ScheduledTaskService:
                 str(task.get("name") or "定时任务"),
                 content,
             )
+            summary["inbox_message_id"] = message_id
         if bool(payload.get("notify", False)):
             try:
                 from src.services.proactive_notifications import (
@@ -772,4 +971,4 @@ class ScheduledTaskService:
                     task.get("id"),
                     exc,
                 )
-        return "success", content[:4000]
+        return "success", content[:4000], summary

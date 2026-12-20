@@ -706,6 +706,15 @@ def prepare_agent_chat(
     except Exception:
         logger.warning("Failed to inject risk profile into chat prompt", exc_info=True)
 
+    try:
+        from src.services.agent_memory_service import build_memory_prompt_section
+
+        memory_section = build_memory_prompt_section()
+        if memory_section:
+            system_prompt = f"{system_prompt}\n\n{memory_section}"
+    except Exception:
+        logger.warning("Failed to inject user memory into chat prompt", exc_info=True)
+
     if include_provider_trace:
         history_messages = list(
             build_agent_chat_context_bundle(session_id, context_llm_adapter, config).context_messages

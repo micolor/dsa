@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agentApi, type ResearchProgressEvent } from '../agent';
 
-const { get, post, patch } = vi.hoisted(() => ({
+const { get, post, patch, put, del } = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
   patch: vi.fn(),
+  put: vi.fn(),
+  del: vi.fn(),
 }));
 
 vi.mock('../index', () => ({
@@ -12,7 +14,8 @@ vi.mock('../index', () => ({
     get,
     post,
     patch,
-    delete: vi.fn(),
+    put,
+    delete: del,
   },
 }));
 
@@ -21,6 +24,8 @@ describe('agentApi', () => {
     get.mockReset();
     post.mockReset();
     patch.mockReset();
+    put.mockReset();
+    del.mockReset();
   });
 
   afterEach(() => {
@@ -344,5 +349,79 @@ describe('agentApi', () => {
     )));
 
     await expect(agentApi.researchStream('分析 AI 算力产业链')).rejects.toThrow('research failed');
+  });
+
+  it('lists, creates, updates, and clears long-term memories with camelCase output', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        items: [
+          {
+            id: 1,
+            category: 'preference',
+            content: '回答先给结论',
+            created_at: '2026-12-20T10:00:00',
+            updated_at: '2026-12-20T10:00:00',
+          },
+        ],
+      },
+    });
+    const memories = await agentApi.getMemories();
+    expect(memories[0]).toMatchObject({ id: 1, category: 'preference', content: '回答先给结论' });
+
+    post.mockResolvedValueOnce({
+      data: { memory: { id: 2, category: 'context', content: '关注半导体', created_at: null, updated_at: null } },
+    });
+    const created = await agentApi.createMemory({ category: 'context', content: '关注半导体' });
+    expect(post).toHaveBeenCalledWith('/api/v1/agent/memories', { category: 'context', content: '关注半导体' });
+    expect(created.content).toBe('关注半导体');
+
+    patch.mockResolvedValueOnce({
+      data: { memory: { id: 2, category: 'context', content: '关注 AI 算力', created_at: null, updated_at: null } },
+    });
+    const updated = await agentApi.updateMemory(2, { content: '关注 AI 算力' });
+    expect(patch).toHaveBeenCalledWith('/api/v1/agent/memories/2', { content: '关注 AI 算力' });
+    expect(updated.content).toBe('关注 AI 算力');
+
+    del.mockResolvedValueOnce({ data: { status: 'ok', deleted: 2 } });
+    await expect(agentApi.clearMemories()).resolves.toBe(2);
+    expect(del).toHaveBeenCalledWith('/api/v1/agent/memories', { params: undefined });
+  });
+
+  it('submits and deletes message feedback', async () => {
+    put.mockResolvedValueOnce({
+      data: {
+        status: 'ok',
+        feedback: {
+          message_id: 42,
+          session_id: 'session-1',
+          rating: 'down',
+          reason_code: 'wrong_data',
+          comment: '价格不对',
+          created_at: null,
+          updated_at: null,
+        },
+      },
+    });
+    const feedback = await agentApi.submitMessageFeedback(42, {
+      rating: 'down',
+      reasonCode: 'wrong_data',
+      comment: '价格不对',
+    });
+    expect(put).toHaveBeenCalledWith('/api/v1/agent/messages/42/feedback', {
+      rating: 'down',
+      reason_code: 'wrong_data',
+      comment: '价格不对',
+    });
+    expect(feedback).toMatchObject({
+      messageId: 42,
+      sessionId: 'session-1',
+      rating: 'down',
+      reasonCode: 'wrong_data',
+    });
+
+    del.mockResolvedValueOnce({ data: { status: 'ok', deleted: 1 } });
+    await agentApi.deleteMessageFeedback(42);
+    expect(del).toHaveBeenCalledWith('/api/v1/agent/messages/42/feedback');
   });
 });

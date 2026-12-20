@@ -52,6 +52,28 @@ export interface ScheduledTaskCalendar {
   occurrences: ScheduledTaskOccurrence[];
 }
 
+export interface ScheduledTaskRunSummary {
+  taskType?: string;
+  timeoutSeconds?: number;
+  maxSteps?: number;
+  budget?: {
+    timeoutSeconds?: number;
+    maxSteps?: number;
+  };
+  model?: string;
+  provider?: string;
+  backend?: string;
+  errorCode?: string;
+  totalSteps?: number;
+  totalTokens?: number;
+  toolCalls?: number;
+  tools?: string[];
+  inboxMessageId?: number;
+  durationMs?: number;
+  error?: string;
+  [key: string]: unknown;
+}
+
 export interface ScheduledTaskRun {
   id: number;
   taskId: number;
@@ -61,6 +83,8 @@ export interface ScheduledTaskRun {
   scheduledFor: string | null;
   createdAt: string | null;
   finishedAt: string | null;
+  taskQueueId?: string | null;
+  summary?: ScheduledTaskRunSummary | null;
 }
 
 export interface ScheduledTaskInput {

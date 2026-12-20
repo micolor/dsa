@@ -774,6 +774,32 @@ class ConversationMessageMetadata(Base):
     created_at = Column(DateTime, default=datetime.now, nullable=False)
 
 
+class AgentUserMemory(Base):
+    """User-maintained long-term preferences and common context for Ask-stock."""
+
+    __tablename__ = 'agent_user_memories'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    category = Column(String(20), nullable=False, default='preference', index=True)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+
+class AgentMessageFeedback(Base):
+    """Thumbs up/down feedback and failure attribution for one assistant message."""
+
+    __tablename__ = 'agent_message_feedback'
+
+    message_id = Column(Integer, primary_key=True)
+    session_id = Column(String(100), index=True, nullable=False)
+    rating = Column(String(10), nullable=False)
+    reason_code = Column(String(40), nullable=True)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+
 class ConversationSessionMeta(Base):
     """Per-session UI state: active stock, custom title and pinned flag."""
 
@@ -875,6 +901,8 @@ class ScheduledTaskRun(Base):
     status = Column(String(20), nullable=False)
     message = Column(Text, nullable=True)
     scheduled_for = Column(DateTime, nullable=True, index=True)
+    task_queue_id = Column(String(64), nullable=True)
+    summary_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.now, index=True, nullable=False)
     finished_at = Column(DateTime, nullable=True)
 
@@ -1676,6 +1704,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_decision_signal_outcome_benchmark_columns()
             self._ensure_fund_nav_review_restore_columns()
             self._ensure_scheduled_task_schedule_columns()
+            self._ensure_scheduled_task_run_detail_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
@@ -1786,6 +1815,44 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 "CREATE INDEX IF NOT EXISTS ix_scheduled_tasks_next_run_at "
                 "ON scheduled_tasks (next_run_at)"
             )
+
+    def _ensure_scheduled_task_run_detail_columns(self) -> None:
+        """Add queue/budget detail columns to existing SQLite scheduled_task_runs tables."""
+        if not self._is_sqlite_engine:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns(
+                    ScheduledTaskRun.__tablename__
+                )
+            }
+        except Exception as exc:
+            logger.warning(
+                "[scheduled tasks] failed to inspect run detail columns; "
+                "skipping best-effort SQLite run detail column backfill: %s",
+                exc,
+            )
+            return
+        column_sql = {
+            "task_queue_id": "VARCHAR(64)",
+            "summary_json": "TEXT",
+        }
+        for column, column_type in column_sql.items():
+            if column in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {ScheduledTaskRun.__tablename__} "
+                        f"ADD COLUMN {column} {column_type}"
+                    )
+                existing.add(column)
+            except OperationalError as exc:
+                if self._is_sqlite_duplicate_column_error(exc, column):
+                    existing.add(column)
+                    continue
+                raise
 
     def _ensure_decision_signal_profile_schema(self) -> None:
         """Add and backfill nullable decision_profile for existing SQLite DBs."""
@@ -2474,6 +2541,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             if cls._instance is None:
                 cls()
             return cls._instance
+
+    @classmethod
+    def get_existing_instance(cls) -> Optional['DatabaseManager']:
+        """Return the initialized singleton without creating one (for optional reads)."""
+        return cls._instance
     
     @classmethod
     def reset_instance(cls) -> None:
@@ -4096,6 +4168,160 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     result[int(row.message_id)] = parsed
         return result
 
+    def get_conversation_message_by_id(self, message_id: int) -> Optional[Dict[str, Any]]:
+        """Return one persisted conversation message (used to validate feedback targets)."""
+        try:
+            normalized_id = int(message_id)
+        except (TypeError, ValueError):
+            return None
+        with self.session_scope() as session:
+            row = session.get(ConversationMessage, normalized_id)
+            if row is None:
+                return None
+            return {
+                "id": int(row.id),
+                "session_id": row.session_id,
+                "role": row.role,
+                "content": row.content,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+
+    @staticmethod
+    def _agent_memory_to_dict(row: AgentUserMemory) -> Dict[str, Any]:
+        return {
+            "id": int(row.id),
+            "category": str(row.category or "preference"),
+            "content": str(row.content or ""),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        }
+
+    def list_agent_memories(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """List user-maintained long-term memories, newest first."""
+        with self.session_scope() as session:
+            rows = session.execute(
+                select(AgentUserMemory)
+                .order_by(desc(AgentUserMemory.updated_at), desc(AgentUserMemory.id))
+                .limit(max(1, min(int(limit), 200)))
+            ).scalars().all()
+            return [self._agent_memory_to_dict(row) for row in rows]
+
+    def count_agent_memories(self) -> int:
+        with self.session_scope() as session:
+            return int(
+                session.execute(select(func.count(AgentUserMemory.id))).scalar() or 0
+            )
+
+    def create_agent_memory(self, *, category: str, content: str) -> Dict[str, Any]:
+        with self.session_scope() as session:
+            row = AgentUserMemory(category=str(category), content=str(content))
+            session.add(row)
+            session.flush()
+            return self._agent_memory_to_dict(row)
+
+    def update_agent_memory(
+        self,
+        memory_id: int,
+        *,
+        category: Optional[str] = None,
+        content: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self.session_scope() as session:
+            row = session.get(AgentUserMemory, int(memory_id))
+            if row is None:
+                return None
+            if category is not None:
+                row.category = str(category)
+            if content is not None:
+                row.content = str(content)
+            session.flush()
+            return self._agent_memory_to_dict(row)
+
+    def delete_agent_memory(self, memory_id: int) -> bool:
+        with self.session_scope() as session:
+            row = session.get(AgentUserMemory, int(memory_id))
+            if row is None:
+                return False
+            session.delete(row)
+            return True
+
+    def clear_agent_memories(self, category: Optional[str] = None) -> int:
+        with self.session_scope() as session:
+            stmt = delete(AgentUserMemory)
+            if category is not None:
+                stmt = stmt.where(AgentUserMemory.category == str(category))
+            result = session.execute(stmt)
+            return int(result.rowcount or 0)
+
+    @staticmethod
+    def _agent_feedback_to_dict(row: AgentMessageFeedback) -> Dict[str, Any]:
+        return {
+            "message_id": int(row.message_id),
+            "session_id": row.session_id,
+            "rating": str(row.rating),
+            "reason_code": row.reason_code,
+            "comment": row.comment,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        }
+
+    def upsert_agent_message_feedback(
+        self,
+        *,
+        session_id: str,
+        message_id: int,
+        rating: str,
+        reason_code: Optional[str] = None,
+        comment: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        normalized_id = int(message_id)
+        with self.session_scope() as session:
+            row = session.get(AgentMessageFeedback, normalized_id)
+            if row is None:
+                row = AgentMessageFeedback(
+                    message_id=normalized_id,
+                    session_id=session_id,
+                    rating=rating,
+                    reason_code=reason_code,
+                    comment=comment,
+                )
+                session.add(row)
+            else:
+                row.session_id = session_id
+                row.rating = rating
+                row.reason_code = reason_code
+                row.comment = comment
+            session.flush()
+            return self._agent_feedback_to_dict(row)
+
+    def delete_agent_message_feedback(self, message_id: int) -> bool:
+        with self.session_scope() as session:
+            row = session.get(AgentMessageFeedback, int(message_id))
+            if row is None:
+                return False
+            session.delete(row)
+            return True
+
+    def get_agent_message_feedback_map(
+        self,
+        session_id: str,
+        message_ids: Optional[Iterable[int]] = None,
+    ) -> Dict[int, Dict[str, Any]]:
+        result: Dict[int, Dict[str, Any]] = {}
+        with self.session_scope() as session:
+            stmt = select(AgentMessageFeedback).where(
+                AgentMessageFeedback.session_id == session_id
+            )
+            if message_ids is not None:
+                ids = [int(item) for item in message_ids]
+                if not ids:
+                    return result
+                stmt = stmt.where(AgentMessageFeedback.message_id.in_(ids))
+            rows = session.execute(stmt).scalars().all()
+            for row in rows:
+                result[int(row.message_id)] = self._agent_feedback_to_dict(row)
+        return result
+
     def get_conversation_session_meta(self, session_id: str) -> Dict[str, Any]:
         """Return persisted session UI state, using defaults when no row exists."""
         with self.session_scope() as session:
@@ -4793,6 +5019,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         message: Optional[str] = None,
         scheduled_for: Optional[datetime] = None,
         slot_key: Optional[str] = None,
+        task_queue_id: Optional[str] = None,
+        summary: Optional[Dict[str, Any]] = None,
     ) -> Optional[int]:
         """Insert a run receipt; duplicate schedule slots return ``None``."""
         with self.session_scope() as session:
@@ -4809,6 +5037,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 status=str(status),
                 message=message,
                 scheduled_for=scheduled_for,
+                task_queue_id=str(task_queue_id) if task_queue_id else None,
+                summary_json=json.dumps(summary or {}, ensure_ascii=False) if summary else None,
             )
             session.add(run)
             try:
@@ -4818,12 +5048,36 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 return None
             return int(run.id)
 
+    def set_scheduled_task_run_queue(
+        self,
+        run_id: int,
+        *,
+        task_queue_id: Optional[str] = None,
+        status: Optional[str] = None,
+        message: Optional[str] = None,
+        summary: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with self.session_scope() as session:
+            run = session.get(ScheduledTaskRun, int(run_id))
+            if run is None:
+                return
+            if task_queue_id is not None:
+                run.task_queue_id = str(task_queue_id)
+            if status is not None:
+                run.status = str(status)
+            if message is not None:
+                run.message = message
+            if summary is not None:
+                run.summary_json = json.dumps(summary, ensure_ascii=False)
+            session.flush()
+
     def finish_scheduled_task_run(
         self,
         run_id: int,
         *,
         status: str,
         message: Optional[str] = None,
+        summary: Optional[Dict[str, Any]] = None,
     ) -> None:
         with self.session_scope() as session:
             run = session.get(ScheduledTaskRun, int(run_id))
@@ -4832,6 +5086,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             run.status = str(status)
             if message is not None:
                 run.message = message
+            if summary is not None:
+                merged: Dict[str, Any] = {}
+                if run.summary_json:
+                    try:
+                        parsed = json.loads(run.summary_json)
+                        if isinstance(parsed, dict):
+                            merged.update(parsed)
+                    except (TypeError, ValueError):
+                        pass
+                merged.update(summary)
+                run.summary_json = json.dumps(merged, ensure_ascii=False)
             run.finished_at = datetime.now()
 
     def set_scheduled_task_next_run(
@@ -4879,8 +5144,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 stmt = stmt.where(ScheduledTaskRun.scheduled_for < until)
             stmt = stmt.limit(max(1, min(int(limit), 1000)))
             rows = session.execute(stmt).scalars().all()
-            return [
-                {
+            items: List[Dict[str, Any]] = []
+            for run in rows:
+                summary: Dict[str, Any] = {}
+                if run.summary_json:
+                    try:
+                        parsed = json.loads(run.summary_json)
+                        if isinstance(parsed, dict):
+                            summary = parsed
+                    except (TypeError, ValueError):
+                        summary = {}
+                items.append({
                     "id": int(run.id),
                     "task_id": int(run.task_id),
                     "trigger_source": run.trigger_source,
@@ -4889,9 +5163,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     "scheduled_for": run.scheduled_for.isoformat() if run.scheduled_for else None,
                     "created_at": run.created_at.isoformat() if run.created_at else None,
                     "finished_at": run.finished_at.isoformat() if run.finished_at else None,
-                }
-                for run in rows
-            ]
+                    "task_queue_id": run.task_queue_id,
+                    "summary": summary,
+                })
+            return items
 
     def count_event_agent_runs_for_date(self, brief_date: str) -> int:
         """Return how many event analyses ran on a YYYY-MM-DD date."""
@@ -5267,7 +5542,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 messages = list(session.execute(stmt).scalars().all())[::-1]
             metadata_by_id: Dict[int, Dict[str, Any]] = {}
             message_ids = [int(msg.id) for msg in messages]
+            feedback_by_id: Dict[int, Dict[str, Any]] = {}
             if message_ids:
+                feedback_rows = session.execute(
+                    select(AgentMessageFeedback).where(
+                        AgentMessageFeedback.session_id == session_id,
+                        AgentMessageFeedback.message_id.in_(message_ids),
+                    )
+                ).scalars().all()
+                for row in feedback_rows:
+                    feedback_by_id[int(row.message_id)] = self._agent_feedback_to_dict(row)
                 metadata_rows = session.execute(
                     select(ConversationMessageMetadata).where(
                         ConversationMessageMetadata.session_id == session_id,
@@ -5298,6 +5582,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 metadata = metadata_by_id.get(int(msg.id))
                 if metadata is not None:
                     item["metadata"] = metadata
+                feedback = feedback_by_id.get(int(msg.id))
+                if feedback is not None:
+                    item["feedback"] = feedback
                 results.append(item)
             return results
 
@@ -5342,6 +5629,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 delete(ConversationMessageMetadata).where(
                     ConversationMessageMetadata.session_id == session_id,
                     ConversationMessageMetadata.message_id >= target.id,
+                )
+            )
+            session.execute(
+                delete(AgentMessageFeedback).where(
+                    AgentMessageFeedback.session_id == session_id,
+                    AgentMessageFeedback.message_id >= target.id,
                 )
             )
             session.execute(
@@ -5414,6 +5707,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     ConversationMessageMetadata.message_id.in_(ids),
                 )
             )
+            session.execute(
+                delete(AgentMessageFeedback).where(
+                    AgentMessageFeedback.session_id == session_id,
+                    AgentMessageFeedback.message_id.in_(ids),
+                )
+            )
             provider_conditions = [
                 AgentProviderTurn.anchor_assistant_message_id == assistant.id
             ]
@@ -5452,6 +5751,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             session.execute(
                 delete(ConversationMessageMetadata).where(
                     ConversationMessageMetadata.session_id == session_id
+                )
+            )
+            session.execute(
+                delete(AgentMessageFeedback).where(
+                    AgentMessageFeedback.session_id == session_id
                 )
             )
             session.execute(

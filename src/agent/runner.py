@@ -22,6 +22,7 @@ import threading
 import time
 import contextvars
 from dataclasses import dataclass, field
+from datetime import datetime
 from queue import Empty, Queue
 from typing import Any, Callable, Dict, List, Optional
 
@@ -921,6 +922,27 @@ class _BoundedToolCall:
         raise payload
 
 
+def _tool_log_timestamp() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _tool_error_preview(result_str: str) -> Optional[str]:
+    """Extract a short error message from a failed tool result for the evidence panel."""
+    try:
+        parsed = json.loads(result_str)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("error", "message", "detail"):
+        value = parsed.get(key)
+        if value:
+            text = str(value).strip()
+            if text:
+                return text[:200]
+    return None
+
+
 def _execute_tools(
     tool_calls,
     tool_registry: ToolRegistry,
@@ -981,8 +1003,12 @@ def _execute_tools(
         log_entry = {
             "step": step, "tool": tc.name, "arguments": tc.arguments,
             "success": success, "duration": dur, "result_length": len(result_str),
-            "cached": cached,
+            "cached": cached, "timestamp": _tool_log_timestamp(),
         }
+        if not success:
+            error_preview = _tool_error_preview(result_str)
+            if error_preview:
+                log_entry["error"] = error_preview
         if tool_wait_timeout_seconds and tool_wait_timeout_seconds > 0 and not success:
             try:
                 if json.loads(result_str).get("timeout") is True:
@@ -1029,8 +1055,12 @@ def _execute_tools(
             log_entry = {
                 "step": step, "tool": tc_item.name, "arguments": tc_item.arguments,
                 "success": success, "duration": dur, "result_length": len(result_str),
-                "cached": cached,
+                "cached": cached, "timestamp": _tool_log_timestamp(),
             }
+            if not success:
+                error_preview = _tool_error_preview(result_str)
+                if error_preview:
+                    log_entry["error"] = error_preview
             if guard_result is not None:
                 log_entry.update({
                     "guarded": True,
@@ -1073,6 +1103,8 @@ def _execute_tools(
                     "result_length": len(result_str),
                     "cached": False,
                     "timeout": True,
+                    "error": f"Tool execution timed out after {timeout_label}",
+                    "timestamp": _tool_log_timestamp(),
                 })
                 results.append({"tc": tc_item, "result_str": result_str})
 

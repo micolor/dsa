@@ -6,6 +6,7 @@ import {
   Activity,
   ArrowRight,
   ArrowUp,
+  Brain,
   CalendarClock,
   Check,
   ChevronDown,
@@ -21,6 +22,8 @@ import {
   Sparkles,
   Square,
   Search,
+  ThumbsDown,
+  ThumbsUp,
   TrendingUp,
   X,
   ZoomIn,
@@ -29,6 +32,9 @@ import {
 import { cn } from '../utils/cn';
 import apiClient from '../api';
 import { agentApi, isAbortError } from '../api/agent';
+import type { AgentFeedbackReasonCode, AgentMessageFeedback } from '../api/agent';
+import AgentMemoryDialog from '../components/agent/AgentMemoryDialog';
+import type { AgentMessageEvidence } from '../utils/agentInsights';
 import { systemConfigApi } from '../api/systemConfig';
 import { Badge, Button, ConfirmDialog, Dialog, EmptyState, InlineAlert, ListItemRow, ScrollArea, Tooltip, useToastSync } from '../components/common';
 import { createParsedApiError, getParsedApiError } from '../api/error';
@@ -595,7 +601,7 @@ type ChatPageProps = {
 
 const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const isDock = variant === 'dock';
-  const { t } = useUiLanguage();
+  const { t, language } = useUiLanguage();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [input, setInput] = useState('');
@@ -616,7 +622,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const [showSkillDesc, setShowSkillDesc] = useState<string | null>(null);
   const [mobileSkillPickerOpen, setMobileSkillPickerOpen] = useState(false);
   const [expandedThinking, setExpandedThinking] = useState<Set<string>>(new Set());
+  const [expandedEvidence, setExpandedEvidence] = useState<Set<string>>(new Set());
   const [expandedImageBlocks, setExpandedImageBlocks] = useState<Set<string>>(new Set());
+  const [memoryDialogOpen, setMemoryDialogOpen] = useState(false);
+  const [feedbackDraftMessageId, setFeedbackDraftMessageId] = useState<string | null>(null);
+  const [feedbackReason, setFeedbackReason] = useState<AgentFeedbackReasonCode | null>(null);
+  const [feedbackComment, setFeedbackComment] = useState('');
+  const [feedbackSubmittingId, setFeedbackSubmittingId] = useState<string | null>(null);
+  const [feedbackErrors, setFeedbackErrors] = useState<Record<string, string>>({});
   // 待确认删除的历史对话（会话 id + 标题，标题用于确认框里点名）。null 表示确认框关着。
   const [pendingDeleteSession, setPendingDeleteSession] = useState<{ id: string; title: string } | null>(null);
   // 删除失败的具体原因（服务端拒绝、网络错误等）；成功即清空。
@@ -2145,6 +2158,337 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     });
   };
 
+  const toggleEvidence = (msgId: string) => {
+    setExpandedEvidence((prev) => {
+      const next = new Set(prev);
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+  };
+
+  const formatEvidenceTime = (value: string): string => {
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return new Intl.DateTimeFormat(language === 'en' ? 'en-US' : 'zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(date);
+  };
+
+  const renderEvidencePanel = (msg: Message) => {
+    if (msg.role !== 'assistant') return null;
+    const evidence: AgentMessageEvidence | undefined = msg.evidence;
+    if (!evidence || (evidence.tools.length === 0 && evidence.dataGaps.length === 0)) return null;
+    const isExpanded = expandedEvidence.has(msg.id);
+    const summaryParts: string[] = [
+      evidence.tools.length > 0
+        ? t('chat.evidenceSummary', { count: evidence.tools.length })
+        : t('chat.evidenceNoTools'),
+    ];
+    if (evidence.dataGaps.length > 0) {
+      summaryParts.push(t('chat.evidenceMissing', { count: evidence.dataGaps.length }));
+    }
+    const generatedAtLabel = formatEvidenceTime(evidence.generatedAt);
+
+    return (
+      <div
+        className="mb-3 mt-2 rounded-xl border border-border/50 bg-surface/25"
+        data-testid={`chat-evidence-panel-${msg.id}`}
+      >
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          onClick={() => toggleEvidence(msg.id)}
+          className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xl px-3 py-2 text-left text-xs text-secondary-text transition-colors hover:bg-hover/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+        >
+          <ChevronDown
+            className={cn('h-3.5 w-3.5 flex-shrink-0 transition-transform', isExpanded ? 'rotate-180' : '')}
+            aria-hidden="true"
+          />
+          <span className="font-medium text-foreground">{t('chat.evidenceTitle')}</span>
+          <span className="text-muted-text">·</span>
+          <span>{summaryParts.join(' · ')}</span>
+          {generatedAtLabel ? (
+            <span className="ml-auto text-[11px] text-muted-text">
+              {t('chat.evidenceGeneratedAt', { time: generatedAtLabel })}
+            </span>
+          ) : null}
+        </button>
+        {isExpanded ? (
+          <div className="space-y-2 border-t border-border/40 px-3 py-2.5">
+            {evidence.tools.length > 0 ? (
+              <ul className="space-y-1.5">
+                {evidence.tools.map((tool, index) => {
+                  const failed = !tool.success;
+                  const statusLabel = failed
+                    ? t(tool.timeout ? 'chat.evidenceToolTimeout' : 'chat.evidenceToolFailed')
+                    : t('chat.evidenceToolSuccess');
+                  const toolTime = formatEvidenceTime(tool.timestamp);
+                  return (
+                    <li
+                      key={`${tool.tool}-${tool.step}-${index}`}
+                      className="flex items-start gap-2 text-xs"
+                      data-testid="chat-evidence-tool"
+                    >
+                      <span
+                        className={cn(
+                          'mt-1.5 h-1.5 w-1.5 flex-shrink-0 rounded-full',
+                          failed ? 'bg-danger' : 'bg-success',
+                        )}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="font-medium text-foreground">{tool.displayName}</span>
+                          {tool.displayName !== tool.tool ? (
+                            <span className="text-[10px] text-muted-text">{tool.tool}</span>
+                          ) : null}
+                          <span className={failed ? 'text-danger' : 'text-success'}>{statusLabel}</span>
+                          {typeof tool.duration === 'number' ? (
+                            <span className="text-[11px] text-muted-text">{tool.duration.toFixed(2)}s</span>
+                          ) : null}
+                          {tool.cached ? (
+                            <span className="text-[11px] text-muted-text">{t('chat.evidenceToolCached')}</span>
+                          ) : null}
+                          {toolTime ? (
+                            <span className="ml-auto text-[10px] text-muted-text">{toolTime}</span>
+                          ) : null}
+                        </div>
+                        {tool.argumentsPreview ? (
+                          <p className="mt-0.5 break-all text-[11px] leading-relaxed text-muted-text">
+                            {t('chat.evidenceArguments')}: {tool.argumentsPreview}
+                          </p>
+                        ) : null}
+                        {tool.error ? (
+                          <p className="mt-0.5 break-words text-[11px] leading-relaxed text-danger">{tool.error}</p>
+                        ) : null}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+            {evidence.dataGaps.length > 0 ? (
+              <div className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-2">
+                <p className="text-xs font-medium text-warning">{t('chat.evidenceDataGaps')}</p>
+                <ul className="mt-1 space-y-1">
+                  {evidence.dataGaps.map((gap, index) => (
+                    <li key={`${gap.type}-${index}`} className="text-[11px] leading-relaxed text-secondary-text">
+                      {gap.displayName || gap.stage ? (
+                        <span className="font-medium text-foreground">
+                          {gap.displayName || gap.stage}：
+                        </span>
+                      ) : null}
+                      {gap.message}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const getNumericMessageId = (msg: Message): number | null => {
+    if (!/^\d+$/.test(msg.id)) return null;
+    const numeric = Number(msg.id);
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+  };
+
+  const applyMessageFeedback = (msg: Message, feedback: AgentMessageFeedback | null) => {
+    const updateFeedback = (chatStore as unknown as {
+      updateMessageFeedback?: (messageId: string, next: AgentMessageFeedback | null) => void;
+    }).updateMessageFeedback;
+    updateFeedback?.(msg.id, feedback);
+  };
+
+  const setFeedbackError = (msgId: string, message: string | null) => {
+    setFeedbackErrors((prev) => {
+      const next = { ...prev };
+      if (message) next[msgId] = message;
+      else delete next[msgId];
+      return next;
+    });
+  };
+
+  const handleFeedbackClick = async (msg: Message, rating: 'up' | 'down') => {
+    const numericId = getNumericMessageId(msg);
+    if (!numericId || feedbackSubmittingId) return;
+    const current = msg.feedback;
+    setFeedbackError(msg.id, null);
+    if (rating === 'down') {
+      if (feedbackDraftMessageId === msg.id) {
+        setFeedbackDraftMessageId(null);
+        return;
+      }
+      setFeedbackDraftMessageId(msg.id);
+      setFeedbackReason(current?.rating === 'down' ? current.reasonCode : null);
+      setFeedbackComment(current?.rating === 'down' ? current.comment ?? '' : '');
+      return;
+    }
+    setFeedbackDraftMessageId(null);
+    if (current?.rating === 'up') {
+      setFeedbackSubmittingId(msg.id);
+      try {
+        await agentApi.deleteMessageFeedback(numericId);
+        applyMessageFeedback(msg, null);
+      } catch {
+        setFeedbackError(msg.id, t('chat.feedbackFailed'));
+      } finally {
+        setFeedbackSubmittingId(null);
+      }
+      return;
+    }
+    setFeedbackSubmittingId(msg.id);
+    try {
+      const saved = await agentApi.submitMessageFeedback(numericId, { rating: 'up' });
+      applyMessageFeedback(msg, saved);
+    } catch {
+      setFeedbackError(msg.id, t('chat.feedbackFailed'));
+    } finally {
+      setFeedbackSubmittingId(null);
+    }
+  };
+
+  const submitDownFeedback = async (msg: Message) => {
+    const numericId = getNumericMessageId(msg);
+    if (!numericId || feedbackSubmittingId) return;
+    setFeedbackSubmittingId(msg.id);
+    setFeedbackError(msg.id, null);
+    try {
+      const saved = await agentApi.submitMessageFeedback(numericId, {
+        rating: 'down',
+        reasonCode: feedbackReason,
+        comment: feedbackComment.trim() || null,
+      });
+      applyMessageFeedback(msg, saved);
+      setFeedbackDraftMessageId(null);
+      setFeedbackReason(null);
+      setFeedbackComment('');
+    } catch {
+      setFeedbackError(msg.id, t('chat.feedbackFailed'));
+    } finally {
+      setFeedbackSubmittingId(null);
+    }
+  };
+
+  const FEEDBACK_REASON_CODES: AgentFeedbackReasonCode[] = [
+    'wrong_data',
+    'outdated_data',
+    'missing_data',
+    'wrong_analysis',
+    'misunderstood',
+    'tool_error',
+    'too_slow',
+    'other',
+  ];
+
+  const renderFeedbackBar = (msg: Message) => {
+    if (msg.role !== 'assistant') return null;
+    const numericId = getNumericMessageId(msg);
+    if (!numericId) return null;
+    const feedback = msg.feedback;
+    const submitting = feedbackSubmittingId === msg.id;
+    const draftOpen = feedbackDraftMessageId === msg.id;
+    const activeClass = 'border-primary/40 bg-primary/15 text-primary';
+    const idleClass = 'border-border/60 text-secondary-text hover:bg-hover hover:text-foreground';
+
+    return (
+      <div className="mb-2 mt-2" data-testid={`chat-feedback-${msg.id}`}>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            aria-label={t('chat.feedbackUp')}
+            aria-pressed={feedback?.rating === 'up'}
+            disabled={submitting}
+            onClick={() => void handleFeedbackClick(msg, 'up')}
+            className={cn(
+              'inline-flex h-7 w-8 items-center justify-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:opacity-50',
+              feedback?.rating === 'up' ? activeClass : idleClass,
+            )}
+          >
+            <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            aria-label={t('chat.feedbackDown')}
+            aria-pressed={feedback?.rating === 'down'}
+            disabled={submitting}
+            onClick={() => void handleFeedbackClick(msg, 'down')}
+            className={cn(
+              'inline-flex h-7 w-8 items-center justify-center rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:opacity-50',
+              feedback?.rating === 'down' ? activeClass : idleClass,
+            )}
+          >
+            <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          {feedback && !draftOpen ? (
+            <span className="text-[11px] text-muted-text">{t('chat.feedbackThankYou')}</span>
+          ) : null}
+          {feedbackErrors[msg.id] ? (
+            <span role="alert" className="text-[11px] text-danger">{feedbackErrors[msg.id]}</span>
+          ) : null}
+        </div>
+        {draftOpen ? (
+          <div
+            className="mt-2 max-w-xl space-y-2 rounded-xl border border-border/60 bg-card/60 p-3"
+            data-testid="chat-feedback-reasons"
+          >
+            <p className="text-xs font-medium text-foreground">{t('chat.feedbackReasonTitle')}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {FEEDBACK_REASON_CODES.map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  aria-pressed={feedbackReason === code}
+                  onClick={() => setFeedbackReason((prev) => (prev === code ? null : code))}
+                  className={cn(
+                    'rounded-full border px-2.5 py-1 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50',
+                    feedbackReason === code ? activeClass : idleClass,
+                  )}
+                >
+                  {t(`chat.feedbackReason.${code}` as UiTextKey)}
+                </button>
+              ))}
+            </div>
+            <textarea
+              value={feedbackComment}
+              onChange={(event) => setFeedbackComment(event.target.value.slice(0, 500))}
+              placeholder={t('chat.feedbackCommentPlaceholder')}
+              aria-label={t('chat.feedbackCommentPlaceholder')}
+              rows={2}
+              className="w-full rounded-lg border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs text-foreground"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setFeedbackDraftMessageId(null)}
+                className="rounded-lg border border-border/60 px-2.5 py-1 text-[11px] text-secondary-text transition-colors hover:bg-hover hover:text-foreground"
+              >
+                {t('chat.feedbackCancel')}
+              </button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={submitting}
+                onClick={() => void submitDownFeedback(msg)}
+              >
+                {t('chat.feedbackSubmit')}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   // 还原后的带图轮次，内容就是注入块。默认折叠成一行，否则用户会看到一整段
   // `【图片内容】…【用户问题】…`，像是自己敲的。展开才给看原文。
   const renderUserMessageContent = (msg: Message) => {
@@ -3304,6 +3648,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                           <MarkdownBody content={msg.content} />
                         </div>
                       </div>
+                      {renderEvidencePanel(msg)}
                       {failedReply && (
                         <div className="mb-2 mt-1 flex items-center gap-2">
                           <button
@@ -3342,6 +3687,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                       {(msg.actionTasks ?? []).map((task, index) =>
                         renderActionTaskCard(msg, task, index),
                       )}
+                      {renderFeedbackBar(msg)}
                       </>
                     ) : (
                       <>
@@ -3504,6 +3850,15 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                         : t('chat.compressionDisabled')}
                   </span>
                 </label>
+                <button
+                  type="button"
+                  onClick={() => setMemoryDialogOpen(true)}
+                  data-testid="chat-memory-button"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-xs text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                >
+                  <Brain className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="font-medium">{t('chat.memoryButton')}</span>
+                </button>
               {skills.length > 0 && (
                 <div ref={skillPickerContainerRef} className="relative min-w-0 flex-1 sm:max-w-sm">
                   {/* 13 个策略勾选项全展开时会铺成 2–3 行，所有宽度统一收进这个「策略 ▾」
@@ -4129,6 +4484,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         </div>
       </form>
     </Dialog>
+    <AgentMemoryDialog isOpen={memoryDialogOpen} onClose={() => setMemoryDialogOpen(false)} />
     </>
   );
 };

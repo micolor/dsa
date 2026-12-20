@@ -88,6 +88,8 @@ export interface ChatMessageMetadata {
   action_executions?: unknown[];
   /** 原始 SSE action_task 事件（kind/summary/task_id/status_endpoint/poll_interval_ms）。 */
   action_tasks?: unknown[];
+  /** 回答依据（工具调用来源、时间戳、数据缺失提示）；由 store 校验映射。 */
+  evidence?: unknown;
   /** Deep Research 持久化消息标记。 */
   research?: boolean;
   /** Deep Research 子问题来源。 */
@@ -99,12 +101,48 @@ export interface ChatSessionStockContext {
   stock_name?: string;
 }
 
+export type AgentFeedbackReasonCode =
+  | 'wrong_data'
+  | 'outdated_data'
+  | 'missing_data'
+  | 'wrong_analysis'
+  | 'misunderstood'
+  | 'tool_error'
+  | 'too_slow'
+  | 'other';
+
+export interface AgentMessageFeedback {
+  messageId: number;
+  sessionId: string;
+  rating: 'up' | 'down';
+  reasonCode: AgentFeedbackReasonCode | null;
+  comment: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface AgentMemory {
+  id: number;
+  category: 'preference' | 'context';
+  content: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface AgentMessageFeedbackInput {
+  rating: 'up' | 'down';
+  reasonCode?: AgentFeedbackReasonCode | null;
+  comment?: string | null;
+}
+
 export interface ChatSessionMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   created_at: string | null;
   metadata?: ChatMessageMetadata | null;
+  /** 助手回复的用户反馈（raw snake_case，由 store 映射）。 */
+  feedback?: unknown;
 }
 
 export interface ChatSessionDetail {
@@ -421,5 +459,54 @@ export const agentApi = {
       `/api/v1/agent/chat/stream/${encodeURIComponent(requestId)}/cancel`,
     );
     return response.data;
+  },
+  async getMemories(): Promise<AgentMemory[]> {
+    const response = await apiClient.get<Record<string, unknown>>('/api/v1/agent/memories');
+    return toCamelCase<{ items: AgentMemory[] }>(response.data).items ?? [];
+  },
+  async createMemory(payload: { category: AgentMemory['category']; content: string }): Promise<AgentMemory> {
+    const response = await apiClient.post<Record<string, unknown>>('/api/v1/agent/memories', payload);
+    return toCamelCase<{ memory: AgentMemory }>(response.data).memory;
+  },
+  async updateMemory(
+    memoryId: number,
+    payload: { category?: AgentMemory['category']; content?: string },
+  ): Promise<AgentMemory> {
+    const response = await apiClient.patch<Record<string, unknown>>(
+      `/api/v1/agent/memories/${memoryId}`,
+      payload,
+    );
+    return toCamelCase<{ memory: AgentMemory }>(response.data).memory;
+  },
+  async deleteMemory(memoryId: number): Promise<number> {
+    const response = await apiClient.delete<Record<string, unknown>>(
+      `/api/v1/agent/memories/${memoryId}`,
+    );
+    return Number(response.data.deleted ?? 0);
+  },
+  async clearMemories(category?: AgentMemory['category']): Promise<number> {
+    const response = await apiClient.delete<Record<string, unknown>>('/api/v1/agent/memories', {
+      params: category ? { category } : undefined,
+    });
+    return Number(response.data.deleted ?? 0);
+  },
+  async submitMessageFeedback(
+    messageId: number | string,
+    payload: AgentMessageFeedbackInput,
+  ): Promise<AgentMessageFeedback> {
+    const response = await apiClient.put<Record<string, unknown>>(
+      `/api/v1/agent/messages/${encodeURIComponent(String(messageId))}/feedback`,
+      {
+        rating: payload.rating,
+        ...(payload.reasonCode ? { reason_code: payload.reasonCode } : {}),
+        ...(payload.comment ? { comment: payload.comment } : {}),
+      },
+    );
+    return toCamelCase<{ feedback: AgentMessageFeedback }>(response.data).feedback;
+  },
+  async deleteMessageFeedback(messageId: number | string): Promise<void> {
+    await apiClient.delete(
+      `/api/v1/agent/messages/${encodeURIComponent(String(messageId))}/feedback`,
+    );
   },
 };

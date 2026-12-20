@@ -494,7 +494,10 @@ def classify_chat_intent(
     context_code = str((context or {}).get("stock_code") or "").strip()
 
     # A market-wide question ("今天大盘怎么样") is not a stock job.
-    if not references and not context_code and _contains_any(text, _MARKET_KEYWORDS):
+    if not references and not context_code and (
+        _contains_any(text, _MARKET_KEYWORDS)
+        or _contains_any(text, ("资讯", "新闻"))
+    ):
         return "site"
 
     if not references and not context_code:

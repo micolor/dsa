@@ -432,11 +432,11 @@ def test_interval_task_runs_due_once_and_advances_without_backfill(tmp_path):
     service, db = _service(tmp_path)
     task = service.create_task(
         {
-            "name": "每小时提醒",
-            "task_type": "agent_task",
+            "name": "每小时复盘",
+            "task_type": "market_review",
             "schedule_mode": "interval",
             "interval_minutes": 30,
-            "payload": {"template": "reminder_digest"},
+            "payload": {"region": "cn"},
             "trading_day_only": False,
         }
     )
@@ -641,5 +641,112 @@ def test_agent_task_validation(tmp_path):
                 "schedule_mode": "interval",
                 "interval_minutes": 60,
                 "payload": {"template": "custom", "prompt": "hi"},
+            }
+        )
+
+
+def test_agent_task_runs_in_background_with_budget_and_run_summary(tmp_path, monkeypatch):
+    import time
+
+    service, db = _service(tmp_path)
+    task = service.create_task(
+        {
+            "name": "后台提醒汇总",
+            "task_type": "agent_task",
+            "schedule_mode": "interval",
+            "interval_minutes": 60,
+            "payload": {
+                "template": "reminder_digest",
+                "timeout_seconds": 45,
+                "max_steps": 3,
+                "inbox": False,
+                "notify": False,
+            },
+            "trading_day_only": False,
+        }
+    )
+    calls = []
+
+    class FakeExecutor:
+        def __init__(self):
+            self.timeout_seconds = 0
+            self.max_steps = 0
+
+        def chat(self, *, message, session_id, tool_allowlist=None):
+            calls.append((message, session_id, self.timeout_seconds, self.max_steps))
+            return SimpleNamespace(
+                success=True,
+                content="后台执行完成",
+                model="fake-model",
+                total_steps=2,
+                total_tokens=120,
+                tool_calls_log=[{"tool": "get_portfolio_snapshot"}, {"tool": "get_daily_history"}],
+            )
+
+    class FakeRegistry:
+        def list_tools(self):
+            return [
+                SimpleNamespace(name="get_portfolio_snapshot", policy=SimpleNamespace(read_only=True)),
+                SimpleNamespace(name="get_daily_history", policy=SimpleNamespace(read_only=True)),
+            ]
+
+    monkeypatch.setattr(
+        "src.agent.factory.build_general_chat_executor",
+        lambda config: FakeExecutor(),
+    )
+    monkeypatch.setattr(
+        "src.agent.factory.get_tool_registry",
+        lambda: FakeRegistry(),
+    )
+
+    started = service.execute(task, trigger_source="manual")
+
+    assert started["status"] == "submitted"
+    assert started["task_queue_id"]
+    deadline = time.time() + 5
+    runs = []
+    while time.time() < deadline:
+        runs = db.list_scheduled_task_runs(task_id=task["id"], limit=10)
+        if runs and runs[0]["status"] != "running":
+            break
+        time.sleep(0.05)
+
+    assert runs
+    assert runs[0]["status"] == "success"
+    assert runs[0]["message"] == "后台执行完成"
+    assert runs[0]["task_queue_id"] == started["task_queue_id"]
+    summary = runs[0]["summary"]
+    assert summary["budget"] == {"timeout_seconds": 45, "max_steps": 3}
+    assert summary["tool_calls"] == 2
+    assert summary["total_tokens"] == 120
+    assert summary["model"] == "fake-model"
+    assert summary["duration_ms"] >= 0
+    assert calls and calls[0][2:] == (45, 3)
+    refreshed = db.get_scheduled_task(task["id"])
+    assert refreshed["last_status"] == "success"
+    assert refreshed["last_message"] == "后台执行完成"
+
+
+def test_agent_budget_validation(tmp_path):
+    service, _ = _service(tmp_path)
+
+    with pytest.raises(ScheduledTaskValidationError):
+        service.create_task(
+            {
+                "name": "bad budget",
+                "task_type": "agent_task",
+                "time_of_day": "09:00",
+                "weekdays": [0],
+                "payload": {"template": "reminder_digest", "timeout_seconds": 5},
+            }
+        )
+    with pytest.raises(ScheduledTaskValidationError):
+        service.create_task(
+            {
+                "name": "bad steps",
+                "task_type": "agent_prompt",
+                "time_of_day": "09:00",
+                "weekdays": [0],
+                "payload": {"prompt": "总结一下当前持仓", "max_steps": 99},
             }
         )

@@ -1,0 +1,103 @@
+[
+  {
+    "id": "quote_price",
+    "question": "贵州茅台现在多少钱",
+    "intent": "quote",
+    "route": "single",
+    "exact_tools": ["get_realtime_quote", "get_stock_info"]
+  },
+  {
+    "id": "technical_trend",
+    "question": "600519 的 MACD 和均线走势",
+    "intent": "technical",
+    "route": "single",
+    "must_have_tools": ["get_daily_history", "analyze_trend", "calculate_ma"],
+    "must_not_have_tools": ["search_stock_news", "get_history_view"]
+  },
+  {
+    "id": "full_analysis",
+    "question": "分析一下贵州茅台",
+    "intent": "full",
+    "route": "multi",
+    "must_have_tools": ["get_realtime_quote", "analyze_trend", "search_comprehensive_intel"]
+  },
+  {
+    "id": "compare_two_stocks",
+    "question": "比较贵州茅台和五粮液",
+    "intent": "compare",
+    "route": "single",
+    "must_have_tools": ["analyze_trend", "search_stock_news", "get_stock_backtest_summary"],
+    "must_not_have_tools": ["get_history_view"]
+  },
+  {
+    "id": "portfolio_overview",
+    "question": "我的持仓现在怎么样",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["get_portfolio_snapshot", "get_paper_view"]
+  },
+  {
+    "id": "watchlist_list",
+    "question": "现在自选里有哪些股票？",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["manage_watchlist", "get_portfolio_snapshot"]
+  },
+  {
+    "id": "market_overview",
+    "question": "今天大盘怎么样？",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["get_market_indices", "get_sector_rankings"]
+  },
+  {
+    "id": "latest_news",
+    "question": "最近有哪些资讯？",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["get_intelligence_view", "fetch_intelligence"]
+  },
+  {
+    "id": "watchlist_add_action",
+    "question": "把 600519 加入自选",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["manage_watchlist"]
+  },
+  {
+    "id": "schedule_agent_task",
+    "question": "创建一个每周一分析自选股的定时任务",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["create_scheduled_task", "get_scheduled_tasks_view"]
+  },
+  {
+    "id": "paper_account",
+    "question": "模拟盘最近怎么样",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["get_paper_view", "get_portfolio_snapshot"]
+  },
+  {
+    "id": "mixed_portfolio_stock",
+    "question": "帮我看看我的持仓里的中芯国际怎么样",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["get_portfolio_snapshot", "get_realtime_quote", "analyze_trend"]
+  },
+  {
+    "id": "follow_up_stock_context",
+    "question": "那现在呢？",
+    "context": {"stock_code": "600519", "stock_name": "贵州茅台"},
+    "intent": "full",
+    "route": "multi",
+    "must_have_tools": ["get_realtime_quote", "analyze_trend"]
+  },
+  {
+    "id": "smalltalk_hello",
+    "question": "你好",
+    "intent": "general",
+    "route": "single",
+    "exact_tools": []
+  }
+]

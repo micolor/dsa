@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { agentApi, isAbortError } from '../api/agent';
 import type {
+  AgentMessageFeedback,
   ChatSessionDetail,
   ChatSessionItem,
   ChatSessionMessage,
@@ -25,6 +26,11 @@ import {
   type ActionExecuted,
   type ActionTask,
 } from '../types/agentAction';
+import {
+  parseAgentMessageFeedback,
+  parseMessageEvidence,
+  type AgentMessageEvidence,
+} from '../utils/agentInsights';
 
 const STORAGE_KEY_SESSION = 'dsa_chat_session_id';
 const STORAGE_KEY_SEEN_SESSIONS = 'dsa_chat_seen_sessions';
@@ -118,6 +124,10 @@ export interface Message {
   /** Deep Research 持久化回合标记与子问题来源。 */
   research?: boolean;
   researchSources?: string[];
+  /** 回答依据：工具来源、时间戳与数据缺失提示。 */
+  evidence?: AgentMessageEvidence;
+  /** 用户对助手回复的赞/踩与失败归因。 */
+  feedback?: AgentMessageFeedback | null;
 }
 
 export type SessionStockContext = ChatSessionStockContext;
@@ -239,6 +249,12 @@ export function mapChatSessionMessageToMessage(message: ChatSessionMessage): Mes
   const researchSources = asStringArray(metadata.research_sources);
   if (researchSources !== undefined) mapped.researchSources = researchSources;
 
+  const evidence = parseMessageEvidence(metadata.evidence);
+  if (evidence !== undefined) mapped.evidence = evidence;
+
+  const feedback = parseAgentMessageFeedback(message.feedback, message.id);
+  if (feedback !== undefined) mapped.feedback = feedback;
+
   return mapped;
 }
 
@@ -289,6 +305,7 @@ type StreamDoneEvent = StreamFailureEvent & {
   provider?: string;
   total_steps?: number;
   total_tokens?: number;
+  evidence?: unknown;
 };
 
 function streamFailureFallback(event: StreamFailureEvent, defaultMessage: string): string {
@@ -409,6 +426,7 @@ interface AgentChatActions {
   setCurrentRoute: (path: string) => void;
   clearCompletionBadge: () => void;
   markSessionSeen: (sessionId: string) => void;
+  updateMessageFeedback: (messageId: string, feedback: AgentMessageFeedback | null) => void;
   loadSessions: (query?: string) => Promise<void>;
   setSessionsQuery: (query: string) => Promise<void>;
   setSessionStockContext: (sessionId: string, context: SessionStockContext | null) => void;
@@ -625,6 +643,25 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
   setCurrentRoute: (path) => set({ currentRoute: path }),
 
   clearCompletionBadge: () => set({ completionBadge: false }),
+
+  updateMessageFeedback: (messageId, feedback) => {
+    if (!messageId) return;
+    set((state) => {
+      const updateMessages = (messages: Message[]) => messages.map((message) => (
+        message.id === messageId ? { ...message, feedback } : message
+      ));
+      const sessionStreams = Object.fromEntries(
+        Object.entries(state.sessionStreams).map(([sessionId, stream]) => [
+          sessionId,
+          { ...stream, messages: updateMessages(stream.messages) },
+        ]),
+      );
+      return {
+        messages: updateMessages(state.messages),
+        sessionStreams,
+      };
+    });
+  },
 
   markSessionSeen: (sessionId) => {
     if (!sessionId) return;
@@ -957,6 +994,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       let finalProvider: string | undefined;
       let finalTotalSteps: number | undefined;
       let finalTotalTokens: number | undefined;
+      let finalEvidence: AgentMessageEvidence | undefined;
       let acceptedUserId: string | undefined;
       let receivedDoneEvent = false;
       let acceptedEvent: StreamAcceptedEvent | null = null;
@@ -1153,6 +1191,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           finalProvider = asNonEmptyString(doneEvent.provider);
           finalTotalSteps = asFiniteNumber(doneEvent.total_steps);
           finalTotalTokens = asFiniteNumber(doneEvent.total_tokens);
+          finalEvidence = parseMessageEvidence(doneEvent.evidence);
           finalContent = doneEvent.content ?? '';
           return;
         }
@@ -1286,6 +1325,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
                 thinkingSteps: [...currentProgressSteps],
                 backend: finalBackend,
                 ...runtimeFields,
+                ...(finalEvidence ? { evidence: finalEvidence } : {}),
                 actionProposals: pendingActionProposals.length > 0 ? pendingActionProposals : undefined,
                 actionExecutions: pendingExecutions.length > 0 ? pendingExecutions : undefined,
                 actionTasks: pendingTasks.length > 0 ? pendingTasks : undefined,
@@ -1319,6 +1359,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
                   thinkingSteps: [...currentProgressSteps],
                   backend: finalBackend,
                   ...runtimeFields,
+                  ...(finalEvidence ? { evidence: finalEvidence } : {}),
                   actionProposals: pendingActionProposals.length > 0 ? pendingActionProposals : undefined,
                   actionExecutions: pendingExecutions.length > 0 ? pendingExecutions : undefined,
                   actionTasks: pendingTasks.length > 0 ? pendingTasks : undefined,

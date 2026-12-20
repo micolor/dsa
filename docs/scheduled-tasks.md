@@ -8,14 +8,14 @@
 
 | 类型 | 说明 | 主要参数 |
 | --- | --- | --- |
-| `agent_task` | Agent 周期任务：由通用单 Agent 读取真实数据后总结、归纳并写入提醒 | `template`（`reminder_digest` / `paper_review` / `custom`）、`prompt`、`autonomy`（`advisory` / `auto_paper`）、`lookback_days`、`notify`、`inbox` |
+| `agent_task` | Agent 周期任务：由通用单 Agent 读取真实数据后总结、归纳并写入提醒 | `template`（`reminder_digest` / `paper_review` / `custom`）、`prompt`、`autonomy`（`advisory` / `auto_paper`）、`lookback_days`、`timeout_seconds`、`max_steps`、`notify`、`inbox` |
 | `stock_analysis` | 个股 / 自选 / 场外基金分析 | `stocks`（留空使用当前自选；场外基金写 `fund:005827`）、`report_type`、`force_refresh`、`mode`（standard/quick）、`notify` |
 | `market_review` | 大盘复盘 | `region`（cn/hk/us）、`notify` |
 | `screening` | 选股 | `strategy`、`market`、`max_results` |
 | `data_refresh` | 数据刷新：选股 + 热点缓存 | `strategy`、`market`、`max_results` |
 | `paper_auto_trade` | 模拟盘自动消费有效信号（确定性执行） | `lookback_days`（1-365，默认 7） |
 | `backtest` | 回测评估 | `code`（留空全量）、`force`、`limit` |
-| `agent_prompt` | 自定义助手指令（兼容保留） | `prompt`（5-2000 字）、`notify` |
+| `agent_prompt` | 自定义助手指令（兼容保留） | `prompt`（5-2000 字）、`timeout_seconds`、`max_steps`、`notify` |
 
 ### Agent 周期任务
 
@@ -29,7 +29,7 @@
 
 安全上，`reminder_digest` / `custom` / `paper_review` 的 `advisory` 模式在执行器中只开放 `policy.read_only=true` 的工具；只有 `paper_review` 且 `autonomy=auto_paper` 额外开放 `run_paper_auto_trade`，不依赖模型是否遵守提示词。
 
-执行结果写入定时任务运行记录；`inbox=true` 时写入主动提醒收件箱（消息类型 `scheduled`，中文标签「定时任务」），`notify=true` 时复用现有主动推送的静默时段、严重级别和失败降级逻辑。
+`agent_task` 与 `agent_prompt` 会提交到共享后台任务队列执行，不阻塞调度线程。payload 支持预算字段：`timeout_seconds`（10–1800 秒，默认 180）限制整轮 Agent 执行时间，`max_steps`（1–30，默认 10）限制工具调用轮次。执行结果写入定时任务运行记录；`inbox=true` 时写入主动提醒收件箱（消息类型 `scheduled`，中文标签「定时任务」），`notify=true` 时复用现有主动推送的静默时段、严重级别和失败降级逻辑。
 
 ## 调度语义
 
@@ -39,7 +39,7 @@
 - `trading_day_only=true` 时，非交易日到期会跳过并记录「已跳过」。
 - 调度器每 60 秒检查一次到期任务；同一任务同一时间槽通过 `slot_key` 唯一键只执行一次（fixed 精确到分钟，interval 精确到秒）。
 - 服务重启不会补跑历史时间槽；手动「立即执行」不影响原有 `next_run_at` 周期。
-- 任务提交到现有后台任务队列执行（`stock_analysis` / `market_review` / `screening` / `data_refresh` / `backtest`）；`paper_auto_trade`、`agent_prompt`、`agent_task` 在调度线程内同步执行。
+- 任务提交到现有后台任务队列执行（`stock_analysis` / `market_review` / `screening` / `data_refresh` / `backtest` / `agent_prompt` / `agent_task`）；`paper_auto_trade` 仍在调度线程内同步执行。
 - `data_refresh` 与 `screening` 都会在选股完成后触发模拟盘自动买入（如果 `PAPER_SCREENING_AUTO_BUY_ENABLED=true` 且已有 active 模拟账户）。
 - 默认只在 `main.py --serve` / `--schedule` 启动调度器时执行；`--serve-only` 只提供页面与手动「立即执行」。
 
@@ -56,7 +56,8 @@
 
 - 任务列表展示名称、类型徽章、循环周期、下次执行、上次执行、最近状态和结果摘要；按任务状态与启用状态操作。
 - 支持启用/停用、编辑、删除和立即执行；空态可直接新建任务。
-- 新建/编辑表单先选择调度方式（按周期循环 / 固定时间），再按任务类型展示对应字段；`agent_task` 可选择模板、执行权限、回看天数、附加指令、是否写入收件箱与是否推送通知。
+- 新建/编辑表单先选择调度方式（按周期循环 / 固定时间），再按任务类型展示对应字段；`agent_task` 可选择模板、执行权限、回看天数、附加指令、预算（超时上限 / 最大步数）、是否写入收件箱与是否推送通知。
+- 每张任务卡提供「运行历史」弹窗：展示每次运行的状态、触发来源、开始/结束时间、耗时、结果正文、预算、工具调用数、Tokens 与队列任务 ID；运行中的记录每 2.5 秒自动刷新。
 
 ## 助手能力
 
@@ -113,6 +114,8 @@ GET    /api/v1/scheduled-tasks/calendar?start=YYYY-MM-DD&end=YYYY-MM-DD  # 兼�
 ```
 
 任务对象新增/返回 `schedule_mode`、`interval_minutes`、`next_run_at` 字段；创建/更新请求支持对应字段。
+
+运行记录 `GET /api/v1/scheduled-tasks/{id}/runs` 的每条记录在原有字段外追加 `task_queue_id` 与 `summary`（包含 `budget.timeout_seconds` / `budget.max_steps`、`duration_ms`、`tool_calls`、`tools`、`model`、`total_tokens` 等）。
 
 ## 限制与安全边界
 

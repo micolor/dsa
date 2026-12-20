@@ -36,7 +36,7 @@ New clients may additionally read:
 - `meta`
 
 Unknown event types should be ignored or displayed with a generic fallback.
-`done` and `error` keep their existing completion semantics.
+`done` and `error` keep their existing completion semantics. `done.evidence` is additive and nullable: when present it contains `generated_at`, `tools` (tool name, display name, redacted arguments preview, success/duration/cached/timeout/error, timestamp) and `data_gaps` (failed or timed-out tools plus pipeline timeout / budget-skip / failed-stage notices). Historical assistant messages persist the same object under `metadata.evidence` and render it in the Web answer-evidence panel.
 
 ## Event Types
 
@@ -51,7 +51,7 @@ Unknown event types should be ignored or displayed with a generic fallback.
 | `action_proposal` | single-agent loop (proposal tools) | The agent proposed a write action that requires explicit user confirmation. Nothing is persisted; the web client applies it via the existing REST endpoint after the user confirms. | `kind`, `summary`, `proposal` |
 | `pipeline_timeout` | multi-agent orchestrator | The orchestrator stopped because the stage or pipeline budget expired. | `stage`, `elapsed`, `timeout` |
 | `pipeline_budget_skipped` | multi-agent orchestrator | The orchestrator stopped before starting the next stage because the remaining budget was too low for useful work. | `stage`, `elapsed`, `timeout`, `remaining`, `minimum`, `reason`, `message` |
-| `done` | SSE endpoint | The request completed. | `success`, `content`, `error`, `total_steps`, `session_id` |
+| `done` | SSE endpoint | The request completed. | `success`, `content`, `error`, `total_steps`, `session_id`; optional `evidence` (tool calls, timestamps, data gaps) |
 | `error` | SSE endpoint | The request failed before normal completion. | `message` |
 
 `action_proposal` carries one of four `kind` values — `alert` / `portfolio_trade` / `watchlist_add` /

@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useState } from 'react';
-import { Clock, Pencil, Play, Plus, Trash2 } from 'lucide-react';
+import { Clock, History, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { scheduledTasksApi } from '../api/scheduledTasks';
 import {
@@ -17,6 +17,7 @@ import { SCHEDULED_TASKS_TEXT } from '../locales/featureText';
 import type {
   ScheduledTask,
   ScheduledTaskInput,
+  ScheduledTaskRun,
   ScheduledTaskScheduleMode,
   ScheduledTaskType,
 } from '../types/scheduledTasks';
@@ -74,6 +75,8 @@ type FormState = {
   prompt: string;
   template: AgentTemplate;
   autonomy: AgentAutonomy;
+  timeoutSeconds: string;
+  maxSteps: string;
 };
 
 const DEFAULT_FORM: FormState = {
@@ -103,6 +106,8 @@ const DEFAULT_FORM: FormState = {
   prompt: '',
   template: 'reminder_digest',
   autonomy: 'advisory',
+  timeoutSeconds: '180',
+  maxSteps: '10',
 };
 
 function cycleForTask(task: ScheduledTask): Pick<FormState, 'cycleValue' | 'cycleUnit'> {
@@ -151,6 +156,8 @@ function buildForm(task?: ScheduledTask): FormState {
     prompt: String(payload.prompt ?? ''),
     template,
     autonomy: payload.autonomy === 'auto_paper' ? 'auto_paper' : 'advisory',
+    timeoutSeconds: String(payload.timeout_seconds ?? 180),
+    maxSteps: String(payload.max_steps ?? 10),
   };
 }
 
@@ -163,6 +170,8 @@ function buildPayload(form: FormState): Record<string, unknown> {
       lookback_days: Number(form.lookbackDays) || 7,
       notify: form.notify,
       inbox: form.inbox,
+      timeout_seconds: Number(form.timeoutSeconds) || 180,
+      max_steps: Number(form.maxSteps) || 10,
     };
   }
   if (form.taskType === 'stock_analysis') {
@@ -194,7 +203,12 @@ function buildPayload(form: FormState): Record<string, unknown> {
       limit: Number(form.limit) || 200,
     };
   }
-  return { prompt: form.prompt.trim(), notify: form.notify };
+  return {
+    prompt: form.prompt.trim(),
+    notify: form.notify,
+    timeout_seconds: Number(form.timeoutSeconds) || 180,
+    max_steps: Number(form.maxSteps) || 10,
+  };
 }
 
 function formatDateTime(value: string | null, language: 'zh' | 'en'): string {
@@ -222,6 +236,11 @@ const ScheduledTasksPage: React.FC = () => {
   const [deleting, setDeleting] = useState<ScheduledTask | null>(null);
   const [busyTask, setBusyTask] = useState<number | null>(null);
   const [notice, setNotice] = useState('');
+  const [historyTask, setHistoryTask] = useState<ScheduledTask | null>(null);
+  const [historyRuns, setHistoryRuns] = useState<ScheduledTaskRun[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyRefreshing, setHistoryRefreshing] = useState(false);
+  const [historyError, setHistoryError] = useState<ParsedApiError | null>(null);
 
   useEffect(() => {
     document.title = text.documentTitle;
@@ -384,6 +403,38 @@ const ScheduledTasksPage: React.FC = () => {
     }
   };
 
+  const loadRunHistory = useCallback(async (task: ScheduledTask, background = false) => {
+    if (background) setHistoryRefreshing(true);
+    else setHistoryLoading(true);
+    try {
+      const runs = await scheduledTasksApi.runs(task.id, 50);
+      setHistoryRuns(runs);
+      setHistoryError(null);
+    } catch (historyLoadError) {
+      setHistoryError(getParsedApiError(historyLoadError));
+    } finally {
+      setHistoryLoading(false);
+      setHistoryRefreshing(false);
+    }
+  }, []);
+
+  const openRunHistory = (task: ScheduledTask) => {
+    setHistoryTask(task);
+    setHistoryRuns([]);
+    setHistoryError(null);
+    void loadRunHistory(task);
+  };
+
+  useEffect(() => {
+    if (!historyTask) return undefined;
+    const hasRunning = historyRuns.some((run) => run.status === 'running');
+    if (!hasRunning) return undefined;
+    const timer = window.setInterval(() => {
+      void loadRunHistory(historyTask, true);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [historyTask, historyRuns, loadRunHistory]);
+
   const confirmDelete = async () => {
     if (!deleting) return;
     setBusyTask(deleting.id);
@@ -506,6 +557,15 @@ const ScheduledTasksPage: React.FC = () => {
                     >
                       <Play className="h-3.5 w-3.5" aria-hidden="true" />
                       {text.runNow}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => openRunHistory(task)}
+                    >
+                      <History className="h-3.5 w-3.5" aria-hidden="true" />
+                      {text.history}
                     </Button>
                     <Button
                       type="button"
@@ -705,6 +765,31 @@ const ScheduledTasksPage: React.FC = () => {
                   {form.template === 'custom' ? text.agentPromptHint : text.templateHint}
                 </span>
               </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.timeoutSeconds}</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={1800}
+                    value={form.timeoutSeconds}
+                    onChange={(event) => updateForm('timeoutSeconds', event.target.value)}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                </label>
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.maxSteps}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={form.maxSteps}
+                    onChange={(event) => updateForm('maxSteps', event.target.value)}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                </label>
+                <p className="text-[11px] leading-relaxed text-muted-text sm:col-span-2">{text.budgetHint}</p>
+              </div>
               <div className="flex flex-wrap gap-4">
                 <label className="flex items-center gap-2 text-sm text-foreground">
                   <input
@@ -902,6 +987,31 @@ const ScheduledTasksPage: React.FC = () => {
                   className="w-full rounded-lg border border-border/60 bg-background/50 px-3 py-2 text-sm text-foreground"
                 />
               </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.timeoutSeconds}</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={1800}
+                    value={form.timeoutSeconds}
+                    onChange={(event) => updateForm('timeoutSeconds', event.target.value)}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                </label>
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.maxSteps}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={form.maxSteps}
+                    onChange={(event) => updateForm('maxSteps', event.target.value)}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                </label>
+                <p className="text-[11px] leading-relaxed text-muted-text sm:col-span-2">{text.budgetHint}</p>
+              </div>
               <label className="flex items-center gap-2 text-sm text-foreground">
                 <input type="checkbox" checked={form.notify} onChange={(event) => updateForm('notify', event.target.checked)} />
                 {text.notify}
@@ -915,6 +1025,108 @@ const ScheduledTasksPage: React.FC = () => {
               {editing ? text.save : text.create}
             </Button>
           </div>
+        </div>
+      </Dialog>
+
+      <Dialog
+        isOpen={Boolean(historyTask)}
+        onClose={() => setHistoryTask(null)}
+        title={historyTask ? text.historyTitle.replace('{name}', historyTask.name) : text.history}
+        ariaLabel={text.history}
+        widthClassName="sm:max-w-3xl"
+      >
+        <div className="space-y-3">
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={historyLoading || historyRefreshing || !historyTask}
+              onClick={() => historyTask && void loadRunHistory(historyTask)}
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', historyRefreshing && 'animate-spin')} aria-hidden="true" />
+              {text.historyRefresh}
+            </Button>
+          </div>
+          {historyError ? <ApiErrorAlert error={historyError} onDismiss={() => setHistoryError(null)} /> : null}
+          {historyLoading && historyRuns.length === 0 ? (
+            <p className="py-6 text-center text-sm text-secondary-text">{text.historyLoading}</p>
+          ) : historyRuns.length === 0 ? (
+            <p className="py-6 text-center text-sm text-muted-text">{text.historyEmpty}</p>
+          ) : (
+            <ul className="space-y-2">
+              {historyRuns.map((run) => {
+                const started = run.createdAt ? new Date(run.createdAt).getTime() : NaN;
+                const finished = run.finishedAt ? new Date(run.finishedAt).getTime() : NaN;
+                const elapsedMs = Number.isFinite(started) && Number.isFinite(finished)
+                  ? Math.max(0, finished - started)
+                  : null;
+                const durationText = elapsedMs !== null
+                  ? (elapsedMs >= 1000 ? `${(elapsedMs / 1000).toFixed(1)}s` : `${elapsedMs}ms`)
+                  : (typeof run.summary?.durationMs === 'number'
+                    ? (run.summary.durationMs >= 1000
+                      ? `${(run.summary.durationMs / 1000).toFixed(1)}s`
+                      : `${run.summary.durationMs}ms`)
+                    : null);
+                const budgetTimeout = run.summary?.budget?.timeoutSeconds ?? run.summary?.timeoutSeconds;
+                const budgetSteps = run.summary?.budget?.maxSteps ?? run.summary?.maxSteps;
+                const triggerLabel = run.triggerSource === 'schedule' ? text.triggerSchedule : text.triggerManual;
+                return (
+                  <li
+                    key={run.id}
+                    className="rounded-xl border border-border/50 bg-card/40 p-3"
+                    data-testid={`scheduled-task-run-${run.id}`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className={cn('font-medium', STATUS_TONE[run.status] ?? 'text-secondary-text')}>
+                        {statusLabel(run.status)}
+                      </span>
+                      <span className="rounded-full border border-border/60 px-1.5 py-0.5 text-[10px] text-secondary-text">
+                        {triggerLabel}
+                      </span>
+                      {durationText ? (
+                        <span className="text-[11px] text-muted-text">{text.historyDuration} {durationText}</span>
+                      ) : null}
+                      <span className="ml-auto text-[11px] text-muted-text">
+                        {text.historyStarted}: {formatDateTime(run.createdAt, language)}
+                        {run.finishedAt ? ` · ${text.historyFinished}: ${formatDateTime(run.finishedAt, language)}` : ''}
+                      </span>
+                    </div>
+                    {run.message ? (
+                      <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-secondary-text">
+                        {run.message}
+                      </p>
+                    ) : (
+                      <p className="mt-2 text-xs text-muted-text">{text.historyNoDetail}</p>
+                    )}
+                    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-text">
+                      {typeof budgetTimeout === 'number' || typeof budgetSteps === 'number' ? (
+                        <span>
+                          {text.historyBudget
+                            .replace('{timeout}', String(budgetTimeout ?? '—'))
+                            .replace('{steps}', String(budgetSteps ?? '—'))}
+                        </span>
+                      ) : null}
+                      {typeof run.summary?.toolCalls === 'number' ? (
+                        <span>{text.historyTools.replace('{count}', String(run.summary.toolCalls))}</span>
+                      ) : null}
+                      {typeof run.summary?.totalTokens === 'number' && run.summary.totalTokens > 0 ? (
+                        <span>{text.historyTokens.replace('{count}', String(run.summary.totalTokens))}</span>
+                      ) : null}
+                      {run.taskQueueId ? (
+                        <span>{text.historyQueueId.replace('{id}', run.taskQueueId)}</span>
+                      ) : null}
+                    </div>
+                    {Array.isArray(run.summary?.tools) && run.summary.tools.length > 0 ? (
+                      <p className="mt-1 break-all text-[11px] text-muted-text">
+                        {run.summary.tools.join(' · ')}
+                      </p>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </div>
       </Dialog>
 

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 问股回答依据面板：每轮回答从工具调用日志与流水线事件构建 `evidence`（工具名/中文展示名、脱敏参数预览、成功/失败/超时、耗时、缓存、时间戳、数据缺失提示），随助手消息元数据持久化并出现在流式 `done` 事件；Web 端提供可展开「回答依据」面板，旧消息无该字段时自动隐藏；参数中的敏感键（password/secret/token/api_key 等）脱敏
+- [新功能] 问股长期记忆：新增 `agent_user_memories` 表与 `GET/POST/PATCH/DELETE /api/v1/agent/memories` 接口（最多 50 条、每条 1–500 字符，支持 `preference`/`context` 分类、单条编辑删除与按分类清空）；输入区工具栏「记忆」弹窗可查看/编辑/清除；记忆自动注入 Agent 系统提示词并明确以当前指令与真实数据为准
+- [新功能] 问股回答反馈与失败归因：新增 `agent_message_feedback` 表与 `PUT/DELETE /api/v1/agent/messages/{message_id}/feedback`，支持赞/踩、8 类失败归因与补充说明；会话详情返回 `feedback` 并可在刷新后恢复；Web 回复下方提供反馈按钮与归因面板
+- [新功能] Agent 定时任务后台化与预算控制：`agent_task` / `agent_prompt` 提交到后台任务队列异步执行，payload 新增 `timeout_seconds`（10–1800，默认 180）与 `max_steps`（1–30，默认 10）；运行记录新增 `task_queue_id` 与 `summary`（预算、耗时、工具调用、tokens 等），Web 任务卡新增「运行历史」弹窗展示完整记录并自动刷新运行中任务
+- [测试] 新增问股黄金问题集回归（`tests/fixtures/agent_golden_questions.json` + `tests/test_agent_golden_questions.py`）覆盖 14 个典型提问的意图分层、单/多 Agent 路由与工具裁剪；补充回答依据、长期记忆、反馈、定时任务后台化与前端面板测试
+- [文档] 新增 `docs/ask-stock-assistant.md`，同步 `docs/scheduled-tasks.md`、`docs/agent-stream-events.md`、`docs/full-guide.md`、`docs/full-guide_EN.md`、`docs/INDEX.md`、`docs/INDEX_EN.md` 并重新生成 `docs/architecture/api_spec.json`
 - [新功能] 定时任务改为任务列表 + 循环周期并提供 Agent 周期任务：`scheduled_tasks` 新增 `schedule_mode`（`fixed`/`interval`）、`interval_minutes`、`next_run_at`，支持按分钟/小时/天循环调度且不补跑错过周期；Web 移除月历视图，改为任务列表（周期、下次执行、上次状态/结果摘要、即时执行/启停/编辑/删除）；新增 `agent_task` 类型与 `reminder_digest` / `paper_review` / `custom` 模板，由通用单 Agent 读取真实数据后总结并写入主动提醒收件箱（新增 `scheduled` 类型）；`paper_review` 的 `auto_paper` 权限仅允许触发模拟盘自动交易，默认建议模式不调用交易/修改工具
 - [文档] 更新 `docs/scheduled-tasks.md`、`docs/full-guide.md`、`docs/INDEX.md`、`docs/INDEX_EN.md`，并重新生成 `docs/architecture/api_spec.json`
 - [改进] 问股会话搜索命中体验补齐：搜索片段会剥离常见 Markdown 标记（标题 / 粗体 / 行内代码 / 链接等）后再返回；会话详情接口新增可选 `anchor_message_id` 参数，按目标消息返回上下文窗口，搜索结果命中超出最近 100 条的早期消息时也能切换并自动滚动高亮；深度研究流式接口补充后台任务兜底，客户端在 SSE 尚未开始消费前断开也会释放活动请求槽位

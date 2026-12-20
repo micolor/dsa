@@ -11,6 +11,7 @@ import math
 import threading
 import uuid
 from contextlib import suppress
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -347,6 +348,31 @@ async def get_skills():
 
 
 _THINKING_STEPS_LIMIT = 200
+_EVIDENCE_TOOL_LIMIT = 100
+_EVIDENCE_TEXT_LIMIT = 240
+_SENSITIVE_ARGUMENT_KEYS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "credential",
+)
+FEEDBACK_REASON_CODES = (
+    "wrong_data",
+    "outdated_data",
+    "missing_data",
+    "wrong_analysis",
+    "misunderstood",
+    "tool_error",
+    "too_slow",
+    "other",
+)
+FEEDBACK_COMMENT_MAX_CHARS = 500
+
 _NON_THINKING_EVENT_TYPES = frozenset({
     "accepted",
     "content_delta",
@@ -397,6 +423,149 @@ def _resolve_skill_display_names(config, skills: Optional[List[str]]) -> List[st
         logger.warning("Agent chat skill display name lookup failed: %s", exc)
         display_by_id = {}
     return [display_by_id.get(skill_id, skill_id) for skill_id in skill_ids]
+
+
+def _truncate_evidence_text(value: Any, limit: int = _EVIDENCE_TEXT_LIMIT) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _redact_evidence_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 4:
+        return "…"
+    if isinstance(value, dict):
+        redacted: Dict[str, Any] = {}
+        for key, item in list(value.items())[:40]:
+            key_text = str(key)
+            lowered = key_text.lower()
+            if any(marker in lowered for marker in _SENSITIVE_ARGUMENT_KEYS):
+                redacted[key_text] = "[已脱敏]"
+            else:
+                redacted[key_text] = _redact_evidence_value(item, depth=depth + 1)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_evidence_value(item, depth=depth + 1) for item in value[:20]]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _evidence_arguments_preview(entry: Dict[str, Any]) -> str:
+    if entry.get("arguments_summary") is not None:
+        return _truncate_evidence_text(entry.get("arguments_summary"))
+    arguments = entry.get("arguments")
+    if arguments is None:
+        return ""
+    try:
+        sanitized = _redact_evidence_value(arguments)
+        if isinstance(sanitized, (dict, list)):
+            text = json.dumps(sanitized, ensure_ascii=False, default=str)
+        else:
+            text = str(sanitized)
+    except Exception:
+        text = str(arguments)
+    return _truncate_evidence_text(text)
+
+
+def _evidence_duration(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number < 0:
+        return None
+    return round(number, 2)
+
+
+def _build_evidence(
+    result: Any,
+    events: Optional[List[dict]] = None,
+    *,
+    generated_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build structured answer evidence from tool call logs and pipeline events."""
+    timestamp = generated_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    tools: List[Dict[str, Any]] = []
+    gaps: List[Dict[str, Any]] = []
+    raw_log = getattr(result, "tool_calls_log", None) or []
+    if not isinstance(raw_log, (list, tuple)):
+        raw_log = []
+    for entry in list(raw_log)[:_EVIDENCE_TOOL_LIMIT]:
+        if not isinstance(entry, dict):
+            continue
+        tool = str(entry.get("tool") or entry.get("name") or "").strip()
+        if not tool:
+            continue
+        display_name = TOOL_DISPLAY_NAMES.get(tool, tool)
+        success = entry.get("success") is not False
+        timeout = bool(entry.get("timeout"))
+        error = str(entry.get("error") or "").strip()
+        item: Dict[str, Any] = {
+            "step": _coerce_non_negative_int(entry.get("step")),
+            "tool": tool,
+            "display_name": display_name,
+            "arguments": _evidence_arguments_preview(entry),
+            "success": success,
+            "duration": _evidence_duration(entry.get("duration")),
+            "cached": bool(entry.get("cached")),
+            "timestamp": str(entry.get("timestamp") or timestamp),
+        }
+        if timeout:
+            item["timeout"] = True
+        if error:
+            item["error"] = _truncate_evidence_text(error)
+        if entry.get("guarded"):
+            item["guarded"] = True
+        tools.append(item)
+        if not success:
+            gaps.append({
+                "type": "tool_timeout" if timeout else "tool_failed",
+                "tool": tool,
+                "display_name": display_name,
+                "message": _truncate_evidence_text(
+                    error
+                    or ("工具调用超时，相关数据可能缺失" if timeout else "工具调用失败，相关数据可能缺失")
+                ),
+            })
+
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        event_type = str(event.get("type") or "")
+        if event_type == "pipeline_timeout":
+            gaps.append({
+                "type": "pipeline_timeout",
+                "message": _truncate_evidence_text(
+                    event.get("message") or "分析超时，部分数据未能在预算内获取"
+                ),
+            })
+        elif event_type == "pipeline_budget_skipped":
+            gaps.append({
+                "type": "pipeline_budget_skipped",
+                "message": _truncate_evidence_text(
+                    event.get("message") or "预算不足，部分分析阶段未执行"
+                ),
+            })
+        elif event_type == "stage_done":
+            status = str(event.get("status") or "").strip().lower()
+            if status and status not in {"success", "completed", "done", "ok"}:
+                gaps.append({
+                    "type": "stage_failed",
+                    "stage": str(event.get("stage") or ""),
+                    "message": _truncate_evidence_text(
+                        event.get("message") or event.get("summary") or "部分分析阶段未成功"
+                    ),
+                })
+
+    return {
+        "generated_at": timestamp,
+        "tools": tools,
+        "data_gaps": gaps[:50],
+    }
 
 
 def _build_turn_metadata(
@@ -451,6 +620,10 @@ def _build_turn_metadata(
             event for event in raw_events if event.get("type") == "action_task"
         ]
 
+    evidence = _build_evidence(result, events)
+    if evidence["tools"] or evidence["data_gaps"]:
+        assistant_metadata["evidence"] = evidence
+
     return user_metadata, assistant_metadata
 
 
@@ -465,7 +638,7 @@ def _persist_turn_metadata(
     backend_id: str,
     context: Optional[Dict[str, Any]],
     events: Optional[List[dict]] = None,
-) -> None:
+) -> Optional[Dict[str, Any]]:
     """Best-effort persistence of active stock and per-message rich metadata."""
     try:
         if context is not None:
@@ -478,7 +651,7 @@ def _persist_turn_metadata(
             getattr(result, "assistant_message_id", None)
         )
         if not user_message_id and not assistant_message_id:
-            return
+            return None
 
         user_metadata, assistant_metadata = _build_turn_metadata(
             config,
@@ -495,12 +668,14 @@ def _persist_turn_metadata(
             session_service.save_message_metadata(
                 session_id, assistant_message_id, assistant_metadata
             )
+        return assistant_metadata
     except Exception as exc:
         logger.warning(
             "Agent chat metadata persistence failed for session %s: %s",
             session_id,
             exc,
         )
+        return None
 
 
 @router.get("/strategies", response_model=StrategiesResponse, include_in_schema=False)
@@ -644,6 +819,22 @@ class SessionMessagesResponse(BaseModel):
     session_state: SessionStateResponse
 
 
+class AgentMemoryCreateRequest(BaseModel):
+    category: str = "preference"
+    content: str = Field(..., min_length=1, max_length=500)
+
+
+class AgentMemoryUpdateRequest(BaseModel):
+    category: Optional[str] = None
+    content: Optional[str] = Field(default=None, min_length=1, max_length=500)
+
+
+class AgentMessageFeedbackRequest(BaseModel):
+    rating: str
+    reason_code: Optional[str] = None
+    comment: Optional[str] = Field(default=None, max_length=FEEDBACK_COMMENT_MAX_CHARS)
+
+
 @router.get("/chat/sessions", response_model=SessionsResponse)
 async def list_chat_sessions(
     limit: int = 50,
@@ -725,6 +916,127 @@ async def delete_chat_session(
     """删除指定会话"""
     count = session_service.delete_session(session_id)
     return {"deleted": count}
+
+
+@router.get("/memories")
+async def list_agent_memories():
+    """List the user's long-term Ask-stock memories."""
+    from src.services.agent_memory_service import MAX_MEMORY_ITEMS, AgentMemoryService
+
+    items = AgentMemoryService().list_memories()
+    return {"status": "ok", "items": items, "max_items": MAX_MEMORY_ITEMS}
+
+
+@router.post("/memories")
+async def create_agent_memory(request: AgentMemoryCreateRequest):
+    """Create one long-term preference or common-context memory."""
+    from src.services.agent_memory_service import (
+        AgentMemoryService,
+        AgentMemoryValidationError,
+    )
+
+    try:
+        memory = AgentMemoryService().create_memory(
+            category=request.category,
+            content=request.content,
+        )
+    except AgentMemoryValidationError as exc:
+        raise api_error(400, "invalid_agent_memory", str(exc))
+    return {"status": "ok", "memory": memory}
+
+
+@router.patch("/memories/{memory_id}")
+async def update_agent_memory(memory_id: int, request: AgentMemoryUpdateRequest):
+    """Edit one long-term memory."""
+    from src.services.agent_memory_service import (
+        AgentMemoryService,
+        AgentMemoryValidationError,
+    )
+
+    try:
+        memory = AgentMemoryService().update_memory(
+            memory_id,
+            category=request.category if "category" in request.model_fields_set else None,
+            content=request.content if "content" in request.model_fields_set else None,
+        )
+    except KeyError:
+        raise api_error(404, "agent_memory_not_found", "长期记忆不存在")
+    except AgentMemoryValidationError as exc:
+        raise api_error(400, "invalid_agent_memory", str(exc))
+    return {"status": "ok", "memory": memory}
+
+
+@router.delete("/memories/{memory_id}")
+async def delete_agent_memory(memory_id: int):
+    """Delete one long-term memory."""
+    from src.services.agent_memory_service import AgentMemoryService
+
+    deleted = AgentMemoryService().delete_memory(memory_id)
+    if not deleted:
+        raise api_error(404, "agent_memory_not_found", "长期记忆不存在")
+    return {"status": "ok", "deleted": 1}
+
+
+@router.delete("/memories")
+async def clear_agent_memories(category: Optional[str] = None):
+    """Clear all long-term memories (optionally only one category)."""
+    from src.services.agent_memory_service import (
+        AgentMemoryService,
+        AgentMemoryValidationError,
+    )
+
+    try:
+        deleted = AgentMemoryService().clear_memories(category=category)
+    except AgentMemoryValidationError as exc:
+        raise api_error(400, "invalid_agent_memory", str(exc))
+    return {"status": "ok", "deleted": deleted}
+
+
+@router.put("/messages/{message_id}/feedback")
+async def upsert_message_feedback(message_id: int, request: AgentMessageFeedbackRequest):
+    """Store thumbs up/down feedback and optional failure attribution for an assistant reply."""
+    from src.storage import DatabaseManager
+
+    rating = str(request.rating or "").strip().lower()
+    if rating not in {"up", "down"}:
+        raise api_error(400, "invalid_feedback", "rating 只支持 up / down")
+    reason_code = str(request.reason_code or "").strip().lower() or None
+    if rating == "up":
+        reason_code = None
+    elif reason_code is not None and reason_code not in FEEDBACK_REASON_CODES:
+        raise api_error(400, "invalid_feedback", "不支持的失败归因类型")
+    comment = str(request.comment or "").strip() or None
+    if comment is not None and len(comment) > FEEDBACK_COMMENT_MAX_CHARS:
+        raise api_error(
+            400,
+            "invalid_feedback",
+            f"补充说明不能超过 {FEEDBACK_COMMENT_MAX_CHARS} 个字符",
+        )
+
+    db = DatabaseManager.get_instance()
+    message = db.get_conversation_message_by_id(message_id)
+    if message is None:
+        raise api_error(404, "message_not_found", "消息不存在")
+    if message.get("role") != "assistant":
+        raise api_error(400, "invalid_feedback_target", "只能对助手回复进行反馈")
+    feedback = db.upsert_agent_message_feedback(
+        session_id=str(message["session_id"]),
+        message_id=message_id,
+        rating=rating,
+        reason_code=reason_code,
+        comment=comment,
+    )
+    return {"status": "ok", "feedback": feedback}
+
+
+@router.delete("/messages/{message_id}/feedback")
+async def delete_message_feedback(message_id: int):
+    """Remove feedback for one assistant reply."""
+    from src.storage import DatabaseManager
+
+    db = DatabaseManager.get_instance()
+    deleted = db.delete_agent_message_feedback(message_id)
+    return {"status": "ok", "deleted": 1 if deleted else 0}
 
 
 class SendChatRequest(BaseModel):
@@ -1312,7 +1624,7 @@ async def agent_chat_stream(
                 progress_callback=progress_callback,
                 cancel_event=cancel_event,
             )
-            _persist_turn_metadata(
+            persisted_metadata = _persist_turn_metadata(
                 session_service,
                 session_id=session_id,
                 turn=turn,
@@ -1323,6 +1635,11 @@ async def agent_chat_stream(
                 context=None,
                 events=list(collected_events),
             )
+            done_evidence = (persisted_metadata or {}).get("evidence")
+            if done_evidence is None:
+                fallback_evidence = _build_evidence(result, list(collected_events))
+                if fallback_evidence["tools"] or fallback_evidence["data_gaps"]:
+                    done_evidence = fallback_evidence
             event = {
                 "type": "done",
                 "success": result.success,
@@ -1346,6 +1663,7 @@ async def agent_chat_stream(
                 "provider": getattr(result, "provider", "") or "",
                 "backend": getattr(result, "backend", "") or backend_id,
                 "error_code": getattr(result, "error_code", None),
+                "evidence": done_evidence,
                 "request_id": request_id,
             }
             asyncio.run_coroutine_threadsafe(queue.put(event), loop)

@@ -41,6 +41,13 @@ const {
   mockStockIndex,
   mockCreateAlertRule,
   mockTestNotificationChannel,
+  mockGetMemories,
+  mockCreateMemory,
+  mockUpdateMemory,
+  mockDeleteMemory,
+  mockClearMemories,
+  mockSubmitMessageFeedback,
+  mockDeleteMessageFeedback,
 } = vi.hoisted(() => ({
   mockGetSkills: vi.fn(),
   mockGetStatus: vi.fn(),
@@ -58,6 +65,13 @@ const {
   mockFormatSessionAsMarkdown: vi.fn(),
   mockCreateAlertRule: vi.fn(),
   mockTestNotificationChannel: vi.fn(),
+  mockGetMemories: vi.fn(),
+  mockCreateMemory: vi.fn(),
+  mockUpdateMemory: vi.fn(),
+  mockDeleteMemory: vi.fn(),
+  mockClearMemories: vi.fn(),
+  mockSubmitMessageFeedback: vi.fn(),
+  mockDeleteMessageFeedback: vi.fn(),
   mockStockIndex: [
     { canonicalCode: '600519.SH', displayCode: '600519', nameZh: '贵州茅台', aliases: ['茅台'], market: 'CN', assetType: 'stock', active: true },
     { canonicalCode: '300750.SZ', displayCode: '300750', nameZh: '宁德时代', aliases: [], market: 'CN', assetType: 'stock', active: true },
@@ -122,6 +136,13 @@ vi.mock('../../api/agent', () => ({
     research: mockResearch,
     researchStream: mockResearch,
     cancelResearch: mockCancelResearch,
+    getMemories: mockGetMemories,
+    createMemory: mockCreateMemory,
+    updateMemory: mockUpdateMemory,
+    deleteMemory: mockDeleteMemory,
+    clearMemories: mockClearMemories,
+    submitMessageFeedback: mockSubmitMessageFeedback,
+    deleteMessageFeedback: mockDeleteMessageFeedback,
   },
   isAbortError: (error: unknown) => (
     typeof error === 'object'
@@ -281,6 +302,26 @@ beforeEach(() => {
   mockSendChat.mockResolvedValue({ success: true });
   mockCancelResearch.mockResolvedValue({ accepted: true, request_id: 'research-request' });
   mockRefreshSessionDetail.mockResolvedValue(undefined);
+  mockGetMemories.mockResolvedValue([]);
+  mockCreateMemory.mockImplementation(async (payload: { category: 'preference' | 'context'; content: string }) => ({
+    id: 11,
+    category: payload.category,
+    content: payload.content,
+    createdAt: null,
+    updatedAt: null,
+  }));
+  mockSubmitMessageFeedback.mockImplementation(async (
+    messageId: number | string,
+    payload: { rating: 'up' | 'down'; reasonCode?: string | null; comment?: string | null },
+  ) => ({
+    messageId: Number(messageId),
+    sessionId: 'session-1',
+    rating: payload.rating,
+    reasonCode: payload.reasonCode ?? null,
+    comment: payload.comment ?? null,
+    createdAt: null,
+    updatedAt: null,
+  }));
   mockGetWatchlist.mockResolvedValue([]);
   mockGetSystemConfig.mockResolvedValue({
     configVersion: 'cfg-v1',
@@ -3037,6 +3078,109 @@ describe('ChatPage', () => {
 
     deferred.resolve({ success: true, content: '## 报告', sources: [], token_usage: 10 });
     expect(await within(dialog).findByText('研究结果')).toBeInTheDocument();
+  });
+
+  it('renders expandable answer evidence with tool sources and data gaps', async () => {
+    mockStoreState.messages = [
+      {
+        id: '42',
+        role: 'assistant',
+        content: '持仓整体稳健。',
+        evidence: {
+          generatedAt: '2026-12-20T10:00:00+08:00',
+          tools: [
+            {
+              step: 1,
+              tool: 'get_portfolio_snapshot',
+              displayName: '获取持仓快照',
+              argumentsPreview: '{"include_ledger":true}',
+              success: true,
+              duration: 0.2,
+              cached: false,
+              timeout: false,
+              guarded: false,
+              error: null,
+              timestamp: '2026-12-20T10:00:00+08:00',
+            },
+          ],
+          dataGaps: [
+            { type: 'tool_timeout', displayName: '搜索股票新闻', message: '工具调用超时' },
+          ],
+        },
+      },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const panel = await screen.findByTestId('chat-evidence-panel-42');
+    expect(within(panel).getByText('回答依据')).toBeInTheDocument();
+    expect(within(panel).getByText(/1 个工具调用/)).toBeInTheDocument();
+    expect(within(panel).getByText(/1 项数据缺失/)).toBeInTheDocument();
+
+    fireEvent.click(within(panel).getByRole('button', { expanded: false }));
+    expect(within(panel).getByTestId('chat-evidence-tool')).toHaveTextContent('获取持仓快照');
+    expect(within(panel).getByText(/工具调用超时/)).toBeInTheDocument();
+  });
+
+  it('collects negative feedback with a failure reason and comment', async () => {
+    mockStoreState.messages = [{ id: '42', role: 'assistant', content: '回答' }];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const bar = await screen.findByTestId('chat-feedback-42');
+    fireEvent.click(within(bar).getByRole('button', { name: '没有帮助' }));
+    const reasons = await screen.findByTestId('chat-feedback-reasons');
+    fireEvent.click(within(reasons).getByRole('button', { name: '数据错误' }));
+    fireEvent.change(within(reasons).getByPlaceholderText('补充说明（可选）'), {
+      target: { value: '价格不对' },
+    });
+    fireEvent.click(within(reasons).getByRole('button', { name: '提交反馈' }));
+
+    await waitFor(() => expect(mockSubmitMessageFeedback).toHaveBeenCalledWith(42, {
+      rating: 'down',
+      reasonCode: 'wrong_data',
+      comment: '价格不对',
+    }));
+  });
+
+  it('opens the long-term memory dialog and adds a memory', async () => {
+    mockGetMemories.mockResolvedValueOnce([
+      {
+        id: 1,
+        category: 'preference',
+        content: '回答先给结论',
+        createdAt: null,
+        updatedAt: null,
+      },
+    ]);
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId('chat-memory-button'));
+    const dialog = await screen.findByTestId('agent-memory-dialog');
+    expect(await within(dialog).findByText('回答先给结论')).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByPlaceholderText('例如：回答尽量简洁，先给结论再列依据'), {
+      target: { value: '关注半导体板块' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: /添加记忆/ }));
+
+    await waitFor(() => expect(mockCreateMemory).toHaveBeenCalledWith({
+      category: 'preference',
+      content: '关注半导体板块',
+    }));
   });
 });
 
