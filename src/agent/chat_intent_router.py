@@ -221,6 +221,232 @@ _SITE_TOOL_NAMES = (
     "get_analysis_context",
 )
 
+# Site operations are powerful but numerous (~66 tools).  Only expose the
+# group matching the user's request; ambiguous requests keep the full site set
+# as a safe fallback so destructive/less-common actions never disappear.
+_SITE_CORE_STOCK_READS = (
+    "get_portfolio_snapshot",
+    "get_realtime_quote",
+    "get_stock_info",
+    "get_daily_history",
+    "analyze_trend",
+    "get_chip_distribution",
+    "get_capital_flow",
+    "get_analysis_context",
+)
+
+_SITE_MARKET_READS = (
+    "get_market_indices",
+    "get_sector_rankings",
+)
+
+_SITE_PORTFOLIO_TOOLS = (
+    "get_portfolio_snapshot",
+    "get_portfolio_ledger_view",
+    "get_paper_view",
+    "get_fund_review_view",
+    "refresh_paper_valuation",
+    "refresh_fx_rates",
+    "propose_portfolio_trade",
+    "propose_portfolio_trade_delete",
+    "propose_portfolio_ledger_entry",
+    "propose_portfolio_account_change",
+    "propose_paper_reset",
+    "backfill_fund_nav_reviews",
+    "run_fund_nav_reviews",
+    "backfill_paper_signals",
+    "run_paper_auto_trade",
+)
+
+_SITE_FUND_TOOLS = (
+    "get_fund_review_view",
+    "get_portfolio_snapshot",
+    "get_portfolio_ledger_view",
+    "get_history_view",
+    "backfill_fund_nav_reviews",
+    "run_fund_nav_reviews",
+)
+
+_SITE_WATCHLIST_TOOLS = (
+    "manage_watchlist",
+    "get_portfolio_snapshot",
+    "refresh_fx_rates",
+)
+
+_SITE_ALERT_TOOLS = (
+    "get_alert_view",
+    "set_alert_rule_enabled",
+    "dry_run_alert_rule",
+    "propose_alert_rule_change",
+)
+
+_SITE_HISTORY_TOOLS = (
+    "get_history_view",
+    "get_backtest_view",
+    "get_screening_view",
+    "get_signal_view",
+    "get_analysis_task_view",
+    "run_backtest",
+    "start_screening",
+    "start_stock_analysis",
+    "run_signal_outcomes",
+    "propose_history_deletion",
+    "propose_signal_change",
+)
+
+_SITE_INTELLIGENCE_TOOLS = (
+    "get_intelligence_view",
+    "get_inbox_view",
+    "fetch_intelligence",
+    "test_intelligence_source",
+    "propose_intelligence_source_change",
+    "run_proactive_brief",
+    "run_proactive_events",
+    "run_proactive_weekly",
+    "run_proactive_opportunity",
+    "run_proactive_data_refresh",
+)
+
+_SITE_SYSTEM_TOOLS = (
+    "get_config_view",
+    "get_usage_view",
+    "get_data_quality_view",
+    "get_notification_delivery_view",
+    "get_inbox_view",
+    "test_llm_channel",
+    "refresh_fx_rates",
+    "propose_config_update",
+    "propose_notification_test",
+    "propose_scheduler_run",
+)
+
+_SITE_SCHEDULE_TOOLS = (
+    "get_scheduled_tasks_view",
+    "get_scheduler_view",
+    "get_analysis_task_view",
+    "get_scheduled_tasks_view",
+    "create_scheduled_task",
+    "update_scheduled_task",
+    "set_scheduled_task_enabled",
+    "run_scheduled_task_now",
+    "propose_scheduled_task_delete",
+    "propose_scheduler_run",
+    "start_stock_analysis",
+    "start_market_review",
+    "run_backtest",
+    "start_screening",
+    "fetch_intelligence",
+    "backfill_fund_nav_reviews",
+    "run_fund_nav_reviews",
+    "run_signal_outcomes",
+    "backfill_paper_signals",
+    "run_paper_auto_trade",
+    "run_proactive_brief",
+    "run_proactive_events",
+    "run_proactive_weekly",
+    "run_proactive_opportunity",
+    "run_proactive_data_refresh",
+)
+
+_SITE_MARKET_TOOLS = (
+    "get_market_indices",
+    "get_sector_rankings",
+    "get_history_view",
+    "get_intelligence_view",
+    "fetch_intelligence",
+    "start_market_review",
+    "run_proactive_brief",
+    "run_proactive_events",
+    "run_proactive_weekly",
+    "run_proactive_opportunity",
+)
+
+_SITE_MIXED_STOCK_TOOLS = tuple(dict.fromkeys(
+    _SITE_CORE_STOCK_READS
+    + _SITE_MARKET_READS
+    + _SITE_PORTFOLIO_TOOLS
+    + _SITE_HISTORY_TOOLS
+    + _SITE_WATCHLIST_TOOLS
+    + ("start_stock_analysis",)
+))
+
+_SITE_SCHEDULE_MESSAGE_KEYWORDS = _SCHEDULE_KEYWORDS + (
+    "定时任务", "定时执行", "计划任务", "调度", "任务列表", "任务"
+)
+_SITE_WATCHLIST_KEYWORDS = ("自选", "关注列表")
+_SITE_ALERT_KEYWORDS = ("告警", "提醒")
+_SITE_PORTFOLIO_KEYWORDS = (
+    "持仓", "账户", "组合", "仓位", "资产", "盈亏", "成本", "模拟盘",
+)
+_SITE_HISTORY_KEYWORDS = (
+    "历史", "回测", "选股", "筛选", "信号", "报告", "记录", "复盘",
+)
+_SITE_INTELLIGENCE_KEYWORDS = ("情报", "资讯源", "抓取资讯", "抓取情报")
+_SITE_SYSTEM_KEYWORDS = (
+    "配置", "设置", "用量", "token", "通知", "投递", "汇率",
+    "数据质量", "系统状态", "渠道", "缓存",
+)
+_SITE_MARKET_KEYWORDS_EXTRA = (
+    "大盘", "指数", "板块", "行业", "市场", "行情", "涨跌", "成交量",
+    "热点", "资讯", "新闻", "北向", "涨停",
+)
+
+
+def _site_tool_names_for_message(message: str) -> Tuple[str, ...]:
+    """Return a sub-intent tool subset for a site-operation question."""
+    text = (message or "").strip()
+    lowered = text.lower()
+    references = extract_stock_references(text)
+    has_stock_ref = bool(references)
+
+    if not text:
+        return _SITE_TOOL_NAMES
+
+    def _selected(*groups: Tuple[str, ...], include_core: bool = False) -> set[str]:
+        names: set[str] = set()
+        for group in groups:
+            names.update(group)
+        if include_core:
+            names.update(_SITE_CORE_STOCK_READS)
+        return names
+
+    if _contains_any(text, _SITE_SCHEDULE_MESSAGE_KEYWORDS):
+        selected = _selected(_SITE_SCHEDULE_TOOLS, include_core=True)
+    elif _contains_any(text, _FUND_KEYWORDS):
+        selected = _selected(_SITE_FUND_TOOLS, _SITE_PORTFOLIO_TOOLS, include_core=True)
+    elif _contains_any(text, _SITE_WATCHLIST_KEYWORDS):
+        selected = _selected(_SITE_WATCHLIST_TOOLS)
+        if has_stock_ref:
+            selected.update(_SITE_MIXED_STOCK_TOOLS)
+    elif _contains_any(text, _SITE_ALERT_KEYWORDS):
+        selected = _selected(_SITE_ALERT_TOOLS)
+    elif _contains_any(text, _SITE_PORTFOLIO_KEYWORDS):
+        selected = _selected(_SITE_PORTFOLIO_TOOLS, include_core=True)
+        if has_stock_ref:
+            selected.update(_SITE_MIXED_STOCK_TOOLS)
+    elif _contains_any(text, _SITE_HISTORY_KEYWORDS):
+        selected = _selected(_SITE_HISTORY_TOOLS)
+        if has_stock_ref:
+            selected.update(_SITE_MIXED_STOCK_TOOLS)
+    elif _contains_any(text, _SITE_MARKET_KEYWORDS_EXTRA):
+        selected = _selected(_SITE_MARKET_TOOLS, _SITE_MARKET_READS)
+        if has_stock_ref:
+            selected.update(_SITE_MIXED_STOCK_TOOLS)
+    elif _contains_any(text, _SITE_INTELLIGENCE_KEYWORDS):
+        selected = _selected(_SITE_INTELLIGENCE_TOOLS)
+    elif _contains_any(text, _SITE_SYSTEM_KEYWORDS):
+        selected = _selected(_SITE_SYSTEM_TOOLS)
+    else:
+        # Unknown site action: keep the full surface so no write/action tool is
+        # silently lost.
+        return _SITE_TOOL_NAMES
+
+    if "token" in lowered or "用量" in text:
+        selected.update(_SITE_SYSTEM_TOOLS)
+
+    return tuple(name for name in _SITE_TOOL_NAMES if name in selected)
+
+
 _INTENT_TOOL_NAMES: Dict[str, Tuple[str, ...]] = {
     "quote": _QUOTE_TOOL_NAMES,
     "technical": _TECHNICAL_TOOL_NAMES,
@@ -314,6 +540,8 @@ def allowed_tool_names_for_intent(
     normalized = str(mode or "").strip().lower()
     if normalized == "general":
         return () if _is_smalltalk(message) else None
+    if normalized == "site":
+        return _site_tool_names_for_message(message)
     return _INTENT_TOOL_NAMES.get(normalized)
 
 

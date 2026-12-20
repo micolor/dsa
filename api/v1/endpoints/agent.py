@@ -116,6 +116,8 @@ router = APIRouter()
 
 _ACTIVE_AGENT_STREAMS: Dict[str, threading.Event] = {}
 _ACTIVE_AGENT_STREAMS_LOCK = threading.Lock()
+_ACTIVE_RESEARCH: Dict[str, threading.Event] = {}
+_ACTIVE_RESEARCH_LOCK = threading.Lock()
 
 # 两个后端都能被 /chat/stream/{request_id}/cancel 取消：codex 把取消转成 turn
 # interrupt，litellm 由 run_agent_loop 在 step 边界和流式 chunk 之间检查同一个
@@ -136,6 +138,8 @@ class ChatRequest(BaseModel):
         validation_alias=AliasChoices("skills", "strategies"),
     )
     context: Optional[Dict[str, Any]] = None  # Previous analysis context for data reuse
+    # 重试/重新生成：先移除该 assistant 消息及其前一条 user 消息，再执行本轮替换。
+    replace_assistant_message_id: Optional[int] = Field(default=None, ge=1)
 
     # 贴图：base64 + mime 成对出现。二进制不落盘，只在当轮转成文本注入（见设计文档 §2/§5）。
     # 成对校验刻意放在 _resolve_image_message 里而不是 model_validator：那样所有图片问题
@@ -545,6 +549,20 @@ async def agent_chat(
 
         ctx = _build_agent_chat_context(request, config, skills)
 
+        if request.replace_assistant_message_id:
+            try:
+                await asyncio.to_thread(
+                    session_service.delete_turn_for_replacement,
+                    session_id,
+                    request.replace_assistant_message_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Agent chat turn replacement failed for session %s: %s",
+                    session_id,
+                    exc,
+                )
+
         # Offload the blocking call to a thread to avoid blocking the event loop.
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
@@ -801,13 +819,17 @@ async def _run_research_in_background(
     context: Optional[Dict[str, Any]],
     *,
     timeout: int,
+    cancel_event: Optional[threading.Event] = None,
 ):
     """Run deep research off the event loop with an internal overall timeout."""
+    kwargs: Dict[str, Any] = {"timeout_seconds": timeout}
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
     return await asyncio.to_thread(
         agent.research,
         question,
         context,
-        timeout_seconds=timeout,
+        **kwargs,
     )
 
 
@@ -818,6 +840,8 @@ async def _run_research_in_background(
 class ResearchRequest(BaseModel):
     question: str
     stock_code: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=100)
+    request_id: Optional[str] = Field(default=None, min_length=1, max_length=64)
 
 class ResearchResponse(BaseModel):
     success: bool
@@ -825,6 +849,56 @@ class ResearchResponse(BaseModel):
     sources: List[str] = Field(default_factory=list)
     token_usage: int = 0
     error: Optional[str] = None
+    cancelled: bool = False
+    request_id: Optional[str] = None
+    session_id: Optional[str] = None
+    user_message_id: Optional[int] = None
+    assistant_message_id: Optional[int] = None
+
+class ResearchCancelResponse(BaseModel):
+    accepted: bool
+    request_id: str
+
+
+def _persist_research_turn(
+    session_service: AgentChatSessionService,
+    *,
+    session_id: str,
+    question: str,
+    report: str,
+    sources: List[str],
+    token_usage: int,
+    stock_code: Optional[str] = None,
+) -> tuple[Optional[int], Optional[int]]:
+    """Persist a successful Deep Research turn into the chat session."""
+    try:
+        db = session_service.db
+        user_id = db.save_conversation_message(session_id, "user", question)
+        assistant_id = db.save_conversation_message(session_id, "assistant", report)
+        session_service.save_message_metadata(
+            session_id,
+            user_id,
+            {"skills": [], "skill_names": [], "research": True},
+        )
+        assistant_metadata: Dict[str, Any] = {
+            "skills": [],
+            "skill_names": [],
+            "research": True,
+            "research_sources": list(sources),
+        }
+        if token_usage:
+            assistant_metadata["total_tokens"] = int(token_usage)
+        session_service.save_message_metadata(session_id, assistant_id, assistant_metadata)
+        if stock_code:
+            session_service.record_active_stock(session_id, {"stock_code": stock_code})
+        return user_id, assistant_id
+    except Exception as exc:
+        logger.warning(
+            "Deep research metadata persistence failed for session %s: %s",
+            session_id,
+            exc,
+        )
+        return None, None
 
 
 @router.post("/research", response_model=ResearchResponse)
@@ -832,16 +906,32 @@ async def agent_research(request: ResearchRequest):
     """Run a deep-research query via the ResearchAgent.
 
     Similar to the ``/research`` bot command but exposed as a REST endpoint.
+    When ``session_id`` is supplied, a successful report is appended to that
+    chat session so it survives refresh and can be followed up on.
     """
     config = get_config()
     if not config.is_agent_available():
         raise HTTPException(status_code=400, detail="Agent mode is not enabled")
 
+    original_question = request.question.strip() or request.question
     question = request.question
     context: Optional[Dict[str, Any]] = None
     if request.stock_code:
         question = f"[Stock: {request.stock_code}] {question}"
         context = {"stock_code": request.stock_code}
+
+    research_request_id = request.request_id or str(uuid.uuid4())
+    cancel_event = threading.Event()
+    with _ACTIVE_RESEARCH_LOCK:
+        if request.request_id and request.request_id in _ACTIVE_RESEARCH:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "request_conflict",
+                    "message": "This research request is already running",
+                },
+            )
+        _ACTIVE_RESEARCH[research_request_id] = cancel_event
 
     try:
         from src.agent.research import ResearchAgent
@@ -865,7 +955,19 @@ async def agent_research(request: ResearchRequest):
             question,
             context,
             timeout=research_timeout,
+            cancel_event=cancel_event,
         )
+        total_tokens = _coerce_non_negative_int(getattr(result, "total_tokens", 0))
+        if getattr(result, "cancelled", False):
+            return ResearchResponse(
+                success=False,
+                content="",
+                sources=[],
+                token_usage=total_tokens,
+                error=getattr(result, "error", None) or "Deep research cancelled",
+                cancelled=True,
+                request_id=research_request_id,
+            )
         if getattr(result, "timed_out", False):
             logger.warning("Agent research API timed out after %ss", research_timeout)
             return ResearchResponse(
@@ -874,21 +976,66 @@ async def agent_research(request: ResearchRequest):
                 sources=[],
                 token_usage=0,
                 error=f"Deep research timed out after {research_timeout}s",
+                request_id=research_request_id,
+            )
+
+        sources = [
+            f"Sub-question {i+1}: {q}"
+            for i, q in enumerate(result.sub_questions)
+        ]
+        normalized_session_id = (request.session_id or "").strip() or None
+        user_message_id: Optional[int] = None
+        assistant_message_id: Optional[int] = None
+        if result.success and normalized_session_id:
+            user_message_id, assistant_message_id = _persist_research_turn(
+                AgentChatSessionService(),
+                session_id=normalized_session_id,
+                question=original_question,
+                report=result.report,
+                sources=sources,
+                token_usage=total_tokens,
+                stock_code=request.stock_code,
             )
 
         return ResearchResponse(
             success=result.success,
             content=result.report,
-            sources=[f"Sub-question {i+1}: {q}" for i, q in enumerate(result.sub_questions)],
-            token_usage=result.total_tokens,
+            sources=sources,
+            token_usage=total_tokens,
             error=result.error if not result.success else None,
+            request_id=research_request_id,
+            session_id=(
+                normalized_session_id
+                if user_message_id is not None and assistant_message_id is not None
+                else None
+            ),
+            user_message_id=user_message_id,
+            assistant_message_id=assistant_message_id,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Agent research API failed")
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": "服务器内部错误"},
         )
+    finally:
+        cancel_event.set()
+        with _ACTIVE_RESEARCH_LOCK:
+            if _ACTIVE_RESEARCH.get(research_request_id) is cancel_event:
+                _ACTIVE_RESEARCH.pop(research_request_id, None)
+
+
+@router.post("/research/{request_id}/cancel", response_model=ResearchCancelResponse)
+async def cancel_agent_research(request_id: str):
+    """Request cooperative cancellation of an in-flight Deep Research task."""
+    with _ACTIVE_RESEARCH_LOCK:
+        cancel_event = _ACTIVE_RESEARCH.get(request_id)
+    if cancel_event is None:
+        return ResearchCancelResponse(accepted=False, request_id=request_id)
+    cancel_event.set()
+    return ResearchCancelResponse(accepted=True, request_id=request_id)
 
 
 @router.post("/chat/stream")
@@ -1028,6 +1175,19 @@ async def agent_chat_stream(
             try:
                 executor = await asyncio.to_thread(_build_executor, config, skills or None)
                 stream_wait_timeout = _resolve_stream_wait_timeout(executor)
+                if request.replace_assistant_message_id:
+                    try:
+                        await asyncio.to_thread(
+                            session_service.delete_turn_for_replacement,
+                            session_id,
+                            request.replace_assistant_message_id,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Agent chat turn replacement failed for session %s: %s",
+                            session_id,
+                            exc,
+                        )
                 turn = await asyncio.to_thread(
                     executor.prepare_turn,
                     message=message_text,

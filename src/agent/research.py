@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -73,6 +74,7 @@ class ResearchAgent:
         context: Optional[Dict[str, Any]] = None,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         timeout_seconds: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> ResearchResult:
         """Execute a deep research task.
 
@@ -91,6 +93,18 @@ class ResearchAgent:
         all_findings: List[Dict[str, Any]] = []
         questions: List[str] = [query]
 
+        def _cancelled_result(findings_count: int = len(all_findings)) -> ResearchResult:
+            return self._build_cancelled_result(
+                query=query,
+                questions=questions,
+                findings_count=findings_count,
+                total_tokens=tokens_used,
+                duration_s=round(time.monotonic() - started_at, 2),
+            )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result(0)
+
         # Phase 1: Decompose
         if self._is_timed_out(started_at, timeout_seconds):
             return self._build_timeout_result(
@@ -104,13 +118,16 @@ class ResearchAgent:
         if progress_callback:
             progress_callback({"type": "research_phase", "phase": "decompose", "message": "Decomposing research query..."})
 
-        sub_questions = self._decompose_query(
-            query,
-            context,
-            timeout_seconds=self._remaining_timeout_seconds(started_at, timeout_seconds),
-        )
+        decompose_kwargs: Dict[str, Any] = {
+            "timeout_seconds": self._remaining_timeout_seconds(started_at, timeout_seconds),
+        }
+        if cancel_event is not None:
+            decompose_kwargs["cancel_event"] = cancel_event
+        sub_questions = self._decompose_query(query, context, **decompose_kwargs)
         tokens_used += sub_questions.get("tokens", 0)
 
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result(0)
         questions = sub_questions.get("questions", [query])[:self.max_sub_questions]
         if sub_questions.get("timed_out"):
             return self._build_timeout_result(
@@ -125,6 +142,8 @@ class ResearchAgent:
 
         # Phase 2: Research each sub-question
         for i, question in enumerate(questions):
+            if cancel_event is not None and cancel_event.is_set():
+                return _cancelled_result(len(all_findings))
             if self._is_timed_out(started_at, timeout_seconds):
                 return self._build_timeout_result(
                     query=query,
@@ -151,8 +170,11 @@ class ResearchAgent:
                 context,
                 tokens_used,
                 timeout_seconds=self._remaining_timeout_seconds(started_at, timeout_seconds),
+                cancel_event=cancel_event,
             )
             tokens_used += finding.get("tokens", 0)
+            if cancel_event is not None and cancel_event.is_set():
+                return _cancelled_result(len(all_findings))
             if finding.get("timed_out"):
                 return self._build_timeout_result(
                     query=query,
@@ -177,6 +199,8 @@ class ResearchAgent:
                 )
 
         # Phase 3: Synthesise
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result(len(all_findings))
         if self._is_timed_out(started_at, timeout_seconds):
             return self._build_timeout_result(
                 query=query,
@@ -189,12 +213,17 @@ class ResearchAgent:
         if progress_callback:
             progress_callback({"type": "research_phase", "phase": "synthesize", "message": "Synthesising research report..."})
 
+        synthesize_kwargs: Dict[str, Any] = {
+            "timeout_seconds": self._remaining_timeout_seconds(started_at, timeout_seconds),
+        }
+        if cancel_event is not None:
+            synthesize_kwargs["cancel_event"] = cancel_event
         report = (
             self._synthesise_report(
                 query,
                 all_findings,
                 context,
-                timeout_seconds=self._remaining_timeout_seconds(started_at, timeout_seconds),
+                **synthesize_kwargs,
             )
             if all_findings
             # 一条可用 finding 都没有：明确回失败，而不是拿空 findings 去让模型
@@ -206,6 +235,8 @@ class ResearchAgent:
             }
         )
         tokens_used += report.get("tokens", 0)
+        if cancel_event is not None and cancel_event.is_set():
+            return _cancelled_result(len(all_findings))
         if report.get("timed_out"):
             return self._build_timeout_result(
                 query=query,
@@ -285,6 +316,28 @@ class ResearchAgent:
             timed_out=True,
         )
 
+    @staticmethod
+    def _build_cancelled_result(
+        *,
+        query: str,
+        questions: List[str],
+        findings_count: int,
+        total_tokens: int,
+        duration_s: float,
+    ) -> ResearchResult:
+        """Build a terminal result when the caller cancelled the research."""
+        logger.info("[ResearchAgent] cancelled for query: %s", query[:120])
+        return ResearchResult(
+            success=False,
+            report="",
+            sub_questions=questions,
+            findings_count=findings_count,
+            total_tokens=total_tokens,
+            duration_s=duration_s,
+            error="Deep research cancelled",
+            cancelled=True,
+        )
+
     def _call_text_completion(
         self,
         messages: List[Dict[str, Any]],
@@ -292,14 +345,17 @@ class ResearchAgent:
         temperature: float,
         max_tokens: int,
         timeout: int,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run a text-only LLM completion via the shared adapter."""
-        response = self.llm_adapter.call_text(
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=timeout,
-        )
+        kwargs: Dict[str, Any] = {
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "timeout": timeout,
+        }
+        if cancel_event is not None:
+            kwargs["cancel_event"] = cancel_event
+        response = self.llm_adapter.call_text(messages, **kwargs)
         if response.provider == "error":
             raise RuntimeError(response.content or "LLM completion failed")
         return {
@@ -312,6 +368,7 @@ class ResearchAgent:
         query: str,
         context: Optional[Dict[str, Any]],
         timeout_seconds: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Use LLM to decompose a research query into sub-questions."""
         stock_hint = ""
@@ -339,6 +396,7 @@ Return a JSON object:
                 temperature=0.3,
                 max_tokens=400,
                 timeout=step_timeout,
+                cancel_event=cancel_event,
             )
             raw = completion["content"]
             tokens = completion["tokens"]
@@ -361,6 +419,7 @@ Return a JSON object:
         context: Optional[Dict[str, Any]],
         current_tokens: int,
         timeout_seconds: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Research a single sub-question using the agent loop."""
         if timeout_seconds is not None and timeout_seconds <= 0:
@@ -398,6 +457,7 @@ Token budget remaining: ~{remaining_budget}
                 max_steps=4,
                 max_wall_clock_seconds=timeout_seconds,
                 tool_call_timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
             )
             if not result.success and self._looks_like_timeout_error(result.error):
                 return {
@@ -433,6 +493,7 @@ Token budget remaining: ~{remaining_budget}
         findings: List[Dict[str, Any]],
         context: Optional[Dict[str, Any]],
         timeout_seconds: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Synthesise all findings into a coherent research report."""
         findings_text = "\n\n".join(
@@ -467,6 +528,7 @@ Use Markdown formatting.  Be concise but thorough.
                 temperature=0.3,
                 max_tokens=2000,
                 timeout=step_timeout,
+                cancel_event=cancel_event,
             )
             content = completion["content"]
             tokens = completion["tokens"]
@@ -499,3 +561,4 @@ class ResearchResult:
     duration_s: float = 0.0
     error: Optional[str] = None
     timed_out: bool = False
+    cancelled: bool = False

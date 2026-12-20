@@ -470,3 +470,84 @@ def test_orchestrator_runs_stages_without_a_cancel_event() -> None:
     assert technical.calls == 1
     assert decision.calls == 1
     assert technical.seen_cancel_events == [None]
+
+
+def test_research_returns_cancelled_before_calling_the_model() -> None:
+    from src.agent.research import ResearchAgent
+
+    adapter = MagicMock()
+    cancel_event = threading.Event()
+    cancel_event.set()
+    agent = ResearchAgent(tool_registry=MagicMock(), llm_adapter=adapter)
+
+    result = agent.research("研究主题", cancel_event=cancel_event)
+
+    assert result.cancelled is True
+    assert result.success is False
+    assert result.error == "Deep research cancelled"
+    adapter.call_text.assert_not_called()
+
+
+def test_research_forwards_cancel_event_to_decompose_completion() -> None:
+    from src.agent.research import ResearchAgent
+
+    adapter = MagicMock()
+    cancel_event = threading.Event()
+    seen = {}
+
+    def _call_text(messages, **kwargs):
+        seen["cancel_event"] = kwargs.get("cancel_event")
+        cancel_event.set()
+        return SimpleNamespace(
+            provider="openai",
+            content='{"questions": ["q1"]}',
+            usage={"total_tokens": 8},
+        )
+
+    adapter.call_text.side_effect = _call_text
+    agent = ResearchAgent(tool_registry=MagicMock(), llm_adapter=adapter)
+
+    result = agent.research("研究主题", cancel_event=cancel_event)
+
+    assert seen["cancel_event"] is cancel_event
+    assert result.cancelled is True
+    assert result.sub_questions == ["研究主题"]
+    adapter.call_text.assert_called_once()
+
+
+def test_research_treats_cancelled_completion_as_cancelled_not_failure() -> None:
+    from src.agent.research import ResearchAgent
+
+    adapter = MagicMock()
+    cancel_event = threading.Event()
+
+    def _call_text(messages, **kwargs):
+        cancel_event.set()
+        raise LLMCallCancelled("LLM completion cancelled by caller")
+
+    adapter.call_text.side_effect = _call_text
+    agent = ResearchAgent(tool_registry=MagicMock(), llm_adapter=adapter)
+
+    result = agent.research("研究主题", cancel_event=cancel_event)
+
+    assert result.cancelled is True
+    assert result.timed_out is False
+    assert result.success is False
+
+
+def test_llm_adapter_call_text_forwards_cancel_event() -> None:
+    adapter = LLMToolAdapter.__new__(LLMToolAdapter)
+    adapter.call_completion = MagicMock(return_value=LLMResponse(content="ok"))
+    event = threading.Event()
+
+    adapter.call_text([{"role": "user", "content": "hi"}], timeout=5, cancel_event=event)
+
+    adapter.call_completion.assert_called_once_with(
+        [{"role": "user", "content": "hi"}],
+        tools=None,
+        provider=None,
+        temperature=None,
+        max_tokens=None,
+        timeout=5,
+        cancel_event=event,
+    )

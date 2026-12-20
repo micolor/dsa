@@ -27,6 +27,8 @@ export interface ChatStreamRequest extends ChatRequest {
   session_id?: string;
   request_id?: string;
   context?: unknown;
+  /** 重试/重新生成时替换的上一轮 assistant 消息 id（数字字符串）。 */
+  replace_assistant_message_id?: number;
 }
 
 export interface CancelChatStreamResponse {
@@ -80,6 +82,10 @@ export interface ChatMessageMetadata {
   action_executions?: unknown[];
   /** 原始 SSE action_task 事件（kind/summary/task_id/status_endpoint/poll_interval_ms）。 */
   action_tasks?: unknown[];
+  /** Deep Research 持久化消息标记。 */
+  research?: boolean;
+  /** Deep Research 子问题来源。 */
+  research_sources?: string[];
 }
 
 export interface ChatSessionStockContext {
@@ -121,6 +127,22 @@ export interface ResearchResponse {
   sources: string[];
   token_usage: number;
   error?: string | null;
+  cancelled?: boolean;
+  request_id?: string | null;
+  session_id?: string | null;
+  user_message_id?: number | null;
+  assistant_message_id?: number | null;
+}
+
+export interface ResearchOptions {
+  sessionId?: string;
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
+export interface ResearchCancelResponse {
+  accepted: boolean;
+  request_id: string;
 }
 
 export const agentApi = {
@@ -176,14 +198,31 @@ export const agentApi = {
     }
     return { success: true };
   },
-  async research(question: string, stockCode?: string): Promise<ResearchResponse> {
+  async research(
+    question: string,
+    stockCode?: string,
+    options?: ResearchOptions,
+  ): Promise<ResearchResponse> {
     const response = await apiClient.post<ResearchResponse>(
       '/api/v1/agent/research',
       {
         question,
         ...(stockCode ? { stock_code: stockCode } : {}),
+        ...(options?.sessionId ? { session_id: options.sessionId } : {}),
+        ...(options?.requestId ? { request_id: options.requestId } : {}),
       },
-      { timeout: 200000 },
+      {
+        timeout: 200000,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      },
+    );
+    return response.data;
+  },
+  async cancelResearch(requestId: string): Promise<ResearchCancelResponse> {
+    const response = await apiClient.post<ResearchCancelResponse>(
+      `/api/v1/agent/research/${encodeURIComponent(requestId)}/cancel`,
+      {},
+      { timeout: 15000 },
     );
     return response.data;
   },

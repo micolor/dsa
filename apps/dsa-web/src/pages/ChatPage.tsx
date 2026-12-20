@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 import apiClient from '../api';
-import { agentApi } from '../api/agent';
+import { agentApi, isAbortError } from '../api/agent';
 import { systemConfigApi } from '../api/systemConfig';
 import { Badge, Button, ConfirmDialog, Dialog, EmptyState, InlineAlert, ListItemRow, ScrollArea, Tooltip, useToastSync } from '../components/common';
 import { createParsedApiError, getParsedApiError } from '../api/error';
@@ -162,6 +162,27 @@ const findPreviousUserMessage = (messages: Message[], index: number): Message | 
     if (messages[i].role === 'user') return messages[i];
   }
   return null;
+};
+
+const getMessageReplayImage = (msg: Message | null): PendingChatImage | null => {
+  if (!msg?.imageBase64 || !msg.imageMime) return null;
+  return {
+    dataUrl: msg.imageDataUrl ?? `data:${msg.imageMime};base64,${msg.imageBase64}`,
+    base64: msg.imageBase64,
+    mime: msg.imageMime,
+  };
+};
+
+const getMessageReplaySkillIds = (msg: Message): string[] | undefined => {
+  if (Array.isArray(msg.skills)) return msg.skills;
+  return undefined;
+};
+
+const toPersistedAssistantMessageId = (msg: Message): number | undefined => {
+  const normalized = msg.id.trim();
+  if (!/^[1-9]\d*$/.test(normalized)) return undefined;
+  const numeric = Number(normalized);
+  return Number.isSafeInteger(numeric) ? numeric : undefined;
 };
 
 const formatTokenCount = (tokens: number): string => {
@@ -613,6 +634,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const [researchQuestion, setResearchQuestion] = useState('');
   const [researchStockCode, setResearchStockCode] = useState('');
   const [researchLoading, setResearchLoading] = useState(false);
+  const [researchCancelling, setResearchCancelling] = useState(false);
   const [researchResult, setResearchResult] = useState<ResearchResponse | null>(null);
   const [researchError, setResearchError] = useState<string | null>(null);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>([]);
@@ -663,6 +685,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const pendingScrollBehaviorRef = useRef<ScrollBehavior>('auto');
   const agentStatusRequestIdRef = useRef(0);
   const researchRequestIdRef = useRef(0);
+  const researchActiveRef = useRef<{ requestId: string; controller: AbortController } | null>(null);
   // 显式清空 activeStockContext（新建/切换会话）后，跳过同一 sessionId 下的即时回填，
   // 等新会话加载或用户发出下一轮再恢复；真实切换会换成新的 sessionId。
   const skipStockRestoreSessionRef = useRef<string | null>(null);
@@ -829,6 +852,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       setSessionStockContext?: (targetSessionId: string, context: ActiveStockContext | null) => void;
     }
   ).setSessionStockContext;
+  const refreshSessionDetailAction = (
+    chatStore as unknown as {
+      refreshSessionDetail?: (targetSessionId: string) => Promise<void>;
+    }
+  ).refreshSessionDetail;
 
   const [sessionSearchInput, setSessionSearchInput] = useState(storeSessionsQuery);
   const hasSessionQuery = (storeSessionsQuery || sessionSearchInput).trim().length > 0;
@@ -1380,48 +1408,137 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     }
   }, [loadSessions, pendingRenameSession, renameInput, renameSaving, t, updateChatSessionRequest]);
 
+  const cancelActiveResearch = useCallback(() => {
+    const active = researchActiveRef.current;
+    if (!active) return;
+    researchActiveRef.current = null;
+    void agentApi.cancelResearch(active.requestId).catch(() => undefined);
+    active.controller.abort();
+  }, []);
+
   const openDeepResearch = useCallback(() => {
+    cancelActiveResearch();
     researchRequestIdRef.current += 1;
     setResearchQuestion('');
     setResearchStockCode(activeStockCode ? normalizeStockCode(activeStockCode) : '');
     setResearchResult(null);
     setResearchError(null);
     setResearchLoading(false);
+    setResearchCancelling(false);
     setResearchOpen(true);
-  }, [activeStockCode]);
+  }, [activeStockCode, cancelActiveResearch]);
 
   const closeDeepResearch = useCallback(() => {
+    cancelActiveResearch();
     researchRequestIdRef.current += 1;
     setResearchOpen(false);
     setResearchLoading(false);
-  }, []);
+    setResearchCancelling(false);
+  }, [cancelActiveResearch]);
 
   const handleRunResearch = useCallback(async () => {
     const question = researchQuestion.trim();
     if (!question || researchLoading) return;
-    const requestId = ++researchRequestIdRef.current;
+    const guardId = ++researchRequestIdRef.current;
+    const requestId = `research-${Date.now()}-${guardId}`;
+    const controller = new AbortController();
+    researchActiveRef.current = { requestId, controller };
     const stockCode = researchStockCode.trim()
       ? normalizeStockCode(researchStockCode.trim())
       : undefined;
     setResearchLoading(true);
+    setResearchCancelling(false);
     setResearchError(null);
     setResearchResult(null);
     try {
-      const response = await agentApi.research(question, stockCode || undefined);
-      if (!isMountedRef.current || researchRequestIdRef.current !== requestId) return;
+      const response = await agentApi.research(question, stockCode || undefined, {
+        sessionId: sessionId || undefined,
+        requestId,
+        signal: controller.signal,
+      });
+      if (!isMountedRef.current || researchRequestIdRef.current !== guardId) return;
       setResearchResult(response);
-      if (!response.success) {
+      if (response.cancelled) {
+        setResearchError(null);
+      } else if (!response.success) {
         setResearchError(response.error || t('chat.deepResearchFailed'));
+      } else if (response.session_id) {
+        // 报告已写入当前对话：刷新消息与侧边栏，关闭弹窗后仍可看到并继续追问。
+        void refreshSessionDetailAction?.(response.session_id);
+        void loadSessions();
       }
     } catch (error: unknown) {
-      if (!isMountedRef.current || researchRequestIdRef.current !== requestId) return;
+      if (!isMountedRef.current || researchRequestIdRef.current !== guardId) return;
+      if (isAbortError(error)) {
+        setResearchResult({
+          success: false,
+          content: '',
+          sources: [],
+          token_usage: 0,
+          error: 'Deep research cancelled',
+          cancelled: true,
+          request_id: requestId,
+        });
+        setResearchError(null);
+        return;
+      }
       setResearchError(getParsedApiError(error).message || t('chat.deepResearchFailed'));
     } finally {
-      if (isMountedRef.current && researchRequestIdRef.current === requestId) {
+      if (researchActiveRef.current?.requestId === requestId) {
+        researchActiveRef.current = null;
+      }
+      if (isMountedRef.current && researchRequestIdRef.current === guardId) {
         setResearchLoading(false);
+        setResearchCancelling(false);
       }
     }
-  }, [researchLoading, researchQuestion, researchStockCode, t]);
+  }, [
+    loadSessions,
+    researchLoading,
+    researchQuestion,
+    researchStockCode,
+    refreshSessionDetailAction,
+    sessionId,
+    t,
+  ]);
+
+  const handleCancelResearch = useCallback(async () => {
+    const active = researchActiveRef.current;
+    if (!active || researchCancelling) return;
+    setResearchCancelling(true);
+    try {
+      const response = await agentApi.cancelResearch(active.requestId);
+      if (!response.accepted) {
+        active.controller.abort();
+      }
+    } catch {
+      // 取消接口不可用时退化为中断本地请求，避免按钮无响应。
+      active.controller.abort();
+    }
+  }, [researchCancelling]);
+
+  useEffect(() => () => {
+    cancelActiveResearch();
+  }, [cancelActiveResearch]);
+
+  const handleContinueResearch = useCallback(() => {
+    const savedSessionId = researchResult?.session_id;
+    setResearchOpen(false);
+    setResearchLoading(false);
+    setResearchCancelling(false);
+    if (savedSessionId) {
+      void refreshSessionDetailAction?.(savedSessionId);
+      void loadSessions();
+    }
+    // 等 Dialog 的焦点陷阱卸载后再把焦点交给输入框，避免刚聚焦就被恢复逻辑抢走。
+    window.setTimeout(() => {
+      if (!isMountedRef.current) return;
+      const textarea = inputTextareaRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      textarea.scrollIntoView?.({ block: 'nearest' });
+    }, 0);
+  }, [loadSessions, refreshSessionDetailAction, researchResult]);
 
   const clearSessionSearch = useCallback(() => {
     setSessionSearchInput('');
@@ -1528,17 +1645,30 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       overrideMessage?: string,
       overrideSkillIds?: string[] | null,
       overrideStockContext?: ActiveStockContext,
-      options?: { queuedImage?: PendingChatImage | null; fromQueue?: boolean },
+      options?: {
+        queuedImage?: PendingChatImage | null;
+        fromQueue?: boolean;
+        overrideImage?: PendingChatImage | null;
+        replaceAssistantMessageId?: number;
+        keepComposer?: boolean;
+      },
     ) => {
       const fromQueue = options?.fromQueue === true;
+      const keepComposer = options?.keepComposer === true;
+      const hasOverrideImage = options !== undefined
+        && Object.prototype.hasOwnProperty.call(options, 'overrideImage');
       const msgText = (overrideMessage ?? input).trim();
-      const imageForSend = fromQueue ? (options?.queuedImage ?? null) : pendingImage;
+      const imageForSend = fromQueue
+        ? (options?.queuedImage ?? null)
+        : hasOverrideImage
+          ? (options?.overrideImage ?? null)
+          : pendingImage;
       // 只贴图不打字是受支持的一轮（后端为此把 message 改成可选），所以不能在这里用空文本拦掉。
       if ((!msgText && !imageForSend) || loading || !agentAvailable || !agentStatus) return;
       // 悬浮面板已有自己的首屏引导，这条「向 AI 询问个股分析」的整页提示会浮在
       // 页面右上角、盖在面板外面，第一次发送时看起来像是弹错了地方。
       if (!isDock) showIntroToast();
-      if (overrideMessage !== undefined && !fromQueue) {
+      if (overrideMessage !== undefined && !fromQueue && !keepComposer) {
         setInput(msgText);
       }
       const requestedSkillIds = overrideSkillIds !== undefined
@@ -1590,6 +1720,9 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           : {}),
         // 有图才带这两个字段（后端要求成对）
         ...(imageForSend ? { image_base64: imageForSend.base64, image_mime: imageForSend.mime } : {}),
+        ...(options?.replaceAssistantMessageId
+          ? { replace_assistant_message_id: options.replaceAssistantMessageId }
+          : {}),
         context: contextForSend ?? undefined,
       };
       // 后端在流开始之前完成读图，所以 accepted 到达即意味着读图阶段结束。
@@ -1614,7 +1747,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             setActiveStockCode(nextActiveStockContext.stock_code);
             setSessionStockContextAction?.(sessionId, nextActiveStockContext);
           }
-          if (!fromQueue) {
+          if (!fromQueue && !keepComposer) {
             // 回复生成期间输入框保持可编辑：只有输入框里仍然是本轮刚发的内容时才清空，
             // 否则会把用户已经在为下一轮输入的草稿一起擦掉。
             setInput((current) => (current.trim() === msgText ? '' : current));
@@ -1629,6 +1762,18 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     },
     [activeStockContext, agentAvailable, agentStatus, getSkillNames, input, isDock, loading, normalizeSelectedSkillIds, pendingImage, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, setSessionStockContextAction, showIntroToast, startStream, stockIndex],
   );
+
+  const handleReplayTurn = useCallback((assistantMessage: Message, userMessage: Message) => {
+    if (loading || !agentAvailable || !agentStatus) return;
+    const replayImage = getMessageReplayImage(userMessage);
+    if (!userMessage.content.trim() && !replayImage) return;
+    const replaceAssistantMessageId = toPersistedAssistantMessageId(assistantMessage);
+    void handleSend(userMessage.content, getMessageReplaySkillIds(userMessage), undefined, {
+      overrideImage: replayImage,
+      keepComposer: true,
+      ...(replaceAssistantMessageId ? { replaceAssistantMessageId } : {}),
+    });
+  }, [agentAvailable, agentStatus, handleSend, loading]);
 
   const handleQueueMessage = useCallback(() => {
     const msgText = input.trim();
@@ -2837,7 +2982,17 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                 const skillLabel = getMessageSkillLabel(msg);
                 const runtimeMetaParts = msg.role === 'assistant' ? buildRuntimeMetaParts(msg, t) : [];
                 const failedReply = isFailedAssistantReply(msg);
-                const previousUserMessage = failedReply ? findPreviousUserMessage(messages, msgIndex) : null;
+                const previousUserMessage = msg.role === 'assistant'
+                  ? findPreviousUserMessage(messages, msgIndex)
+                  : null;
+                const replayableUserMessage = previousUserMessage
+                  && (previousUserMessage.content.trim().length > 0
+                    || Boolean(getMessageReplayImage(previousUserMessage)));
+                const canRegenerate = msg.role === 'assistant'
+                  && !failedReply
+                  && !msg.research
+                  && msgIndex === messages.length - 1
+                  && Boolean(replayableUserMessage);
                 return (
                 <div
                   key={msg.id}
@@ -2857,8 +3012,18 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                         : 'flex-1 chat-message-ai'
                     )}
                   >
-                    {msg.role === 'assistant' && (skillLabel || msg.backend) && (
+                    {msg.role === 'assistant' && (skillLabel || msg.backend || msg.research) && (
                       <div className="mb-2 flex flex-wrap gap-2">
+                        {msg.research ? (
+                          <Badge
+                            variant="info"
+                            className="chat-skill-badge shadow-none"
+                            aria-label={t('chat.deepResearchBadge')}
+                          >
+                            <Sparkles className="w-3 h-3" aria-hidden="true" />
+                            {t('chat.deepResearchBadge')}
+                          </Badge>
+                        ) : null}
                         {skillLabel ? <Badge variant="info" className="chat-skill-badge shadow-none" aria-label={`技能 ${skillLabel}`}>
                           <svg
                             className="w-3 h-3"
@@ -2934,15 +3099,29 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                             type="button"
                             onClick={() => {
                               if (previousUserMessage) {
-                                void handleSend(previousUserMessage.content);
+                                handleReplayTurn(msg, previousUserMessage);
                               }
                             }}
-                            disabled={!agentAvailable || loading || !previousUserMessage}
+                            disabled={!agentAvailable || loading || !replayableUserMessage}
                             aria-label={t('chat.retryLast')}
                             className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-surface/30 px-2.5 py-1 text-xs text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                             {t('common.retry')}
+                          </button>
+                        </div>
+                      )}
+                      {canRegenerate && previousUserMessage && (
+                        <div className="mb-2 mt-1 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleReplayTurn(msg, previousUserMessage)}
+                            disabled={!agentAvailable || loading || !replayableUserMessage}
+                            aria-label={t('chat.regenerateAria')}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 bg-surface/30 px-2.5 py-1 text-xs text-secondary-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                            {t('chat.regenerate')}
                           </button>
                         </div>
                       )}
@@ -3537,6 +3716,17 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             >
               {t('chat.deepResearchClose')}
             </Button>
+            {researchLoading && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={researchCancelling}
+                onClick={() => void handleCancelResearch()}
+              >
+                {researchCancelling ? t('chat.deepResearchCancelling') : t('chat.deepResearchStop')}
+              </Button>
+            )}
             <Button
               type="submit"
               variant="primary"
@@ -3561,6 +3751,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             {t('chat.deepResearchRunningHint')}
           </div>
         )}
+        {researchResult?.cancelled && (
+          <div
+            role="status"
+            className="rounded-xl border border-border/60 bg-surface/30 px-3 py-2 text-xs text-secondary-text"
+          >
+            {t('chat.deepResearchCancelled')}
+          </div>
+        )}
         {researchResult?.success && (
           <section
             aria-label={t('chat.deepResearchResultTitle')}
@@ -3574,6 +3772,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                 <span className="text-[11px] text-muted-text">
                   {formatUiText(t('chat.deepResearchTokens'), { tokens: researchResult.token_usage })}
                 </span>
+                {researchResult.session_id ? (
+                  <span className="text-[11px] text-muted-text">
+                    {t('chat.deepResearchSaved')}
+                  </span>
+                ) : null}
               </div>
               <button
                 type="button"
@@ -3603,6 +3806,18 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     <li key={`${index}-${source}`}>{source}</li>
                   ))}
                 </ul>
+              </div>
+            )}
+            {researchResult.session_id && researchResult.session_id === sessionId && (
+              <div className="flex justify-end border-t border-border/50 pt-3">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleContinueResearch}
+                >
+                  {t('chat.deepResearchContinue')}
+                </Button>
               </div>
             )}
           </section>

@@ -177,4 +177,49 @@ describe('agentApi', () => {
       { timeout: 200000 },
     );
   });
+
+  it('sends session id, request id, and abort signal for Deep Research', async () => {
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        content: 'report',
+        sources: [],
+        token_usage: 10,
+        session_id: 'session-1',
+        assistant_message_id: 12,
+      },
+    });
+    const controller = new AbortController();
+
+    const result = await agentApi.research('分析 AI 算力产业链', '600519', {
+      sessionId: 'session-1',
+      requestId: 'research-1',
+      signal: controller.signal,
+    });
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/agent/research',
+      {
+        question: '分析 AI 算力产业链',
+        stock_code: '600519',
+        session_id: 'session-1',
+        request_id: 'research-1',
+      },
+      { timeout: 200000, signal: controller.signal },
+    );
+    expect(result.assistant_message_id).toBe(12);
+  });
+
+  it('requests cooperative cancellation for Deep Research', async () => {
+    post.mockResolvedValueOnce({ data: { accepted: true, request_id: 'research-1' } });
+
+    const result = await agentApi.cancelResearch('research/1');
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/v1/agent/research/research%2F1/cancel',
+      {},
+      { timeout: 15000 },
+    );
+    expect(result.accepted).toBe(true);
+  });
 });

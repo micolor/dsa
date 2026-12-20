@@ -1405,3 +1405,183 @@ def test_sync_chat_persists_basic_metadata_and_active_stock(tmp_path: Path) -> N
     session_meta = db.get_conversation_session_meta(session_id)
     assert session_meta["active_stock_code"] == "600519"
     assert session_meta["active_stock_name"] == "贵州茅台"
+
+
+def _research_config():
+    return SimpleNamespace(
+        agent_backend="litellm",
+        is_agent_available=lambda: True,
+        agent_deep_research_budget=30000,
+        agent_deep_research_timeout=180,
+    )
+
+
+def test_research_persists_successful_report_into_session(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'research.db'}")
+    service = AgentChatSessionService(db)
+    result = SimpleNamespace(
+        success=True,
+        report="## research report",
+        sub_questions=["q1", "q2"],
+        total_tokens=123,
+        error=None,
+        timed_out=False,
+        cancelled=False,
+    )
+    research_agent = MagicMock()
+    research_agent.research.return_value = result
+
+    with patch("api.v1.endpoints.agent.get_config", return_value=_research_config()), \
+         patch("src.agent.research.ResearchAgent", return_value=research_agent), \
+         patch("src.agent.factory.get_tool_registry", return_value=MagicMock()), \
+         patch("src.agent.llm_adapter.LLMToolAdapter", return_value=MagicMock()), \
+         patch("api.v1.endpoints.agent.AgentChatSessionService", return_value=service):
+        response = asyncio.run(
+            agent_endpoint.agent_research(
+                agent_endpoint.ResearchRequest(
+                    question="为什么景气度向上",
+                    stock_code="600519",
+                    session_id="research-session",
+                    request_id="research-req-1",
+                )
+            )
+        )
+
+    assert response.success is True
+    assert response.session_id == "research-session"
+    assert response.user_message_id is not None
+    assert response.assistant_message_id is not None
+    assert response.request_id == "research-req-1"
+    messages = db.get_conversation_messages("research-session")
+    assert [message["content"] for message in messages] == [
+        "为什么景气度向上",
+        "## research report",
+    ]
+    metadata = db.get_conversation_message_metadata_map("research-session")
+    assert metadata[response.user_message_id]["research"] is True
+    assert metadata[response.assistant_message_id]["research"] is True
+    assert metadata[response.assistant_message_id]["research_sources"] == [
+        "Sub-question 1: q1",
+        "Sub-question 2: q2",
+    ]
+    assert metadata[response.assistant_message_id]["total_tokens"] == 123
+    assert db.get_conversation_session_meta("research-session")["active_stock_code"] == "600519"
+
+
+def test_research_cancelled_result_is_not_persisted(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'research-cancelled.db'}")
+    service = AgentChatSessionService(db)
+    result = SimpleNamespace(
+        success=False,
+        report="",
+        sub_questions=["q1"],
+        total_tokens=0,
+        error="Deep research cancelled",
+        timed_out=False,
+        cancelled=True,
+    )
+    research_agent = MagicMock()
+    research_agent.research.return_value = result
+
+    with patch("api.v1.endpoints.agent.get_config", return_value=_research_config()), \
+         patch("src.agent.research.ResearchAgent", return_value=research_agent), \
+         patch("src.agent.factory.get_tool_registry", return_value=MagicMock()), \
+         patch("src.agent.llm_adapter.LLMToolAdapter", return_value=MagicMock()), \
+         patch("api.v1.endpoints.agent.AgentChatSessionService", return_value=service):
+        response = asyncio.run(
+            agent_endpoint.agent_research(
+                agent_endpoint.ResearchRequest(
+                    question="为什么景气度向上",
+                    session_id="research-cancel-session",
+                )
+            )
+        )
+
+    assert response.success is False
+    assert response.cancelled is True
+    assert response.session_id is None
+    assert db.get_conversation_messages("research-cancel-session") == []
+    assert db.get_conversation_message_metadata_map("research-cancel-session") == {}
+    assert db.get_conversation_session_meta("research-cancel-session")["active_stock_code"] is None
+
+
+def test_research_cancel_endpoint_signals_active_request() -> None:
+    event = threading.Event()
+    request_id = "research-cancel-endpoint"
+    with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+        agent_endpoint._ACTIVE_RESEARCH[request_id] = event
+    try:
+        accepted = asyncio.run(agent_endpoint.cancel_agent_research(request_id))
+        missing = asyncio.run(agent_endpoint.cancel_agent_research("missing-request"))
+    finally:
+        with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+            agent_endpoint._ACTIVE_RESEARCH.pop(request_id, None)
+
+    assert accepted.accepted is True
+    assert accepted.request_id == request_id
+    assert event.is_set()
+    assert missing.accepted is False
+
+
+def test_research_rejects_duplicate_active_request_id() -> None:
+    event = threading.Event()
+    request_id = "research-duplicate"
+    with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+        agent_endpoint._ACTIVE_RESEARCH[request_id] = event
+    try:
+        with patch("api.v1.endpoints.agent.get_config", return_value=_research_config()), \
+             pytest.raises(Exception) as exc_info:
+            asyncio.run(
+                agent_endpoint.agent_research(
+                    agent_endpoint.ResearchRequest(
+                        question="why",
+                        request_id=request_id,
+                    )
+                )
+            )
+    finally:
+        with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+            agent_endpoint._ACTIVE_RESEARCH.pop(request_id, None)
+
+    assert getattr(exc_info.value, "status_code", None) == 409
+
+
+def test_stream_replacement_deletes_previous_turn_before_preparing_new_turn(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'replace.db'}")
+    session_id = "replace-stream-session"
+    db.save_conversation_message(session_id, "user", "first question")
+    db.save_conversation_message(session_id, "assistant", "first answer")
+    old_user_id = db.save_conversation_message(session_id, "user", "retry question")
+    old_assistant_id = db.save_conversation_message(session_id, "assistant", "[分析失败] 上游超时")
+    session_service = AgentChatSessionService(db)
+    executor = _executor(_result(backend="litellm"))
+
+    async def exercise() -> list[dict]:
+        with patch("api.v1.endpoints.agent.asyncio.to_thread", side_effect=_immediate_to_thread), \
+             patch("api.v1.endpoints.agent.get_config", return_value=_litellm_config()), \
+             patch("api.v1.endpoints.agent._build_executor", return_value=executor):
+            response = await agent_endpoint.agent_chat_stream(
+                agent_endpoint.ChatRequest(
+                    message="retry question",
+                    session_id=session_id,
+                    request_id="replace-stream-request",
+                    replace_assistant_message_id=old_assistant_id,
+                ),
+                session_service=session_service,
+            )
+            return [
+                json.loads(chunk.removeprefix("data: ").strip())
+                async for chunk in response.body_iterator
+            ]
+
+    events = asyncio.run(exercise())
+
+    assert [event["type"] for event in events] == ["accepted", "done"]
+    executor.prepare_turn.assert_called_once()
+    remaining = db.get_conversation_messages(session_id)
+    assert [message["content"] for message in remaining] == [
+        "first question",
+        "first answer",
+    ]
+    remaining_ids = {int(message["id"]) for message in remaining}
+    assert remaining_ids.isdisjoint({old_user_id, old_assistant_id})

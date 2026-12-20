@@ -280,7 +280,7 @@
           "Agent"
         ],
         "summary": "List Chat Sessions",
-        "description": "获取聊天会话列表\n\nArgs:\n    limit: Maximum number of sessions to return.\n    user_id: Optional platform-prefixed user identifier for session\n        isolation.  When provided, only sessions whose session_id\n        starts with this prefix are returned.  The value must\n        include the platform prefix, e.g. ``telegram_12345``,\n        ``feishu_ou_abc``.",
+        "description": "获取聊天会话列表\n\nArgs:\n    limit: Maximum number of sessions to return.\n    user_id: Optional platform-prefixed user identifier for session\n        isolation.  When provided, only sessions whose session_id\n        starts with this prefix are returned.  The value must\n        include the platform prefix, e.g. ``telegram_12345``,\n        ``feishu_ou_abc``.\n    q: Optional case-insensitive substring filter on title or session id.",
         "operationId": "list_chat_sessions_api_v1_agent_chat_sessions_get",
         "parameters": [
           {
@@ -307,6 +307,22 @@
                 }
               ],
               "title": "User Id"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
             }
           }
         ],
@@ -335,12 +351,61 @@
       }
     },
     "/api/v1/agent/chat/sessions/{session_id}": {
+      "patch": {
+        "tags": [
+          "Agent"
+        ],
+        "summary": "Update Chat Session",
+        "description": "Update a session's custom title or pinned state.",
+        "operationId": "update_chat_session_api_v1_agent_chat_sessions__session_id__patch",
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Session Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "get": {
         "tags": [
           "Agent"
         ],
         "summary": "Get Chat Session Messages",
-        "description": "获取单个会话的完整消息",
+        "description": "获取单个会话最近的 limit 条消息（按时间正序）",
         "operationId": "get_chat_session_messages_api_v1_agent_chat_sessions__session_id__get",
         "parameters": [
           {
@@ -472,7 +537,7 @@
           "Agent"
         ],
         "summary": "Agent Research",
-        "description": "Run a deep-research query via the ResearchAgent.\n\nSimilar to the ``/research`` bot command but exposed as a REST endpoint.",
+        "description": "Run a deep-research query via the ResearchAgent.\n\nSimilar to the ``/research`` bot command but exposed as a REST endpoint.\nWhen ``session_id`` is supplied, a successful report is appended to that\nchat session so it survives refresh and can be followed up on.",
         "operationId": "agent_research_api_v1_agent_research_post",
         "requestBody": {
           "content": {
@@ -491,6 +556,49 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ResearchResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/agent/research/{request_id}/cancel": {
+      "post": {
+        "tags": [
+          "Agent"
+        ],
+        "summary": "Cancel Agent Research",
+        "description": "Request cooperative cancellation of an in-flight Deep Research task.",
+        "operationId": "cancel_agent_research_api_v1_agent_research__request_id__cancel_post",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchCancelResponse"
                 }
               }
             }
@@ -14660,6 +14768,18 @@
             ],
             "title": "Context"
           },
+          "replace_assistant_message_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replace Assistant Message Id"
+          },
           "image_base64": {
             "anyOf": [
               {
@@ -23474,6 +23594,24 @@
         "title": "ReportSummary",
         "description": "报告概览区"
       },
+      "ResearchCancelResponse": {
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "title": "Accepted"
+          },
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "accepted",
+          "request_id"
+        ],
+        "title": "ResearchCancelResponse"
+      },
       "ResearchRequest": {
         "properties": {
           "question": {
@@ -23490,6 +23628,31 @@
               }
             ],
             "title": "Stock Code"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 100
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
           }
         },
         "type": "object",
@@ -23530,6 +23693,55 @@
               }
             ],
             "title": "Error"
+          },
+          "cancelled": {
+            "type": "boolean",
+            "title": "Cancelled",
+            "default": false
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "user_message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Message Id"
+          },
+          "assistant_message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assistant Message Id"
           }
         },
         "type": "object",
@@ -24573,6 +24785,22 @@
               }
             ],
             "title": "Last Active"
+          },
+          "pinned": {
+            "type": "boolean",
+            "title": "Pinned",
+            "default": false
+          },
+          "custom_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Title"
           }
         },
         "type": "object",
@@ -24624,6 +24852,20 @@
               }
             ],
             "title": "Selected Skill Ids"
+          },
+          "active_stock": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Stock"
           }
         },
         "type": "object",
@@ -24631,6 +24873,35 @@
           "selected_skill_ids"
         ],
         "title": "SessionStateResponse"
+      },
+      "SessionUpdateRequest": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 120
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "pinned": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned"
+          }
+        },
+        "type": "object",
+        "title": "SessionUpdateRequest"
       },
       "SessionsResponse": {
         "properties": {

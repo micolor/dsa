@@ -29,6 +29,7 @@ const {
   mockUpdateChatSession,
   mockSendChat,
   mockResearch,
+  mockCancelResearch,
   mockGetSystemConfig,
   mockUpdateSystemConfig,
   mockGetWatchlist,
@@ -46,6 +47,7 @@ const {
   mockUpdateChatSession: vi.fn(),
   mockSendChat: vi.fn(),
   mockResearch: vi.fn(),
+  mockCancelResearch: vi.fn(),
   mockGetSystemConfig: vi.fn(),
   mockUpdateSystemConfig: vi.fn(),
   mockGetWatchlist: vi.fn(),
@@ -73,6 +75,7 @@ const mockClearCompletionBadge = vi.fn();
 const mockStartNewChat = vi.fn();
 const mockSetSessionsQuery = vi.fn();
 const mockSetSessionStockContext = vi.fn();
+const mockRefreshSessionDetail = vi.fn();
 
 const mockStoreState = {
   messages: [] as Message[],
@@ -105,6 +108,7 @@ const mockStoreState = {
   clearCompletionBadge: mockClearCompletionBadge,
   setSessionsQuery: mockSetSessionsQuery,
   setSessionStockContext: mockSetSessionStockContext,
+  refreshSessionDetail: mockRefreshSessionDetail,
 };
 
 vi.mock('../../api/agent', () => ({
@@ -115,7 +119,14 @@ vi.mock('../../api/agent', () => ({
     updateChatSession: mockUpdateChatSession,
     sendChat: mockSendChat,
     research: mockResearch,
+    cancelResearch: mockCancelResearch,
   },
+  isAbortError: (error: unknown) => (
+    typeof error === 'object'
+    && error !== null
+    && 'name' in error
+    && (error as { name?: string }).name === 'AbortError'
+  ),
 }));
 
 vi.mock('../../api/systemConfig', () => ({
@@ -266,6 +277,8 @@ beforeEach(() => {
   mockDeleteChatSession.mockResolvedValue(undefined);
   mockUpdateChatSession.mockResolvedValue(undefined);
   mockSendChat.mockResolvedValue({ success: true });
+  mockCancelResearch.mockResolvedValue({ accepted: true, request_id: 'research-request' });
+  mockRefreshSessionDetail.mockResolvedValue(undefined);
   mockGetWatchlist.mockResolvedValue([]);
   mockGetSystemConfig.mockResolvedValue({
     configVersion: 'cfg-v1',
@@ -2816,7 +2829,15 @@ describe('ChatPage', () => {
     });
     fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
 
-    await waitFor(() => expect(mockResearch).toHaveBeenCalledWith('分析 AI 算力产业链', '600519'));
+    await waitFor(() => expect(mockResearch).toHaveBeenCalledWith(
+      '分析 AI 算力产业链',
+      '600519',
+      expect.objectContaining({
+        sessionId: 'session-1',
+        requestId: expect.stringMatching(/^research-/),
+        signal: expect.any(AbortSignal),
+      }),
+    ));
     expect(await within(dialog).findByText('研究结论')).toBeInTheDocument();
     expect(within(dialog).getByText('消耗 1234 tokens')).toBeInTheDocument();
     expect(within(dialog).getByText('Sub-question 1: 行业景气度')).toBeInTheDocument();
@@ -2853,6 +2874,118 @@ describe('ChatPage', () => {
 
     expect(await within(dialog).findByText('Deep research timed out after 180s')).toBeInTheDocument();
     expect(within(dialog).queryByText('研究结果')).not.toBeInTheDocument();
+  });
+
+  it('persists a completed Deep Research report and offers to continue the conversation', async () => {
+    mockResearch.mockResolvedValue({
+      success: true,
+      content: '## 研究结论\n\n景气度向上。',
+      sources: ['Sub-question 1: 行业景气度'],
+      token_usage: 900,
+      session_id: 'session-1',
+      user_message_id: 100,
+      assistant_message_id: 101,
+      request_id: 'research-1',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '打开深度研究' });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '深度研究' });
+    fireEvent.change(within(dialog).getByLabelText('研究问题'), {
+      target: { value: '分析 AI 算力产业链' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
+
+    expect(await within(dialog).findByText('已保存到当前对话')).toBeInTheDocument();
+    expect(mockRefreshSessionDetail).toHaveBeenCalledWith('session-1');
+    expect(mockLoadSessions).toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '继续追问' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '深度研究' })).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByPlaceholderText(/分析 600519/)).toHaveFocus();
+    });
+  });
+
+  it('cancels an in-flight Deep Research request from the dialog', async () => {
+    const deferred = createDeferred<{
+      success: boolean;
+      content: string;
+      sources: string[];
+      token_usage: number;
+      error?: string;
+      cancelled?: boolean;
+    }>();
+    mockResearch.mockReturnValue(deferred.promise);
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '打开深度研究' });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '深度研究' });
+    fireEvent.change(within(dialog).getByLabelText('研究问题'), {
+      target: { value: '分析 AI 算力产业链' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
+
+    const stopButton = await within(dialog).findByRole('button', { name: '停止研究' });
+    fireEvent.click(stopButton);
+    await waitFor(() => expect(mockCancelResearch).toHaveBeenCalledTimes(1));
+
+    deferred.resolve({
+      success: false,
+      content: '',
+      sources: [],
+      token_usage: 0,
+      error: 'Deep research cancelled',
+      cancelled: true,
+    });
+
+    expect(await within(dialog).findByText('已取消深度研究。')).toBeInTheDocument();
+    expect(within(dialog).queryByText('Deep research cancelled')).not.toBeInTheDocument();
+  });
+
+  it('cancels an in-flight Deep Research request when the dialog is closed', async () => {
+    const deferred = createDeferred<Record<string, unknown>>();
+    mockResearch.mockReturnValue(deferred.promise);
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '打开深度研究' });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '深度研究' });
+    fireEvent.change(within(dialog).getByLabelText('研究问题'), {
+      target: { value: '分析 AI 算力产业链' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
+    await within(dialog).findByRole('button', { name: '停止研究' });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭窗口' }));
+
+    await waitFor(() => expect(mockCancelResearch).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('dialog', { name: '深度研究' })).not.toBeInTheDocument();
   });
 });
 
@@ -4241,6 +4374,110 @@ describe('ChatPage action execution and task cards', () => {
         expect.any(Object),
       );
     });
+  });
+
+  it('retries a failed reply with its original image and replaces the persisted turn', async () => {
+    mockStoreState.messages = [
+      {
+        id: '10',
+        role: 'user',
+        content: '',
+        imageBase64: 'QUJD',
+        imageMime: 'image/png',
+        imageDataUrl: 'data:image/png;base64,QUJD',
+      },
+      { id: '11', role: 'assistant', content: '[分析失败] 上游超时' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const retryButton = await screen.findByRole('button', { name: '重试上一条' });
+    await waitFor(() => expect(retryButton).toBeEnabled());
+    fireEvent.click(retryButton);
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: '',
+          image_base64: 'QUJD',
+          image_mime: 'image/png',
+          replace_assistant_message_id: 11,
+        }),
+        expect.objectContaining({
+          imageDataUrl: 'data:image/png;base64,QUJD',
+        }),
+      );
+    });
+  });
+
+  it('regenerates the latest successful reply without clearing the composer draft', async () => {
+    mockStoreState.messages = [
+      { id: '20', role: 'user', content: '请分析 600519' },
+      { id: '21', role: 'assistant', content: '趋势偏强' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByPlaceholderText(/分析 600519/);
+    fireEvent.change(input, { target: { value: '下一轮草稿' } });
+    fireEvent.click(await screen.findByRole('button', { name: '重新生成这条回复' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: '请分析 600519',
+          replace_assistant_message_id: 21,
+        }),
+        expect.any(Object),
+      );
+    });
+    expect(input).toHaveValue('下一轮草稿');
+  });
+
+  it('only offers regeneration for the latest non-research assistant reply', async () => {
+    mockStoreState.messages = [
+      { id: '20', role: 'user', content: '请分析 600519' },
+      { id: '21', role: 'assistant', content: '趋势偏强' },
+      { id: '22', role: 'user', content: '再看风险' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId('chat-workspace');
+    expect(screen.queryByRole('button', { name: '重新生成这条回复' })).not.toBeInTheDocument();
+  });
+
+  it('renders a Deep Research badge for restored research replies', async () => {
+    mockStoreState.messages = [
+      { id: '30', role: 'user', content: '分析 AI 算力产业链' },
+      {
+        id: '31',
+        role: 'assistant',
+        content: '## 研究结论',
+        research: true,
+        researchSources: ['Sub-question 1: 行业景气度'],
+      },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByLabelText('深度研究')).toBeInTheDocument();
   });
 
   it('puts a user message back into the composer for editing without sending', async () => {

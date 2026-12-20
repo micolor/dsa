@@ -1681,3 +1681,137 @@ describe('agentChatStore session search and stock context', () => {
     expect(useAgentChatStore.getState().sessionStockContexts['session-preaccept']).toBeUndefined();
   });
 });
+
+describe('agentChatStore research persistence and turn replacement', () => {
+  it('refreshes the active session with persisted Deep Research metadata', async () => {
+    useAgentChatStore.setState({ sessionId: 'session-test', loading: false });
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue({
+      session_id: 'session-test',
+      messages: [
+        {
+          id: '40',
+          role: 'user',
+          content: '分析 AI 算力产业链',
+          created_at: null,
+          metadata: { skills: [], skill_names: [], research: true },
+        },
+        {
+          id: '41',
+          role: 'assistant',
+          content: '## 研究结论',
+          created_at: null,
+          metadata: {
+            skills: [],
+            skill_names: [],
+            research: true,
+            research_sources: ['Sub-question 1: 行业景气度'],
+            total_tokens: 1234,
+          },
+        },
+      ],
+      session_state: { selected_skill_ids: [] },
+    });
+
+    await useAgentChatStore.getState().refreshSessionDetail('session-test');
+
+    const messages = useAgentChatStore.getState().messages;
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toMatchObject({ id: '40', research: true });
+    expect(messages[1]).toMatchObject({
+      id: '41',
+      research: true,
+      researchSources: ['Sub-question 1: 行业景气度'],
+      totalTokens: 1234,
+    });
+  });
+
+  it('ignores a refresh that finishes after switching sessions', async () => {
+    const detail = createDeferred<Awaited<ReturnType<typeof agentApi.getChatSessionMessages>>>();
+    useAgentChatStore.setState({ sessionId: 'session-test', loading: false });
+    vi.mocked(agentApi.getChatSessionMessages).mockReturnValue(detail.promise);
+
+    const refresh = useAgentChatStore.getState().refreshSessionDetail('session-test');
+    useAgentChatStore.setState({ sessionId: 'other-session', messages: [] });
+    detail.resolve({
+      session_id: 'session-test',
+      messages: [
+        { id: '50', role: 'user', content: '研究问题', created_at: null, metadata: null },
+      ],
+      session_state: { selected_skill_ids: [] },
+    });
+
+    await refresh;
+
+    expect(useAgentChatStore.getState().messages).toEqual([]);
+  });
+
+  it('prunes the replaced assistant and its user turn before inserting the new reply', async () => {
+    useAgentChatStore.setState({
+      sessionId: 'session-test',
+      messages: [
+        { id: '10', role: 'user', content: '旧问题' },
+        { id: '11', role: 'assistant', content: '[分析失败] 上游超时' },
+      ],
+    });
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-replace', 'session-test', 'litellm', 20),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: '新的回复',
+          backend: 'litellm',
+          assistant_message_id: 21,
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: '旧问题',
+      session_id: 'session-test',
+      request_id: 'request-replace',
+      replace_assistant_message_id: 11,
+    });
+
+    const messages = useAgentChatStore.getState().messages;
+    expect(messages).toHaveLength(2);
+    expect(messages[0]).toMatchObject({ id: '20', role: 'user', content: '旧问题' });
+    expect(messages[1]).toMatchObject({ id: '21', role: 'assistant', content: '新的回复' });
+    expect(messages.some((message) => message.id === '10' || message.id === '11')).toBe(false);
+  });
+
+  it('keeps image base64 fields on the optimistic user message for replay', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-image', 'session-test', 'litellm', 60),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: '图片解读',
+          backend: 'litellm',
+          assistant_message_id: 61,
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream(
+      {
+        message: '',
+        session_id: 'session-test',
+        request_id: 'request-image',
+        image_base64: 'QUJD',
+        image_mime: 'image/png',
+      },
+      { imageDataUrl: 'data:image/png;base64,QUJD' },
+    );
+
+    const userMessage = useAgentChatStore.getState().messages[0];
+    expect(userMessage).toMatchObject({
+      id: '60',
+      content: '',
+      imageBase64: 'QUJD',
+      imageMime: 'image/png',
+      imageDataUrl: 'data:image/png;base64,QUJD',
+    });
+  });
+});

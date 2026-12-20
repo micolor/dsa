@@ -291,3 +291,59 @@ def test_agent_executor_chat_smalltalk_uses_zero_tools() -> None:
 
     assert result.success is True
     assert adapter.tools == []
+
+
+def test_prepare_site_mode_prunes_to_portfolio_subset() -> None:
+    prepared = _prepare("我的持仓情况怎么样")
+
+    assert prepared.intent_mode == "site"
+    names = prepared.allowed_tool_names
+    assert names is not None
+    assert "get_portfolio_snapshot" in names
+    assert "propose_portfolio_trade" in names
+    assert "manage_watchlist" not in names
+    assert "get_scheduled_tasks_view" not in names
+    assert len(names) < 66
+
+
+def test_prepare_site_mode_market_query_does_not_expose_portfolio_writes() -> None:
+    prepared = _prepare("今天大盘怎么样")
+
+    assert prepared.intent_mode == "site"
+    names = prepared.allowed_tool_names
+    assert names is not None
+    assert "get_market_indices" in names
+    assert "get_sector_rankings" in names
+    assert "propose_portfolio_trade" not in names
+    assert "manage_watchlist" not in names
+    assert "get_portfolio_snapshot" not in names
+
+
+def test_prepare_site_mode_schedule_query_keeps_schedule_actions() -> None:
+    prepared = _prepare("每天 9 点定时执行大盘复盘")
+
+    assert prepared.intent_mode == "site"
+    names = prepared.allowed_tool_names
+    assert names is not None
+    assert "get_scheduled_tasks_view" in names
+    assert "create_scheduled_task" in names
+    assert "manage_watchlist" not in names
+
+
+def test_prepare_site_mode_mixed_stock_query_expands_core_reads() -> None:
+    prepared = _prepare("我的持仓里的中芯国际怎么样")
+
+    assert prepared.intent_mode == "site"
+    names = prepared.allowed_tool_names
+    assert names is not None
+    assert "get_portfolio_snapshot" in names
+    assert "get_realtime_quote" in names
+    assert "get_market_indices" in names
+    assert "manage_watchlist" in names
+    assert "search_stock_news" not in names
+
+
+def test_prepare_site_mode_unknown_action_keeps_full_site_surface() -> None:
+    from src.agent.chat_intent_router import _SITE_TOOL_NAMES, _site_tool_names_for_message
+
+    assert _site_tool_names_for_message("帮我创建一个新策略") == _SITE_TOOL_NAMES

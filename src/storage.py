@@ -5047,6 +5047,80 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 results.append(item)
             return results
 
+    def delete_conversation_turn(
+        self,
+        session_id: str,
+        assistant_message_id: int,
+    ) -> List[int]:
+        """Delete an assistant reply and its preceding user turn for regeneration/retry.
+
+        Returns the deleted message ids in ascending order, or an empty list
+        when the target does not exist in this session or is not an assistant
+        message.
+        """
+        try:
+            target_id = int(assistant_message_id)
+        except (TypeError, ValueError):
+            return []
+        with self.session_scope() as session:
+            assistant = session.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.id == target_id,
+                    ConversationMessage.role == "assistant",
+                )
+            ).scalar_one_or_none()
+            if assistant is None:
+                return []
+            user_message = session.execute(
+                select(ConversationMessage)
+                .where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.role == "user",
+                    ConversationMessage.id < assistant.id,
+                )
+                .order_by(ConversationMessage.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+            ids = [int(assistant.id)]
+            if user_message is not None:
+                ids.insert(0, int(user_message.id))
+            min_id = min(ids)
+
+            session.execute(
+                delete(ConversationMessageMetadata).where(
+                    ConversationMessageMetadata.session_id == session_id,
+                    ConversationMessageMetadata.message_id.in_(ids),
+                )
+            )
+            provider_conditions = [
+                AgentProviderTurn.anchor_assistant_message_id == assistant.id
+            ]
+            if user_message is not None:
+                provider_conditions.append(
+                    AgentProviderTurn.anchor_user_message_id == user_message.id
+                )
+            session.execute(
+                delete(AgentProviderTurn).where(
+                    AgentProviderTurn.session_id == session_id,
+                    or_(*provider_conditions),
+                )
+            )
+            session.execute(
+                delete(ConversationSummary).where(
+                    ConversationSummary.session_id == session_id,
+                    ConversationSummary.covered_message_id >= min_id,
+                )
+            )
+            session.execute(
+                delete(ConversationMessage).where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.id.in_(ids),
+                )
+            )
+            return ids
+
     def delete_conversation_session(self, session_id: str) -> int:
         """
         删除指定会话的所有消息

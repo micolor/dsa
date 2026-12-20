@@ -146,5 +146,13 @@ class AgentChatSessionService:
             self.db.set_conversation_session_pinned(session_id, bool(pinned))
         return self.db.get_conversation_session_meta(session_id)
 
+    def delete_turn_for_replacement(
+        self,
+        session_id: str,
+        assistant_message_id: int,
+    ) -> List[int]:
+        """Remove the previous user/assistant pair before retry or regeneration."""
+        return self.db.delete_conversation_turn(session_id, assistant_message_id)
+
     def delete_session(self, session_id: str) -> int:
         return self.db.delete_conversation_session(session_id)

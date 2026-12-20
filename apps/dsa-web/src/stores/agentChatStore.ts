@@ -112,6 +112,12 @@ export interface Message {
   actionTasks?: ActionTask[];
   /** 用户贴的图（仅会话内存在；刷新即失，与"不存二进制"一致）。 */
   imageDataUrl?: string;
+  /** 原图 base64/mime：只留在当前页面内存里，用于失败重试/重新生成时原样重发。 */
+  imageBase64?: string;
+  imageMime?: string;
+  /** Deep Research 持久化回合标记与子问题来源。 */
+  research?: boolean;
+  researchSources?: string[];
 }
 
 export type SessionStockContext = ChatSessionStockContext;
@@ -228,6 +234,10 @@ export function mapChatSessionMessageToMessage(message: ChatSessionMessage): Mes
 
   const actionTasks = parseActionEvents(metadata.action_tasks, parseActionTaskEvent);
   if (actionTasks !== undefined) mapped.actionTasks = actionTasks;
+
+  if (metadata.research === true) mapped.research = true;
+  const researchSources = asStringArray(metadata.research_sources);
+  if (researchSources !== undefined) mapped.researchSources = researchSources;
 
   return mapped;
 }
@@ -404,6 +414,7 @@ interface AgentChatActions {
   setSessionStockContext: (sessionId: string, context: SessionStockContext | null) => void;
   loadInitialSession: () => Promise<void>;
   switchSession: (targetSessionId: string) => Promise<void>;
+  refreshSessionDetail: (targetSessionId: string) => Promise<void>;
   startNewChat: () => void;
   stopStream: () => Promise<void>;
   startStream: (payload: ChatStreamRequest, meta?: StreamMeta) => Promise<void>;
@@ -785,6 +796,22 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     }
   },
 
+  refreshSessionDetail: async (targetSessionId) => {
+    try {
+      const detail = await agentApi.getChatSessionMessages(targetSessionId);
+      if (get().sessionId !== targetSessionId) return;
+      const targetStream = get().sessionStreams[targetSessionId];
+      if (get().loading || targetStream?.loading) return;
+      if (sessionDetailHasMessages(detail)) {
+        applySessionDetail(targetSessionId, detail);
+      } else {
+        syncSessionStockContextFromDetail(targetSessionId, detail);
+      }
+    } catch {
+      // Best-effort refresh (Deep Research persistence / background completion).
+    }
+  },
+
   startNewChat: () => {
     // 旧会话如果还在分析，保留它的运行态，不 abort。
     snapshotActiveSessionStream();
@@ -826,6 +853,20 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       abortController: ac,
       activeRequestId: requestId,
     });
+    const replaceAssistantId = normalizeMessageId(payload.replace_assistant_message_id);
+    const replacedMessageIds = new Set<string>();
+    if (replaceAssistantId) {
+      const targetIndex = initialStream.messages.findIndex((message) => message.id === replaceAssistantId);
+      if (targetIndex >= 0) {
+        replacedMessageIds.add(initialStream.messages[targetIndex].id);
+        for (let index = targetIndex - 1; index >= 0; index -= 1) {
+          if (initialStream.messages[index].role === 'user') {
+            replacedMessageIds.add(initialStream.messages[index].id);
+            break;
+          }
+        }
+      }
+    }
     set((state) => ({
       sessionStreams: { ...state.sessionStreams, [streamSessionId]: initialStream },
       ...(state.sessionId === streamSessionId ? streamToFlatState(initialStream) : {}),
@@ -849,6 +890,8 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       skillNames,
       skillName,
       imageDataUrl: meta?.imageDataUrl,
+      ...(payload.image_base64 ? { imageBase64: payload.image_base64 } : {}),
+      ...(payload.image_mime ? { imageMime: payload.image_mime } : {}),
     };
 
     // 揭示定时器的清理必须能在 finally 里执行，所以状态放在 try 之外。
@@ -1015,7 +1058,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           const committedUserId = acceptedUserId ?? userMessage.id;
           patchSessionStream(streamSessionId, (stream) => ({
             messages: [
-              ...stream.messages,
+              ...stream.messages.filter((message) => !replacedMessageIds.has(message.id)),
               { ...userMessage, id: committedUserId, backend: accepted.backend },
             ],
             serverCancellation: supportsServerCancellation(accepted.backend),
