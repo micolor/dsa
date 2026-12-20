@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.agent.agent_backend import AgentBackend, AgentRunRequest
 from src.agent.conversation import conversation_manager
@@ -57,12 +57,14 @@ class AgentChatExecutor:
         context: Optional[Dict[str, Any]] = None,
         cancel_event=None,
         selected_skill_ids: Optional[List[str]] = None,
+        tool_allowlist: Optional[Tuple[str, ...]] = None,
     ) -> AgentResult:
         turn = self.prepare_turn(
             message=message,
             session_id=session_id,
             context=context,
             selected_skill_ids=selected_skill_ids,
+            tool_allowlist=tool_allowlist,
         )
         return self.execute_turn(
             turn,
@@ -77,6 +79,7 @@ class AgentChatExecutor:
         session_id: str,
         context: Optional[Dict[str, Any]] = None,
         selected_skill_ids: Optional[List[str]] = None,
+        tool_allowlist: Optional[Tuple[str, ...]] = None,
     ) -> PreparedAgentChatTurn:
         """Prepare context and persist the user message without starting a backend."""
         conversation_manager.get_or_create(session_id)
@@ -92,6 +95,7 @@ class AgentChatExecutor:
             use_codex_prompt=self.backend.backend_id == "codex_app_server",
             include_provider_trace=not self.backend.runtime_owns_loop,
             strict_initial_stock_scope=self.backend.runtime_owns_loop,
+            allowed_tool_names_override=tool_allowlist,
         )
         baseline_len = len(prepared.history_messages) + 2
         run_id = str(uuid.uuid4())

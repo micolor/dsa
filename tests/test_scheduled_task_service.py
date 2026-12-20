@@ -426,3 +426,220 @@ def test_run_due_only_fires_in_current_minute(tmp_path):
     service.run_due(datetime(2026, 11, 9, 15, 45, 0))
 
     assert len(calls) == 1
+
+
+def test_interval_task_runs_due_once_and_advances_without_backfill(tmp_path):
+    service, db = _service(tmp_path)
+    task = service.create_task(
+        {
+            "name": "每小时提醒",
+            "task_type": "agent_task",
+            "schedule_mode": "interval",
+            "interval_minutes": 30,
+            "payload": {"template": "reminder_digest"},
+            "trading_day_only": False,
+        }
+    )
+    assert task["schedule_mode"] == "interval"
+    assert task["interval_minutes"] == 30
+    assert task["next_run_at"]
+
+    due = datetime(2026, 11, 9, 9, 0, 0)
+    db.set_scheduled_task_next_run(task["id"], due)
+    calls = []
+    service._dispatch = lambda target: (calls.append(target["id"]), ("success", "ok"))[1]  # type: ignore[assignment]
+
+    first = service.run_due(datetime(2026, 11, 9, 9, 0, 20))
+    second = service.run_due(datetime(2026, 11, 9, 9, 0, 20))
+    assert len(first) == 1
+    assert second == []
+    assert calls == [task["id"]]
+
+    advanced = db.get_scheduled_task(task["id"])
+    assert advanced is not None
+    assert advanced["next_run_at"] == "2026-11-09T09:30:20"
+
+    third = service.run_due(datetime(2026, 11, 9, 9, 31, 0))
+    assert len(third) == 1
+    assert calls == [task["id"], task["id"]]
+    advanced_again = db.get_scheduled_task(task["id"])
+    assert advanced_again is not None
+    assert advanced_again["next_run_at"] == "2026-11-09T10:01:00"
+
+
+def test_interval_task_update_recomputes_schedule(tmp_path):
+    service, _ = _service(tmp_path)
+    task = service.create_task(
+        {
+            "name": "周期任务",
+            "task_type": "agent_task",
+            "schedule_mode": "interval",
+            "interval_minutes": 60,
+            "payload": {"template": "reminder_digest"},
+        }
+    )
+    old_next = task["next_run_at"]
+
+    updated = service.update_task(task["id"], {"interval_minutes": 15})
+
+    assert updated["interval_minutes"] == 15
+    assert updated["next_run_at"] != old_next
+    assert updated["schedule_mode"] == "interval"
+
+    fixed = service.update_task(
+        task["id"],
+        {"schedule_mode": "fixed", "time_of_day": "08:30", "weekdays": [0, 1, 2, 3, 4]},
+    )
+    assert fixed["schedule_mode"] == "fixed"
+    assert fixed["interval_minutes"] is None
+    assert fixed["time_of_day"] == "08:30"
+
+
+def test_agent_task_reminder_digest_runs_general_agent_and_writes_inbox(tmp_path, monkeypatch):
+    service, db = _service(tmp_path)
+    task = service.create_task(
+        {
+            "name": "持仓提醒汇总",
+            "task_type": "agent_task",
+            "schedule_mode": "interval",
+            "interval_minutes": 60,
+            "payload": {
+                "template": "reminder_digest",
+                "prompt": "重点看回撤",
+                "inbox": True,
+                "notify": False,
+            },
+        }
+    )
+    calls = []
+
+    class FakeExecutor:
+        def chat(self, *, message, session_id, tool_allowlist=None):
+            calls.append((message, session_id, tool_allowlist))
+            return SimpleNamespace(success=True, content="## 提醒\n\n暂无需要操作的变化。")
+
+    class FakeRegistry:
+        def list_tools(self):
+            return [
+                SimpleNamespace(name="get_portfolio_snapshot", policy=SimpleNamespace(read_only=True)),
+                SimpleNamespace(name="run_paper_auto_trade", policy=SimpleNamespace(read_only=False)),
+            ]
+
+    monkeypatch.setattr(
+        "src.agent.factory.build_general_chat_executor",
+        lambda config: FakeExecutor(),
+    )
+    monkeypatch.setattr(
+        "src.agent.factory.get_tool_registry",
+        lambda: FakeRegistry(),
+    )
+
+    status, message = service._dispatch(task)
+
+    assert status == "success"
+    assert message == "## 提醒\n\n暂无需要操作的变化。"
+    assert len(calls) == 1
+    prompt, session_id, tool_allowlist = calls[0]
+    assert session_id == f"scheduled:{task['id']}"
+    assert "只做提醒" in prompt
+    assert "重点看回撤" in prompt
+    assert "run_paper_auto_trade" not in prompt
+    assert tool_allowlist == ("get_portfolio_snapshot",)
+
+    messages = db.list_proactive_messages(["scheduled"])
+    assert len(messages) == 1
+    assert messages[0]["title"] == "持仓提醒汇总"
+    assert "暂无需要操作的变化" in messages[0]["content"]
+
+
+def test_agent_task_paper_review_prompt_respects_autonomy(tmp_path, monkeypatch):
+    service, _ = _service(tmp_path)
+    calls = []
+
+    class FakeExecutor:
+        def chat(self, *, message, session_id, tool_allowlist=None):
+            calls.append((message, session_id, tool_allowlist))
+            return SimpleNamespace(success=True, content="评估完成")
+
+    monkeypatch.setattr(
+        "src.agent.factory.build_general_chat_executor",
+        lambda config: FakeExecutor(),
+    )
+    class FakeRegistry:
+        def list_tools(self):
+            return [
+                SimpleNamespace(name="get_paper_view", policy=SimpleNamespace(read_only=True)),
+                SimpleNamespace(name="run_paper_auto_trade", policy=SimpleNamespace(read_only=False)),
+            ]
+
+    monkeypatch.setattr(
+        "src.agent.factory.get_tool_registry",
+        lambda: FakeRegistry(),
+    )
+
+    advisory = service.create_task(
+        {
+            "name": "模拟盘评估",
+            "task_type": "agent_task",
+            "schedule_mode": "interval",
+            "interval_minutes": 60,
+            "payload": {"template": "paper_review", "autonomy": "advisory", "inbox": False},
+        }
+    )
+    auto = service.create_task(
+        {
+            "name": "模拟盘自动评估",
+            "task_type": "agent_task",
+            "schedule_mode": "interval",
+            "interval_minutes": 60,
+            "payload": {
+                "template": "paper_review",
+                "autonomy": "auto_paper",
+                "lookback_days": 5,
+                "inbox": False,
+            },
+        }
+    )
+
+    assert service._dispatch(advisory)[0] == "success"
+    assert "不要调用任何交易" in calls[0][0]
+    assert calls[0][2] == ("get_paper_view",)
+    assert service._dispatch(auto)[0] == "success"
+    assert "run_paper_auto_trade" in calls[1][0]
+    assert "回看 5 天" in calls[1][0]
+    assert calls[1][2] == ("get_paper_view", "run_paper_auto_trade")
+
+
+def test_agent_task_validation(tmp_path):
+    service, _ = _service(tmp_path)
+
+    with pytest.raises(ScheduledTaskValidationError):
+        service.create_task(
+            {
+                "name": "bad",
+                "task_type": "agent_task",
+                "schedule_mode": "interval",
+                "interval_minutes": 60,
+                "payload": {"template": "unknown"},
+            }
+        )
+    with pytest.raises(ScheduledTaskValidationError):
+        service.create_task(
+            {
+                "name": "bad",
+                "task_type": "agent_task",
+                "schedule_mode": "interval",
+                "interval_minutes": 0,
+                "payload": {"template": "reminder_digest"},
+            }
+        )
+    with pytest.raises(ScheduledTaskValidationError):
+        service.create_task(
+            {
+                "name": "bad",
+                "task_type": "agent_task",
+                "schedule_mode": "interval",
+                "interval_minutes": 60,
+                "payload": {"template": "custom", "prompt": "hi"},
+            }
+        )

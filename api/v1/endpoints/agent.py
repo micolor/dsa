@@ -13,8 +13,9 @@ import uuid
 from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from api.deps import get_agent_chat_session_service
@@ -693,12 +694,18 @@ async def update_chat_session(
 async def get_chat_session_messages(
     session_id: str,
     limit: int = 100,
+    anchor_message_id: Optional[int] = Query(default=None, ge=1),
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
-    """获取单个会话最近的 limit 条消息（按时间正序）"""
+    """获取单个会话最近的 limit 条消息（按时间正序）
+
+    传入 anchor_message_id 时返回以该消息为中心的上下文窗口，用于定位搜索
+    命中的早期消息；锚点不存在时回退到最新消息。
+    """
     detail = session_service.get_session_detail(
         session_id,
         limit,
+        anchor_message_id=anchor_message_id,
     )
     return SessionMessagesResponse(
         session_id=session_id,
@@ -1204,6 +1211,11 @@ async def agent_research_stream(request: ResearchRequest):
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+        background=BackgroundTask(
+            _release_active_research,
+            research_request_id,
+            cancel_event,
+        ),
     )
 
 

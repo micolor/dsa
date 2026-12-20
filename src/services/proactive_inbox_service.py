@@ -13,6 +13,7 @@ INBOX_MESSAGE_TYPES = {
     "event": "事件",
     "weekly": "周复盘",
     "opportunity": "机会",
+    "scheduled": "定时任务",
 }
 INBOX_TYPE_KEYS = tuple(INBOX_MESSAGE_TYPES)
 INBOX_TYPE_ALIASES = {
@@ -21,6 +22,7 @@ INBOX_TYPE_ALIASES = {
     "event": "event",
     "weekly": "weekly",
     "opportunity": "opportunity",
+    "scheduled": "scheduled",
 }
 _MARKDOWN_PREFIX_RE = re.compile(r"^[#>*\-\s]+")
 _MARKDOWN_NOISE_RE = re.compile(r"[*_`>|#]+")

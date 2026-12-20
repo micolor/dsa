@@ -283,3 +283,27 @@ def test_user_message_persistence_failure_does_not_start_backend() -> None:
             raise AssertionError("database failure must propagate")
 
     assert backend.request is None
+
+
+def test_chat_forwards_tool_allowlist_override_to_prepare() -> None:
+    backend = _Backend(runtime_owns_loop=False)
+    prepared = PreparedAgentChat(
+        system_prompt="system",
+        history_messages=[],
+        stock_scope=None,
+        allowed_tool_names=("get_portfolio_snapshot",),
+    )
+    with patch("src.agent.chat_executor.prepare_agent_chat", return_value=prepared) as prepare, \
+         patch("src.agent.chat_executor.conversation_manager.get_or_create"), \
+         patch("src.agent.chat_executor.conversation_manager.add_user_message", return_value=1), \
+         patch("src.agent.chat_executor.conversation_manager.add_message", return_value=2), \
+         patch("src.agent.chat_executor.persist_provider_trace_turns"):
+        result = _executor(backend).chat(
+            "question",
+            "session",
+            tool_allowlist=("get_portfolio_snapshot",),
+        )
+
+    assert result.success is True
+    assert prepare.call_args.kwargs["allowed_tool_names_override"] == ("get_portfolio_snapshot",)
+    assert backend.request.allowed_tool_names == ("get_portfolio_snapshot",)

@@ -5,7 +5,10 @@ export type ScheduledTaskType =
   | 'data_refresh'
   | 'paper_auto_trade'
   | 'backtest'
-  | 'agent_prompt';
+  | 'agent_prompt'
+  | 'agent_task';
+
+export type ScheduledTaskScheduleMode = 'fixed' | 'interval';
 
 export type ScheduledTaskRunStatus =
   | 'submitted'
@@ -23,6 +26,9 @@ export interface ScheduledTask {
   payload: Record<string, unknown>;
   weekdays: number[];
   timeOfDay: string;
+  scheduleMode: ScheduledTaskScheduleMode;
+  intervalMinutes: number | null;
+  nextRunAt: string | null;
   enabled: boolean;
   tradingDayOnly: boolean;
   createdAt: string | null;
@@ -63,6 +69,8 @@ export interface ScheduledTaskInput {
   payload: Record<string, unknown>;
   weekdays: number[];
   timeOfDay: string;
+  scheduleMode?: ScheduledTaskScheduleMode;
+  intervalMinutes?: number | null;
   enabled: boolean;
   tradingDayOnly: boolean;
 }

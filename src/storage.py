@@ -16,6 +16,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from datetime import datetime, date, timedelta, timezone
@@ -852,6 +853,9 @@ class ScheduledTask(Base):
     time_of_day = Column(String(5), nullable=False)
     enabled = Column(Boolean, default=True, nullable=False, index=True)
     trading_day_only = Column(Boolean, default=True, nullable=False)
+    schedule_mode = Column(String(16), default='fixed', nullable=False)
+    interval_minutes = Column(Integer, nullable=True)
+    next_run_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.now, nullable=False)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
     last_run_at = Column(DateTime, nullable=True)
@@ -1671,6 +1675,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_paper_position_realized_columns()
             self._ensure_decision_signal_outcome_benchmark_columns()
             self._ensure_fund_nav_review_restore_columns()
+            self._ensure_scheduled_task_schedule_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
@@ -1719,6 +1724,68 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             raise
         finally:
             session.close()
+
+    def _ensure_scheduled_task_schedule_columns(self) -> None:
+        """Add cycle-scheduling columns to existing SQLite scheduled_tasks tables."""
+        if not self._is_sqlite_engine:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns(
+                    ScheduledTask.__tablename__
+                )
+            }
+        except Exception as exc:
+            logger.warning(
+                "[scheduled tasks] failed to inspect schedule columns; "
+                "skipping best-effort SQLite schedule column backfill: %s",
+                exc,
+            )
+            return
+
+        column_sql = {
+            "schedule_mode": "VARCHAR(16) NOT NULL DEFAULT 'fixed'",
+            "interval_minutes": "INTEGER",
+            "next_run_at": "DATETIME",
+        }
+        max_retries = self._sqlite_write_retry_max
+        for column, column_type in column_sql.items():
+            if column in existing:
+                continue
+            for attempt in range(max_retries + 1):
+                try:
+                    with self._engine.begin() as connection:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE {ScheduledTask.__tablename__} "
+                            f"ADD COLUMN {column} {column_type}"
+                        )
+                    existing.add(column)
+                    break
+                except OperationalError as exc:
+                    if self._is_sqlite_duplicate_column_error(exc, column):
+                        existing.add(column)
+                        break
+                    if self._is_sqlite_locked_error(exc) and attempt < max_retries:
+                        delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
+                        logger.warning(
+                            "[scheduled tasks] SQLite schedule column backfill "
+                            "locked, retrying: %s (%s/%s, %.2fs)",
+                            exc,
+                            attempt + 1,
+                            max_retries,
+                            delay,
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                    raise
+
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_scheduled_tasks_next_run_at "
+                "ON scheduled_tasks (next_run_at)"
+            )
 
     def _ensure_decision_signal_profile_schema(self) -> None:
         """Add and backfill nullable decision_profile for existing SQLite DBs."""
@@ -4382,6 +4449,37 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     _IMAGE_BLOCK_SENTINEL = "【图片内容】"
 
     @staticmethod
+    def _format_search_snippet(text: Optional[str], query: str) -> Optional[str]:
+        """Build a compact, Markdown-light snippet around the search hit."""
+        raw = str(text or "")
+        cleaned = raw
+        cleaned = re.sub(r"```[A-Za-z0-9_-]*\n?", "", cleaned)
+        cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+        cleaned = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", cleaned)
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+        cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+        cleaned = re.sub(r"__([^_]+)__", r"\1", cleaned)
+        cleaned = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", cleaned)
+        cleaned = re.sub(r"(?m)^\s{0,3}>\s?", "", cleaned)
+        cleaned = cleaned.replace("**", "").replace("`", "")
+        cleaned = " ".join(cleaned.split())
+        if not cleaned:
+            return None
+        lowered_content = cleaned.lower()
+        lowered_query = query.strip().lower()
+        hit_index = lowered_content.find(lowered_query) if lowered_query else -1
+        if hit_index < 0:
+            return cleaned[:160]
+        radius = 48
+        start = max(0, hit_index - radius)
+        end = min(len(cleaned), hit_index + len(lowered_query) + radius)
+        return (
+            ("…" if start > 0 else "")
+            + cleaned[start:end]
+            + ("…" if end < len(cleaned) else "")
+        )
+
+    @staticmethod
     def _session_title_from_message(text: Optional[str]) -> str:
         """从第一条用户消息派生会话标题，剥掉贴图注入的脚手架。
 
@@ -4586,6 +4684,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "payload": payload if isinstance(payload, dict) else {},
             "weekdays": [int(day) for day in weekdays if isinstance(day, int) or str(day).isdigit()],
             "time_of_day": task.time_of_day,
+            "schedule_mode": task.schedule_mode or "fixed",
+            "interval_minutes": int(task.interval_minutes) if task.interval_minutes else None,
+            "next_run_at": task.next_run_at.isoformat() if task.next_run_at else None,
             "enabled": bool(task.enabled),
             "trading_day_only": bool(task.trading_day_only),
             "created_at": task.created_at.isoformat() if task.created_at else None,
@@ -4605,6 +4706,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         time_of_day: str,
         enabled: bool = True,
         trading_day_only: bool = True,
+        schedule_mode: str = "fixed",
+        interval_minutes: Optional[int] = None,
+        next_run_at: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         with self.session_scope() as session:
             task = ScheduledTask(
@@ -4613,6 +4717,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 payload=json.dumps(payload or {}, ensure_ascii=False),
                 weekdays=json.dumps(sorted({int(day) for day in weekdays})),
                 time_of_day=str(time_of_day),
+                schedule_mode=str(schedule_mode or "fixed"),
+                interval_minutes=int(interval_minutes) if interval_minutes is not None else None,
+                next_run_at=next_run_at,
                 enabled=bool(enabled),
                 trading_day_only=bool(trading_day_only),
             )
@@ -4627,6 +4734,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "payload",
             "weekdays",
             "time_of_day",
+            "schedule_mode",
+            "interval_minutes",
+            "next_run_at",
             "enabled",
             "trading_day_only",
         }
@@ -4645,6 +4755,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     task.enabled = bool(value)
                 elif key == "trading_day_only":
                     task.trading_day_only = bool(value)
+                elif key == "interval_minutes":
+                    task.interval_minutes = int(value) if value is not None else None
                 else:
                     setattr(task, key, value)
             session.flush()
@@ -4721,6 +4833,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             if message is not None:
                 run.message = message
             run.finished_at = datetime.now()
+
+    def set_scheduled_task_next_run(
+        self,
+        task_id: int,
+        next_run_at: Optional[datetime],
+    ) -> None:
+        with self.session_scope() as session:
+            task = session.get(ScheduledTask, int(task_id))
+            if task is None:
+                return
+            task.next_run_at = next_run_at
 
     def update_scheduled_task_state(
         self,
@@ -5029,25 +5152,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 if matching_messages is not None and row.match_message_id is not None:
                     match_message_id = int(row.match_message_id)
                     match_role = str(row.match_role or "") or None
-                    raw_content = " ".join(str(row.match_content or "").split())
-                    if raw_content:
-                        lowered_content = raw_content.lower()
-                        lowered_query = normalized_query.lower()
-                        hit_index = lowered_content.find(lowered_query)
-                        if hit_index < 0:
-                            match_snippet = raw_content[:160]
-                        else:
-                            radius = 48
-                            start = max(0, hit_index - radius)
-                            end = min(
-                                len(raw_content),
-                                hit_index + len(lowered_query) + radius,
-                            )
-                            match_snippet = (
-                                ("…" if start > 0 else "")
-                                + raw_content[start:end]
-                                + ("…" if end < len(raw_content) else "")
-                            )
+                    match_snippet = DatabaseManager._format_search_snippet(
+                        row.match_content,
+                        normalized_query,
+                    )
                 results.append({
                     "session_id": sid,
                     "title": title,
@@ -5062,25 +5170,101 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 })
             return results
 
-    def get_conversation_messages(self, session_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+    def get_conversation_messages(
+        self,
+        session_id: str,
+        limit: int = 100,
+        anchor_message_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         """
         获取单个会话最近的 limit 条消息（按时间正序返回，用于前端恢复历史）
 
         早先按 `created_at` 正序 + limit 取的是**最早**的 100 条：长会话刷新后
         最近几轮会消失。这里改为倒序取最新 N 条再反转，未命中索引的排序由
         `id` 兜底（同一秒的多条消息不能靠时间区分）。
+
+        传入 `anchor_message_id` 时返回以该消息为中心的窗口，用于从搜索结果
+        跳转到超出最近 100 条的早期消息；锚点不存在时回退到最新消息。
         """
+        max_messages = max(0, int(limit))
+        if max_messages == 0:
+            return []
         with self.session_scope() as session:
-            stmt = (
-                select(ConversationMessage)
-                .where(ConversationMessage.session_id == session_id)
-                .order_by(
-                    ConversationMessage.created_at.desc(),
-                    ConversationMessage.id.desc(),
+            messages = []
+            anchor_id: Optional[int] = None
+            if anchor_message_id is not None:
+                try:
+                    anchor_id = int(anchor_message_id)
+                except (TypeError, ValueError):
+                    anchor_id = None
+            anchor = None
+            if anchor_id is not None:
+                anchor = session.execute(
+                    select(ConversationMessage).where(
+                        ConversationMessage.session_id == session_id,
+                        ConversationMessage.id == anchor_id,
+                    )
+                ).scalar_one_or_none()
+            if anchor is not None:
+                left_limit = max(1, (max_messages + 1) // 2)
+                right_limit = max(0, max_messages - left_limit)
+                left = list(
+                    session.execute(
+                        select(ConversationMessage)
+                        .where(
+                            ConversationMessage.session_id == session_id,
+                            ConversationMessage.id <= anchor.id,
+                        )
+                        .order_by(
+                            ConversationMessage.created_at.desc(),
+                            ConversationMessage.id.desc(),
+                        )
+                        .limit(left_limit)
+                    ).scalars().all()
+                )[::-1]
+                right = list(
+                    session.execute(
+                        select(ConversationMessage)
+                        .where(
+                            ConversationMessage.session_id == session_id,
+                            ConversationMessage.id > anchor.id,
+                        )
+                        .order_by(
+                            ConversationMessage.created_at.asc(),
+                            ConversationMessage.id.asc(),
+                        )
+                        .limit(right_limit)
+                    ).scalars().all()
                 )
-                .limit(limit)
-            )
-            messages = list(session.execute(stmt).scalars().all())[::-1]
+                messages = left + right
+                remaining = max_messages - len(messages)
+                if remaining > 0 and left:
+                    earlier = list(
+                        session.execute(
+                            select(ConversationMessage)
+                            .where(
+                                ConversationMessage.session_id == session_id,
+                                ConversationMessage.id < left[0].id,
+                            )
+                            .order_by(
+                                ConversationMessage.created_at.desc(),
+                                ConversationMessage.id.desc(),
+                            )
+                            .limit(remaining)
+                        ).scalars().all()
+                    )[::-1]
+                    messages = earlier + messages
+            if not messages:
+                stmt = (
+                    select(ConversationMessage)
+                    .where(ConversationMessage.session_id == session_id)
+                    .order_by(
+                        ConversationMessage.created_at.desc(),
+                        ConversationMessage.id.desc(),
+                    )
+                    .limit(max_messages)
+                )
+                messages = list(session.execute(stmt).scalars().all())[::-1]
             metadata_by_id: Dict[int, Dict[str, Any]] = {}
             message_ids = [int(msg.id) for msg in messages]
             if message_ids:

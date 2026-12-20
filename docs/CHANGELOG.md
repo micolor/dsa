@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [新功能] 定时任务改为任务列表 + 循环周期并提供 Agent 周期任务：`scheduled_tasks` 新增 `schedule_mode`（`fixed`/`interval`）、`interval_minutes`、`next_run_at`，支持按分钟/小时/天循环调度且不补跑错过周期；Web 移除月历视图，改为任务列表（周期、下次执行、上次状态/结果摘要、即时执行/启停/编辑/删除）；新增 `agent_task` 类型与 `reminder_digest` / `paper_review` / `custom` 模板，由通用单 Agent 读取真实数据后总结并写入主动提醒收件箱（新增 `scheduled` 类型）；`paper_review` 的 `auto_paper` 权限仅允许触发模拟盘自动交易，默认建议模式不调用交易/修改工具
+- [文档] 更新 `docs/scheduled-tasks.md`、`docs/full-guide.md`、`docs/INDEX.md`、`docs/INDEX_EN.md`，并重新生成 `docs/architecture/api_spec.json`
+- [改进] 问股会话搜索命中体验补齐：搜索片段会剥离常见 Markdown 标记（标题 / 粗体 / 行内代码 / 链接等）后再返回；会话详情接口新增可选 `anchor_message_id` 参数，按目标消息返回上下文窗口，搜索结果命中超出最近 100 条的早期消息时也能切换并自动滚动高亮；深度研究流式接口补充后台任务兜底，客户端在 SSE 尚未开始消费前断开也会释放活动请求槽位
+- [文档] 重新生成 `docs/architecture/api_spec.json`，并同步 `docs/full-guide.md`、`docs/full-guide_EN.md` 与 `docs/agent-stream-events.md`
 - [改进] 问股深度研究流式进度：新增 `POST /api/v1/agent/research/stream` SSE 接口，按拆解 / 子问题搜索 / 报告合成阶段推送 `progress` 事件（搜索阶段带当前子问题与 `index/total`），完成与失败分别返回 `done` / `error`；Web 端深度研究弹窗展示阶段文案、当前子问题与进度条，取消 / 关闭弹窗仍会中断后端正进行的研究，原同步 `/api/v1/agent/research` 保持兼容
 - [改进] 问股编辑并重发真正替换旧回合：用户消息编辑后发送会携带 `replace_user_message_id`，同步与流式 Chat 接口都会截断该用户消息及其之后的全部消息（含消息元数据、provider trace 与滚动摘要），不再叠加重复历史；Web 端显示编辑提示与取消按钮，取消编辑还原原草稿，发送被接受后同步清理本地乐观消息；非持久化（无数字 id）消息仍只回填输入框
 - [改进] 问股会话搜索支持消息正文：`GET /api/v1/agent/chat/sessions?q=...` 除标题 / 会话 ID 外匹配任意消息正文，返回最近命中消息的 `match_message_id` / `match_role` / `match_snippet`；Web 侧栏展示关键词高亮片段，点击结果切到对应会话并自动滚动、高亮命中消息

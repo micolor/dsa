@@ -71,6 +71,25 @@ describe('agentApi', () => {
     expect(result.session_state.selected_skill_ids).toEqual(['technical', 'risk']);
   });
 
+  it('passes anchor_message_id when loading an anchored message window', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        session_id: 'session-1',
+        messages: [
+          { id: '42', role: 'assistant', content: '命中消息', created_at: null },
+        ],
+        session_state: { selected_skill_ids: null },
+      },
+    });
+
+    const result = await agentApi.getChatSessionMessages('session-1', { anchorMessageId: 42 });
+
+    expect(get).toHaveBeenCalledWith('/api/v1/agent/chat/sessions/session-1', {
+      params: { anchor_message_id: 42 },
+    });
+    expect(result.messages[0].id).toBe('42');
+  });
+
   it('preserves null when a legacy session has no persisted Skill state', async () => {
     get.mockResolvedValueOnce({
       data: {

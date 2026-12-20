@@ -82,8 +82,13 @@ class AgentChatSessionService:
         self,
         session_id: str,
         limit: int,
+        anchor_message_id: Optional[int] = None,
     ) -> ChatSessionDetail:
-        messages = self.db.get_conversation_messages(session_id, limit=limit)
+        messages = self.db.get_conversation_messages(
+            session_id,
+            limit=limit,
+            anchor_message_id=anchor_message_id,
+        )
         selected_skill_ids = self.db.get_conversation_session_selected_skill_ids(session_id)
         meta = self.db.get_conversation_session_meta(session_id)
         active_stock: Optional[Dict[str, str]] = None

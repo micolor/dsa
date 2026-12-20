@@ -1247,6 +1247,29 @@ def test_chat_session_detail_restores_message_metadata_and_active_stock(
     }
 
 
+def test_chat_session_detail_returns_message_window_around_anchor(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'anchor.db'}")
+    session_id = "anchor-session"
+    message_ids = [
+        db.save_conversation_message(session_id, "user", f"question-{index}")
+        for index in range(8)
+    ]
+
+    with patch("api.middlewares.auth.is_auth_enabled", return_value=False):
+        response = TestClient(create_app(static_dir=tmp_path / "static")).get(
+            f"/api/v1/agent/chat/sessions/{session_id}",
+            params={"limit": 5, "anchor_message_id": message_ids[2]},
+        )
+        invalid = TestClient(create_app(static_dir=tmp_path / "static")).get(
+            f"/api/v1/agent/chat/sessions/{session_id}",
+            params={"anchor_message_id": 0},
+        )
+
+    assert response.status_code == 200
+    assert [int(item["id"]) for item in response.json()["messages"]] == message_ids[0:5]
+    assert invalid.status_code == 422
+
+
 def test_stream_emits_message_ids_and_persists_rich_metadata(tmp_path: Path) -> None:
     db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'stream-meta.db'}")
     session_id = "stream-meta-session"
@@ -1719,6 +1742,25 @@ def test_research_stream_turns_runtime_error_into_error_event(tmp_path: Path) ->
     assert events == [{"type": "error", "message": "服务器内部错误"}]
     with agent_endpoint._ACTIVE_RESEARCH_LOCK:
         assert "research-stream-error" not in agent_endpoint._ACTIVE_RESEARCH
+
+
+def test_research_stream_background_task_releases_unstarted_request() -> None:
+    async def exercise() -> None:
+        with patch("api.v1.endpoints.agent.get_config", return_value=_research_config()):
+            response = await agent_endpoint.agent_research_stream(
+                agent_endpoint.ResearchRequest(
+                    question="为什么景气度向上",
+                    request_id="research-stream-unstarted",
+                )
+            )
+            with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+                assert "research-stream-unstarted" in agent_endpoint._ACTIVE_RESEARCH
+            assert response.background is not None
+            await response.background()
+            with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+                assert "research-stream-unstarted" not in agent_endpoint._ACTIVE_RESEARCH
+
+    asyncio.run(exercise())
 
 
 def test_stream_edit_replacement_deletes_edited_message_and_later_turns(tmp_path: Path) -> None:

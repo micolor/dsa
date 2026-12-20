@@ -651,6 +651,7 @@ def prepare_agent_chat(
     use_codex_prompt: bool,
     include_provider_trace: bool,
     strict_initial_stock_scope: bool = False,
+    allowed_tool_names_override: Optional[Tuple[str, ...]] = None,
 ) -> PreparedAgentChat:
     """Build the existing Chat prompt order without choosing an Agent backend."""
     scope_resolution = resolve_stock_scope(
@@ -660,11 +661,14 @@ def prepare_agent_chat(
     )
     effective_context = scope_resolution.effective_context
     intent_mode = classify_chat_intent(message, effective_context or context)
-    allowed_tool_names = (
-        None
-        if use_codex_prompt
-        else allowed_tool_names_for_intent(intent_mode, message)
-    )
+    if allowed_tool_names_override is not None:
+        allowed_tool_names = allowed_tool_names_override
+    else:
+        allowed_tool_names = (
+            None
+            if use_codex_prompt
+            else allowed_tool_names_for_intent(intent_mode, message)
+        )
 
     skills_section = ""
     if skill_instructions:

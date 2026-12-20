@@ -16,6 +16,7 @@ const TYPE_TONE: Record<InboxItem['type'], string> = {
   event: 'border-warning/30 bg-warning/10 text-warning',
   weekly: 'border-cyan/25 bg-cyan/10 text-cyan',
   opportunity: 'border-success/25 bg-success/10 text-success',
+  scheduled: 'border-primary/25 bg-primary/10 text-primary',
 };
 
 const DROPDOWN_UNREAD_LIMIT = 8;
@@ -301,6 +302,7 @@ export const ProactiveInboxBell: React.FC = () => {
     { value: 'event', label: t('inbox.filter.event') },
     { value: 'weekly', label: t('inbox.filter.weekly') },
     { value: 'opportunity', label: t('inbox.filter.opportunity') },
+    { value: 'scheduled', label: t('inbox.filter.scheduled') },
   ];
 
   return (

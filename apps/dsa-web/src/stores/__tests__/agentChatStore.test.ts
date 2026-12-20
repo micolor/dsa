@@ -972,6 +972,25 @@ describe('agentChatStore.switchSession', () => {
     expect(state.sessionStreams['session-test']?.loading).toBe(true);
   });
 
+  it('loads a message window around the search anchor when switching sessions', async () => {
+    vi.mocked(agentApi.getChatSessionMessages).mockResolvedValue({
+      session_id: 'session-old',
+      messages: [
+        { id: '42', role: 'assistant', content: '早期命中消息', created_at: null },
+      ],
+      session_state: { selected_skill_ids: null },
+    });
+
+    await useAgentChatStore.getState().switchSession('session-old', { anchorMessageId: 42 });
+
+    expect(agentApi.getChatSessionMessages).toHaveBeenCalledWith('session-old', {
+      anchorMessageId: 42,
+    });
+    expect(useAgentChatStore.getState().messages).toEqual([
+      { id: '42', role: 'assistant', content: '早期命中消息', restored: true },
+    ]);
+  });
+
   it('restores live progress when switching back to a running session', async () => {
     let streamController!: ReadableStreamDefaultController<Uint8Array>;
     const acceptedReceived = createDeferred<void>();

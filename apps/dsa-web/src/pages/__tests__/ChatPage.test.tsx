@@ -4299,6 +4299,7 @@ describe('ChatPage action execution and task cards', () => {
     expect(snippet.querySelector('mark')).toHaveTextContent('毛利率');
 
     fireEvent.click(screen.getByRole('button', { name: '切换到对话 请简要分析 600519' }));
+    expect(mockSwitchSession).toHaveBeenCalledWith('session-1', { anchorMessageId: 101 });
     await waitFor(() => {
       const target = document.querySelector('[data-message-id="101"]');
       expect(target).toHaveAttribute('data-highlighted', 'true');

@@ -24,7 +24,9 @@ class ScheduledTaskCreateRequest(BaseModel):
     task_type: str
     payload: Dict[str, Any] = Field(default_factory=dict)
     weekdays: List[int] = Field(default_factory=lambda: list(range(7)))
-    time_of_day: str
+    time_of_day: Optional[str] = None
+    schedule_mode: str = "fixed"
+    interval_minutes: Optional[int] = None
     enabled: bool = True
     trading_day_only: bool = True
 
@@ -35,6 +37,8 @@ class ScheduledTaskUpdateRequest(BaseModel):
     payload: Optional[Dict[str, Any]] = None
     weekdays: Optional[List[int]] = None
     time_of_day: Optional[str] = None
+    schedule_mode: Optional[str] = None
+    interval_minutes: Optional[int] = None
     enabled: Optional[bool] = None
     trading_day_only: Optional[bool] = None
 
@@ -96,7 +100,7 @@ def set_scheduled_task_enabled(task_id: int, request: ScheduledTaskEnabledReques
 
 @router.post("/{task_id}/run")
 def run_scheduled_task_now(task_id: int) -> Dict[str, Any]:
-    """Run asynchronously; the calendar/run history shows the final status."""
+    """Run asynchronously; the task list/run history shows the final status."""
     service = _service()
     task = service.get_task(task_id)
     if task is None:
@@ -114,6 +118,7 @@ def scheduled_task_calendar(
     start: date = Query(..., description="Start date YYYY-MM-DD"),
     end: date = Query(..., description="End date YYYY-MM-DD"),
 ) -> Dict[str, Any]:
+    """Legacy fixed-schedule occurrences API; Web uses the task list."""
     try:
         return {"status": "ok", **_service().calendar(start, end)}
     except ScheduledTaskValidationError as exc:

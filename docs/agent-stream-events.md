@@ -70,7 +70,7 @@ event and must not issue any request from it.
 | `done` | Research completed (including a cancelled terminal result). | `response` (same payload as the synchronous `/api/v1/agent/research` response) |
 | `error` | Research failed before a normal response. | `message` |
 
-The synchronous `POST /api/v1/agent/research` endpoint remains unchanged. Cancellation still goes through `POST /api/v1/agent/research/{request_id}/cancel`; closing the streaming connection cancels the background research task and releases the active-request slot.
+The synchronous `POST /api/v1/agent/research` endpoint remains unchanged. Cancellation still goes through `POST /api/v1/agent/research/{request_id}/cancel`; closing the streaming connection cancels the background research task and releases the active-request slot, even when the client disconnects before the stream starts consuming.
 
 ## Web Behavior
 

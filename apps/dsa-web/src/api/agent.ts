@@ -243,8 +243,17 @@ export const agentApi = {
     const response = await apiClient.get<{ sessions: ChatSessionItem[] }>('/api/v1/agent/chat/sessions', { params });
     return response.data.sessions;
   },
-  async getChatSessionMessages(sessionId: string): Promise<ChatSessionDetail> {
-    const response = await apiClient.get<ChatSessionDetail>(`/api/v1/agent/chat/sessions/${sessionId}`);
+  async getChatSessionMessages(
+    sessionId: string,
+    options?: { anchorMessageId?: number },
+  ): Promise<ChatSessionDetail> {
+    const anchorMessageId = options?.anchorMessageId;
+    const response = typeof anchorMessageId === 'number' && anchorMessageId > 0
+      ? await apiClient.get<ChatSessionDetail>(
+        `/api/v1/agent/chat/sessions/${sessionId}`,
+        { params: { anchor_message_id: anchorMessageId } },
+      )
+      : await apiClient.get<ChatSessionDetail>(`/api/v1/agent/chat/sessions/${sessionId}`);
     return response.data;
   },
   async updateChatSession(

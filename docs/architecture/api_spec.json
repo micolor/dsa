@@ -405,7 +405,7 @@
           "Agent"
         ],
         "summary": "Get Chat Session Messages",
-        "description": "获取单个会话最近的 limit 条消息（按时间正序）",
+        "description": "获取单个会话最近的 limit 条消息（按时间正序）\n\n传入 anchor_message_id 时返回以该消息为中心的上下文窗口，用于定位搜索\n命中的早期消息；锚点不存在时回退到最新消息。",
         "operationId": "get_chat_session_messages_api_v1_agent_chat_sessions__session_id__get",
         "parameters": [
           {
@@ -425,6 +425,23 @@
               "type": "integer",
               "default": 100,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "anchor_message_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Anchor Message Id"
             }
           }
         ],
@@ -1519,7 +1536,7 @@
           "ScheduledTasks"
         ],
         "summary": "Run Scheduled Task Now",
-        "description": "Run asynchronously; the calendar/run history shows the final status.",
+        "description": "Run asynchronously; the task list/run history shows the final status.",
         "operationId": "run_scheduled_task_now_api_v1_scheduled_tasks__task_id__run_post",
         "parameters": [
           {
@@ -1564,6 +1581,7 @@
           "ScheduledTasks"
         ],
         "summary": "Scheduled Task Calendar",
+        "description": "Legacy fixed-schedule occurrences API; Web uses the task list.",
         "operationId": "scheduled_task_calendar_api_v1_scheduled_tasks_calendar_get",
         "parameters": [
           {
@@ -24509,8 +24527,31 @@
             "title": "Weekdays"
           },
           "time_of_day": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Time Of Day"
+          },
+          "schedule_mode": {
+            "type": "string",
+            "title": "Schedule Mode",
+            "default": "fixed"
+          },
+          "interval_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interval Minutes"
           },
           "enabled": {
             "type": "boolean",
@@ -24526,8 +24567,7 @@
         "type": "object",
         "required": [
           "name",
-          "task_type",
-          "time_of_day"
+          "task_type"
         ],
         "title": "ScheduledTaskCreateRequest"
       },
@@ -24604,6 +24644,28 @@
               }
             ],
             "title": "Time Of Day"
+          },
+          "schedule_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schedule Mode"
+          },
+          "interval_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interval Minutes"
           },
           "enabled": {
             "anyOf": [

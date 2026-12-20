@@ -22,7 +22,12 @@ TASK_TYPES = (
     "paper_auto_trade",
     "backtest",
     "agent_prompt",
+    "agent_task",
 )
+AGENT_TASK_TEMPLATES = ("custom", "paper_review", "reminder_digest")
+AGENT_TASK_AUTONOMY_MODES = ("advisory", "auto_paper")
+SCHEDULE_MODES = ("fixed", "interval")
+MAX_INTERVAL_MINUTES = 43200
 RUN_STATUS_LABELS = {
     "submitted": "已提交",
     "success": "成功",
@@ -64,6 +69,41 @@ def _normalize_weekdays(value: Any) -> List[int]:
             raise ScheduledTaskValidationError("weekdays 只能包含 0-6 的整数")
         days.append(day)
     return sorted(set(days))
+
+
+def _normalize_schedule_mode(value: Any) -> str:
+    mode = str(value or "fixed").strip().lower()
+    if mode not in SCHEDULE_MODES:
+        raise ScheduledTaskValidationError("schedule_mode 只支持 fixed / interval")
+    return mode
+
+
+def _normalize_interval_minutes(value: Any) -> int:
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        raise ScheduledTaskValidationError("interval_minutes 必须是整数") from None
+    if not 1 <= minutes <= MAX_INTERVAL_MINUTES:
+        raise ScheduledTaskValidationError(
+            f"interval_minutes 必须在 1-{MAX_INTERVAL_MINUTES} 之间"
+        )
+    return minutes
+
+
+def _naive_now() -> datetime:
+    return datetime.now(MARKET_TZ).replace(tzinfo=None)
+
+
+def _parse_iso_naive(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo is not None else value
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
 
 
 def _string_list(value: Any, field: str, limit: int = 50) -> List[str]:
@@ -141,6 +181,39 @@ def normalize_payload(task_type: str, payload: Optional[Dict[str, Any]]) -> Dict
             raise ScheduledTaskValidationError("limit 必须在 1-1000 之间")
         return {"code": code, "force": bool(data.get("force", False)), "limit": limit}
 
+    if task_type == "agent_task":
+        template = str(data.get("template") or "custom").strip().lower()
+        if template not in AGENT_TASK_TEMPLATES:
+            raise ScheduledTaskValidationError(
+                "agent_task 的 template 只支持 custom / paper_review / reminder_digest"
+            )
+        prompt = str(data.get("prompt") or "").strip()
+        if template == "custom" and len(prompt) < 5:
+            raise ScheduledTaskValidationError("agent_task 的 prompt 至少 5 个字符")
+        if len(prompt) > 2000:
+            raise ScheduledTaskValidationError("agent_task 的 prompt 不能超过 2000 个字符")
+        autonomy = str(data.get("autonomy") or "advisory").strip().lower()
+        if autonomy not in AGENT_TASK_AUTONOMY_MODES:
+            raise ScheduledTaskValidationError("autonomy 只支持 advisory / auto_paper")
+        if template != "paper_review":
+            autonomy = "advisory"
+        lookback_days = 7
+        if template == "paper_review":
+            try:
+                lookback_days = int(data.get("lookback_days", 7))
+            except (TypeError, ValueError):
+                raise ScheduledTaskValidationError("lookback_days 必须是整数") from None
+            if not 1 <= lookback_days <= 365:
+                raise ScheduledTaskValidationError("lookback_days 必须在 1-365 之间")
+        return {
+            "template": template,
+            "prompt": prompt,
+            "autonomy": autonomy,
+            "lookback_days": lookback_days,
+            "notify": bool(data.get("notify", False)),
+            "inbox": bool(data.get("inbox", True)),
+        }
+
     prompt = str(data.get("prompt") or "").strip()
     if len(prompt) < 5:
         raise ScheduledTaskValidationError("agent_prompt 的 prompt 至少 5 个字符")
@@ -150,36 +223,91 @@ def normalize_payload(task_type: str, payload: Optional[Dict[str, Any]]) -> Dict
 
 
 class ScheduledTaskService:
-    def __init__(self, config: Optional[Config] = None, db: Optional[DatabaseManager] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[Config] = None,
+        db: Optional[DatabaseManager] = None,
+        notifier: Optional[Any] = None,
+    ) -> None:
         self.config = config or get_config()
         self.db = db or DatabaseManager.get_instance()
+        self.notifier = notifier
+
+    def _next_fixed_run(self, task: Dict[str, Any], now: Optional[datetime] = None) -> Optional[str]:
+        if task.get("schedule_mode") == "interval":
+            return task.get("next_run_at")
+        try:
+            slot_time = _parse_time(str(task.get("time_of_day") or ""))
+            weekdays = set(int(day) for day in task.get("weekdays") or [])
+        except (ScheduledTaskValidationError, TypeError, ValueError):
+            return None
+        if not weekdays:
+            return None
+        current = now or _naive_now()
+        if current.tzinfo is not None:
+            current = current.replace(tzinfo=None)
+        for offset in range(0, 15):
+            day = current.date() + timedelta(days=offset)
+            if day.weekday() not in weekdays:
+                continue
+            candidate = datetime.combine(day, slot_time)
+            if candidate > current:
+                return candidate.isoformat(timespec="seconds")
+        return None
+
+    def _with_schedule_view(self, task: Dict[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
+        result = dict(task)
+        if result.get("schedule_mode") != "interval":
+            result["next_run_at"] = self._next_fixed_run(result, now=now)
+        elif result.get("next_run_at"):
+            result["next_run_at"] = str(result["next_run_at"])
+        return result
 
     # ------------------------------------------------------------------
     # CRUD
     # ------------------------------------------------------------------
     def list_tasks(self, *, enabled_only: bool = False) -> List[Dict[str, Any]]:
-        return self.db.list_scheduled_tasks(enabled_only=enabled_only)
+        return [
+            self._with_schedule_view(task)
+            for task in self.db.list_scheduled_tasks(enabled_only=enabled_only)
+        ]
 
     def get_task(self, task_id: int) -> Optional[Dict[str, Any]]:
-        return self.db.get_scheduled_task(int(task_id))
+        task = self.db.get_scheduled_task(int(task_id))
+        return self._with_schedule_view(task) if task is not None else None
 
     def create_task(self, data: Dict[str, Any]) -> Dict[str, Any]:
         task_type = str(data.get("task_type") or "").strip()
         name = str(data.get("name") or "").strip()
         if not name:
             raise ScheduledTaskValidationError("name 不能为空")
-        _parse_time(str(data.get("time_of_day") or ""))
-        weekdays = _normalize_weekdays(data.get("weekdays"))
+        schedule_mode = _normalize_schedule_mode(data.get("schedule_mode"))
+        if schedule_mode == "interval":
+            interval_minutes = _normalize_interval_minutes(data.get("interval_minutes"))
+            time_of_day = str(data.get("time_of_day") or "00:00")
+            _parse_time(time_of_day)
+            weekdays = _normalize_weekdays(data.get("weekdays"))
+            next_run_at = _naive_now() + timedelta(minutes=interval_minutes)
+        else:
+            _parse_time(str(data.get("time_of_day") or ""))
+            interval_minutes = None
+            time_of_day = str(data.get("time_of_day"))
+            weekdays = _normalize_weekdays(data.get("weekdays"))
+            next_run_at = None
         payload = normalize_payload(task_type, data.get("payload"))
-        return self.db.create_scheduled_task(
+        task = self.db.create_scheduled_task(
             name=name[:120],
             task_type=task_type,
             payload=payload,
             weekdays=weekdays,
-            time_of_day=str(data.get("time_of_day")),
+            time_of_day=time_of_day,
             enabled=bool(data.get("enabled", True)),
             trading_day_only=bool(data.get("trading_day_only", True)),
+            schedule_mode=schedule_mode,
+            interval_minutes=interval_minutes,
+            next_run_at=next_run_at,
         )
+        return self._with_schedule_view(task)
 
     def update_task(self, task_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
         existing = self.get_task(task_id)
@@ -198,19 +326,60 @@ class ScheduledTaskService:
             fields["task_type"] = task_type
         if "payload" in data:
             fields["payload"] = normalize_payload(task_type, data.get("payload"))
+        schedule_mode = _normalize_schedule_mode(
+            data.get("schedule_mode", existing.get("schedule_mode") or "fixed")
+        )
+        if "schedule_mode" in data or schedule_mode != (existing.get("schedule_mode") or "fixed"):
+            fields["schedule_mode"] = schedule_mode
         if "weekdays" in data:
             fields["weekdays"] = _normalize_weekdays(data.get("weekdays"))
         if "time_of_day" in data:
-            _parse_time(str(data.get("time_of_day") or ""))
-            fields["time_of_day"] = str(data.get("time_of_day"))
+            raw_time = str(data.get("time_of_day") or ("00:00" if schedule_mode == "interval" else ""))
+            _parse_time(raw_time)
+            fields["time_of_day"] = raw_time
+        if schedule_mode == "fixed":
+            if not fields.get("time_of_day") and not existing.get("time_of_day"):
+                _parse_time("")
+            if "interval_minutes" in data or existing.get("interval_minutes") is not None:
+                fields["interval_minutes"] = None
+                fields["next_run_at"] = None
+            elif existing.get("schedule_mode") == "interval":
+                fields["interval_minutes"] = None
+                fields["next_run_at"] = None
+        else:
+            interval_minutes = _normalize_interval_minutes(
+                data.get("interval_minutes", existing.get("interval_minutes"))
+            )
+            schedule_changed = (
+                "schedule_mode" in data
+                or "interval_minutes" in data
+                or existing.get("schedule_mode") != "interval"
+            )
+            fields["interval_minutes"] = interval_minutes
+            if schedule_changed or not existing.get("next_run_at"):
+                fields["next_run_at"] = _naive_now() + timedelta(minutes=interval_minutes)
+            if not fields.get("time_of_day") and not existing.get("time_of_day"):
+                fields["time_of_day"] = "00:00"
         if "enabled" in data:
             fields["enabled"] = bool(data.get("enabled"))
+            if fields["enabled"] and schedule_mode == "interval":
+                interval_minutes = int(
+                    fields.get("interval_minutes", existing.get("interval_minutes")) or 0
+                )
+                next_run = _parse_iso_naive(fields.get("next_run_at", existing.get("next_run_at")))
+                if interval_minutes > 0 and (next_run is None or next_run <= _naive_now()):
+                    fields["interval_minutes"] = interval_minutes
+                    fields["next_run_at"] = _naive_now() + timedelta(minutes=interval_minutes)
+        elif schedule_mode == "interval" and not fields.get("next_run_at") and not existing.get("next_run_at"):
+            interval_minutes = int(fields.get("interval_minutes", existing.get("interval_minutes")) or 0)
+            if interval_minutes > 0:
+                fields["next_run_at"] = _naive_now() + timedelta(minutes=interval_minutes)
         if "trading_day_only" in data:
             fields["trading_day_only"] = bool(data.get("trading_day_only"))
         updated = self.db.update_scheduled_task(int(task_id), fields)
         if updated is None:
             raise KeyError(task_id)
-        return updated
+        return self._with_schedule_view(updated)
 
     def delete_task(self, task_id: int) -> bool:
         return self.db.delete_scheduled_task(int(task_id))
@@ -250,6 +419,11 @@ class ScheduledTaskService:
             for task in tasks:
                 if not task["enabled"]:
                     continue
+                # Interval tasks are scheduled by next_run_at and are not expanded
+                # into the legacy day-grid calendar; the task list shows their
+                # cycle and next run instead.
+                if task.get("schedule_mode") == "interval":
+                    continue
                 if weekday not in task["weekdays"]:
                     continue
                 slot_time = _parse_time(task["time_of_day"])
@@ -281,7 +455,7 @@ class ScheduledTaskService:
     # Execution
     # ------------------------------------------------------------------
     def run_due(self, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
-        """Execute slots that became due in the current minute."""
+        """Execute fixed slots in the current minute and due interval tasks."""
         current = now or datetime.now(MARKET_TZ)
         # Storage uses naive local datetimes; normalize aware "now" before
         # comparing with the naive slot so the subtraction cannot fail.
@@ -289,6 +463,28 @@ class ScheduledTaskService:
             current = current.replace(tzinfo=None)
         results: List[Dict[str, Any]] = []
         for task in self.list_tasks(enabled_only=True):
+            if task.get("schedule_mode") == "interval":
+                interval_minutes = int(task.get("interval_minutes") or 0)
+                due_at = _parse_iso_naive(task.get("next_run_at"))
+                if interval_minutes <= 0:
+                    continue
+                if due_at is None:
+                    self.db.set_scheduled_task_next_run(
+                        task["id"],
+                        current + timedelta(minutes=interval_minutes),
+                    )
+                    continue
+                if due_at > current:
+                    continue
+                results.append(
+                    self.execute(task, trigger_source="schedule", scheduled_for=due_at)
+                )
+                # Never backfill missed intervals: schedule the next slot from now.
+                self.db.set_scheduled_task_next_run(
+                    task["id"],
+                    current + timedelta(minutes=interval_minutes),
+                )
+                continue
             if current.weekday() not in task["weekdays"]:
                 continue
             slot_time = _parse_time(task["time_of_day"])
@@ -306,8 +502,9 @@ class ScheduledTaskService:
         scheduled_for: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         task_id = int(task["id"])
+        slot_timespec = "seconds" if task.get("schedule_mode") == "interval" else "minutes"
         slot_key = (
-            f"{task_id}:{scheduled_for.isoformat(timespec='minutes')}"
+            f"{task_id}:{scheduled_for.isoformat(timespec=slot_timespec)}"
             if scheduled_for is not None
             else None
         )
@@ -450,6 +647,8 @@ class ScheduledTaskService:
                 limit=int(payload.get("limit") or 200),
             )
             return "submitted", "回测任务已提交"
+        if task_type == "agent_task":
+            return self._dispatch_agent_task(task)
 
         prompt = str(payload.get("prompt") or "").strip()
         from src.agent.factory import build_general_chat_executor
@@ -462,4 +661,115 @@ class ScheduledTaskService:
         content = str(getattr(result, "content", "") or "").strip()
         if not content:
             return "success", "助手任务已执行，但没有返回内容"
+        return "success", content[:4000]
+
+    @staticmethod
+    def _build_agent_task_prompt(task: Dict[str, Any]) -> str:
+        payload = task.get("payload") or {}
+        template = str(payload.get("template") or "custom").strip().lower()
+        autonomy = str(payload.get("autonomy") or "advisory").strip().lower()
+        extra = str(payload.get("prompt") or "").strip()
+        now_text = datetime.now(MARKET_TZ).strftime("%Y-%m-%d %H:%M")
+        if template == "paper_review":
+            lookback_days = int(payload.get("lookback_days") or 7)
+            if autonomy == "auto_paper":
+                action_rule = (
+                    "如果存在近期有效且明确的买卖信号，并符合当前风险约束，"
+                    "可以调用 run_paper_auto_trade 触发一次模拟盘自动交易；"
+                    "没有合适信号或不确定时不要调用，并说明原因。"
+                )
+            else:
+                action_rule = (
+                    "本次只做分析与提醒，不要调用任何交易、修改持仓、告警或配置的工具。"
+                )
+            prompt = (
+                f"当前时间：{now_text}。\n"
+                "请对模拟盘做一次周期评估：先使用工具读取模拟盘账户/持仓/近期有效信号"
+                f"（回看 {lookback_days} 天）与相关风险信息，再归纳当前仓位、风险点和候选动作。\n"
+                f"{action_rule}\n"
+                "请用 Markdown 输出：一句话结论、关键依据、风险提示、建议/执行结果。"
+                "必须基于工具读取到的真实数据，不要编造。"
+            )
+        elif template == "reminder_digest":
+            prompt = (
+                f"当前时间：{now_text}。\n"
+                "请生成一条主动提醒摘要：使用工具检查当前持仓、自选股、近期有效信号、"
+                "告警与最近的相关市场/事件信息，归纳真正需要用户关注的变化。\n"
+                "如果没有重要变化，用一句话说明无需操作。\n"
+                "请用 Markdown 输出：一句话结论，然后最多 5 条要点；"
+                "只做提醒，不要调用任何交易、修改持仓、告警、配置或定时任务的工具。"
+                "必须基于工具读取到的真实数据，不要编造。"
+            )
+        else:
+            prompt = extra
+        if extra and template != "custom":
+            prompt = f"{prompt}\n\n附加要求：{extra}"
+        return prompt
+
+    def _dispatch_agent_task(self, task: Dict[str, Any]) -> tuple[str, str]:
+        payload = task.get("payload") or {}
+        prompt = self._build_agent_task_prompt(task)
+        if not prompt:
+            return "failed", "助手任务缺少可执行指令"
+        from src.agent.factory import build_general_chat_executor, get_tool_registry
+
+        registry = get_tool_registry()
+        read_only_tools = tuple(
+            tool.name
+            for tool in registry.list_tools()
+            if tool.policy.read_only is True
+        )
+        if payload.get("template") == "paper_review" and payload.get("autonomy") == "auto_paper":
+            allowed_tools = read_only_tools + ("run_paper_auto_trade",)
+        else:
+            allowed_tools = read_only_tools
+        executor = build_general_chat_executor(self.config)
+        result = executor.chat(
+            message=prompt,
+            session_id=f"scheduled:{task['id']}",
+            tool_allowlist=allowed_tools,
+        )
+        if getattr(result, "success", True) is False:
+            return "failed", str(getattr(result, "error", "") or "助手任务执行失败")
+        content = str(getattr(result, "content", "") or "").strip()
+        if not content:
+            return "success", "助手任务已执行，但没有返回内容"
+
+        message_id: Optional[int] = None
+        if bool(payload.get("inbox", True)):
+            message_id = self.db.save_proactive_message(
+                "scheduled",
+                str(task.get("name") or "定时任务"),
+                content,
+            )
+        if bool(payload.get("notify", False)):
+            try:
+                from src.services.proactive_notifications import (
+                    in_quiet_hours,
+                    send_proactive_message,
+                )
+
+                if not in_quiet_hours(self.config):
+                    if self.notifier is None:
+                        from src.notification import NotificationService
+
+                        self.notifier = NotificationService()
+                    send_proactive_message(
+                        self.notifier,
+                        self.config,
+                        content,
+                        severity="info",
+                        dedup_key=(
+                            f"scheduled-task:{task['id']}:"
+                            f"{datetime.now(MARKET_TZ):%Y%m%d%H%M}"
+                        ),
+                        cooldown_key=f"scheduled_task_{task['id']}",
+                        item_id=message_id,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "[ScheduledTask] task %s push notification failed: %s",
+                    task.get("id"),
+                    exc,
+                )
         return "success", content[:4000]

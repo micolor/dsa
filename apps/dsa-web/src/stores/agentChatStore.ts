@@ -413,7 +413,7 @@ interface AgentChatActions {
   setSessionsQuery: (query: string) => Promise<void>;
   setSessionStockContext: (sessionId: string, context: SessionStockContext | null) => void;
   loadInitialSession: () => Promise<void>;
-  switchSession: (targetSessionId: string) => Promise<void>;
+  switchSession: (targetSessionId: string, options?: { anchorMessageId?: number }) => Promise<void>;
   refreshSessionDetail: (targetSessionId: string) => Promise<void>;
   startNewChat: () => void;
   stopStream: () => Promise<void>;
@@ -737,9 +737,32 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     }
   },
 
-  switchSession: async (targetSessionId) => {
+  switchSession: async (targetSessionId, options) => {
     const { sessionId, messages } = get();
-    if (targetSessionId === sessionId && messages.length > 0) return;
+    const anchorMessageId = options?.anchorMessageId;
+    const hasAnchor = typeof anchorMessageId === 'number' && anchorMessageId > 0;
+    if (targetSessionId === sessionId && messages.length > 0) {
+      if (!hasAnchor) return;
+      if (messages.some((message) => message.id === String(anchorMessageId))) return;
+      if (get().loading || get().sessionStreams[targetSessionId]?.loading) return;
+      try {
+        const detail = await agentApi.getChatSessionMessages(targetSessionId, { anchorMessageId });
+        if (get().sessionId !== targetSessionId) return;
+        if (get().loading || get().sessionStreams[targetSessionId]?.loading) return;
+        if (sessionDetailHasMessages(detail)) {
+          applySessionDetail(targetSessionId, detail);
+        }
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const loadTargetDetail = () => (
+      hasAnchor
+        ? agentApi.getChatSessionMessages(targetSessionId, { anchorMessageId })
+        : agentApi.getChatSessionMessages(targetSessionId)
+    );
 
     // 切换不会中断任何流：旧会话的流继续写 sessionStreams[旧会话]。
     snapshotActiveSessionStream();
@@ -764,7 +787,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       );
       if (!hasVisibleAnswer || targetStream.terminalStatus || targetStream.chatError) {
         try {
-          const detail = await agentApi.getChatSessionMessages(targetSessionId);
+          const detail = await loadTargetDetail();
           if (get().sessionId !== targetSessionId) {
             return;
           }
@@ -786,7 +809,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     }
 
     try {
-      const detail = await agentApi.getChatSessionMessages(targetSessionId);
+      const detail = await loadTargetDetail();
       if (get().sessionId !== targetSessionId) {
         return;
       }

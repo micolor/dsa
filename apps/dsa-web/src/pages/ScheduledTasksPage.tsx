@@ -1,6 +1,6 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarDays, ChevronLeft, ChevronRight, Pencil, Play, Plus, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Clock, Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { scheduledTasksApi } from '../api/scheduledTasks';
 import {
@@ -16,19 +16,19 @@ import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { SCHEDULED_TASKS_TEXT } from '../locales/featureText';
 import type {
   ScheduledTask,
-  ScheduledTaskCalendar,
   ScheduledTaskInput,
-  ScheduledTaskOccurrence,
+  ScheduledTaskScheduleMode,
   ScheduledTaskType,
 } from '../types/scheduledTasks';
 import { cn } from '../utils/cn';
 
 const TYPE_OPTIONS: ScheduledTaskType[] = [
+  'agent_task',
+  'paper_auto_trade',
   'stock_analysis',
   'market_review',
   'screening',
   'data_refresh',
-  'paper_auto_trade',
   'backtest',
   'agent_prompt',
 ];
@@ -43,9 +43,16 @@ const STATUS_TONE: Record<string, string> = {
   running: 'text-cyan',
 };
 
+type CycleUnit = 'minute' | 'hour' | 'day';
+type AgentTemplate = 'custom' | 'paper_review' | 'reminder_digest';
+type AgentAutonomy = 'advisory' | 'auto_paper';
+
 type FormState = {
   name: string;
   taskType: ScheduledTaskType;
+  scheduleMode: ScheduledTaskScheduleMode;
+  cycleValue: string;
+  cycleUnit: CycleUnit;
   timeOfDay: string;
   weekdays: number[];
   tradingDayOnly: boolean;
@@ -57,6 +64,7 @@ type FormState = {
   forceRefresh: boolean;
   region: 'cn' | 'hk' | 'us';
   notify: boolean;
+  inbox: boolean;
   strategy: string;
   market: 'cn' | 'hk' | 'us';
   maxResults: string;
@@ -64,11 +72,16 @@ type FormState = {
   code: string;
   limit: string;
   prompt: string;
+  template: AgentTemplate;
+  autonomy: AgentAutonomy;
 };
 
 const DEFAULT_FORM: FormState = {
   name: '',
-  taskType: 'stock_analysis',
+  taskType: 'agent_task',
+  scheduleMode: 'interval',
+  cycleValue: '1',
+  cycleUnit: 'hour',
   timeOfDay: '08:30',
   weekdays: [0, 1, 2, 3, 4],
   tradingDayOnly: true,
@@ -80,6 +93,7 @@ const DEFAULT_FORM: FormState = {
   forceRefresh: false,
   region: 'cn',
   notify: false,
+  inbox: true,
   strategy: 'capital_heat',
   market: 'cn',
   maxResults: '20',
@@ -87,34 +101,37 @@ const DEFAULT_FORM: FormState = {
   code: '',
   limit: '200',
   prompt: '',
+  template: 'reminder_digest',
+  autonomy: 'advisory',
 };
 
-function toIsoDate(value: Date): string {
-  const year = value.getFullYear();
-  const month = String(value.getMonth() + 1).padStart(2, '0');
-  const day = String(value.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-function startOfGrid(month: Date): Date {
-  const first = new Date(month.getFullYear(), month.getMonth(), 1);
-  const mondayOffset = (first.getDay() + 6) % 7;
-  return new Date(first.getFullYear(), first.getMonth(), first.getDate() - mondayOffset);
-}
-
-function addDays(value: Date, days: number): Date {
-  return new Date(value.getFullYear(), value.getMonth(), value.getDate() + days);
+function cycleForTask(task: ScheduledTask): Pick<FormState, 'cycleValue' | 'cycleUnit'> {
+  const minutes = task.intervalMinutes ?? 60;
+  if (minutes > 0 && minutes % 1440 === 0) {
+    return { cycleValue: String(minutes / 1440), cycleUnit: 'day' };
+  }
+  if (minutes > 0 && minutes % 60 === 0) {
+    return { cycleValue: String(minutes / 60), cycleUnit: 'hour' };
+  }
+  return { cycleValue: String(Math.max(1, minutes)), cycleUnit: 'minute' };
 }
 
 function buildForm(task?: ScheduledTask): FormState {
   if (!task) return { ...DEFAULT_FORM };
   const payload = task.payload || {};
   const asText = (value: unknown) => (Array.isArray(value) ? value.join(', ') : String(value ?? ''));
+  const template = (['custom', 'paper_review', 'reminder_digest'].includes(String(payload.template))
+    ? payload.template
+    : 'custom') as AgentTemplate;
+  const cycle = cycleForTask(task);
   return {
     name: task.name,
     taskType: task.taskType,
-    timeOfDay: task.timeOfDay,
-    weekdays: task.weekdays.length ? task.weekdays : [0, 1, 2, 3, 4],
+    scheduleMode: task.scheduleMode === 'interval' ? 'interval' : 'fixed',
+    cycleValue: cycle.cycleValue,
+    cycleUnit: cycle.cycleUnit,
+    timeOfDay: task.timeOfDay || '08:30',
+    weekdays: task.weekdays?.length ? task.weekdays : [0, 1, 2, 3, 4],
     tradingDayOnly: task.tradingDayOnly,
     enabled: task.enabled,
     stocksText: asText(payload.stocks),
@@ -124,6 +141,7 @@ function buildForm(task?: ScheduledTask): FormState {
     forceRefresh: Boolean(payload.force_refresh),
     region: (['cn', 'hk', 'us'].includes(String(payload.region)) ? payload.region : 'cn') as FormState['region'],
     notify: Boolean(payload.notify),
+    inbox: payload.inbox === undefined ? true : Boolean(payload.inbox),
     strategy: String(payload.strategy || 'capital_heat'),
     market: (['cn', 'hk', 'us'].includes(String(payload.market)) ? payload.market : 'cn') as FormState['market'],
     maxResults: String(payload.max_results ?? 20),
@@ -131,10 +149,22 @@ function buildForm(task?: ScheduledTask): FormState {
     code: String(payload.code ?? ''),
     limit: String(payload.limit ?? 200),
     prompt: String(payload.prompt ?? ''),
+    template,
+    autonomy: payload.autonomy === 'auto_paper' ? 'auto_paper' : 'advisory',
   };
 }
 
 function buildPayload(form: FormState): Record<string, unknown> {
+  if (form.taskType === 'agent_task') {
+    return {
+      template: form.template,
+      prompt: form.prompt.trim(),
+      autonomy: form.template === 'paper_review' ? form.autonomy : 'advisory',
+      lookback_days: Number(form.lookbackDays) || 7,
+      notify: form.notify,
+      inbox: form.inbox,
+    };
+  }
   if (form.taskType === 'stock_analysis') {
     return {
       stocks: form.stocksText.split(/[\s,，;；]+/).map((code) => code.trim()).filter(Boolean),
@@ -167,15 +197,24 @@ function buildPayload(form: FormState): Record<string, unknown> {
   return { prompt: form.prompt.trim(), notify: form.notify };
 }
 
+function formatDateTime(value: string | null, language: 'zh' | 'en'): string {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat(language === 'en' ? 'en-US' : 'zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
+}
+
 const ScheduledTasksPage: React.FC = () => {
   const { language } = useUiLanguage();
   const text = SCHEDULED_TASKS_TEXT[language];
-  const [month, setMonth] = useState(() => new Date());
-  const [calendar, setCalendar] = useState<ScheduledTaskCalendar | null>(null);
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ParsedApiError | null>(null);
-  const [selectedDate, setSelectedDate] = useState(() => toIsoDate(new Date()));
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<ScheduledTask | null>(null);
   const [form, setForm] = useState<FormState>(DEFAULT_FORM);
@@ -183,62 +222,30 @@ const ScheduledTasksPage: React.FC = () => {
   const [deleting, setDeleting] = useState<ScheduledTask | null>(null);
   const [busyTask, setBusyTask] = useState<number | null>(null);
   const [notice, setNotice] = useState('');
-  const [dayOpen, setDayOpen] = useState(false);
-  const requestIdRef = useRef(0);
 
   useEffect(() => {
     document.title = text.documentTitle;
   }, [text.documentTitle]);
 
-  const cells = useMemo(() => {
-    const start = startOfGrid(month);
-    return Array.from({ length: 42 }, (_, index) => addDays(start, index));
-  }, [month]);
-
   const load = useCallback(async () => {
-    const start = toIsoDate(cells[0]);
-    const end = toIsoDate(cells[cells.length - 1]);
-    const requestId = requestIdRef.current + 1;
-    requestIdRef.current = requestId;
-    const isLatest = () => requestIdRef.current === requestId;
     setLoading(true);
     try {
-      const [taskItems, calendarData] = await Promise.all([
-        scheduledTasksApi.list(),
-        scheduledTasksApi.calendar(start, end),
-      ]);
-      if (!isLatest()) return;
+      const taskItems = await scheduledTasksApi.list();
       setTasks(taskItems);
-      setCalendar(calendarData);
       setError(null);
     } catch (loadError) {
-      if (isLatest()) setError(getParsedApiError(loadError));
+      setError(getParsedApiError(loadError));
     } finally {
-      if (isLatest()) setLoading(false);
+      setLoading(false);
     }
-  }, [cells]);
+  }, []);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const occurrencesByDate = useMemo(() => {
-    const grouped: Record<string, ScheduledTaskOccurrence[]> = {};
-    for (const occurrence of calendar?.occurrences ?? []) {
-      const day = occurrence.scheduledFor.slice(0, 10);
-      (grouped[day] ||= []).push(occurrence);
-    }
-    return grouped;
-  }, [calendar]);
-
-  const dayOccurrences = occurrencesByDate[selectedDate] ?? [];
-  const todayIso = toIsoDate(new Date());
-  const monthLabel = new Intl.DateTimeFormat(language === 'en' ? 'en-US' : 'zh-CN', {
-    year: 'numeric',
-    month: 'long',
-  }).format(month);
-
   const typeLabel = (type: ScheduledTaskType): string => {
+    if (type === 'agent_task') return text.typeAgentTask;
     if (type === 'stock_analysis') return text.typeStockAnalysis;
     if (type === 'market_review') return text.typeMarketReview;
     if (type === 'screening') return text.typeScreening;
@@ -246,6 +253,12 @@ const ScheduledTasksPage: React.FC = () => {
     if (type === 'paper_auto_trade') return text.typePaperAutoTrade;
     if (type === 'backtest') return text.typeBacktest;
     return text.typeAgentPrompt;
+  };
+
+  const templateLabel = (template: AgentTemplate): string => {
+    if (template === 'paper_review') return text.templatePaperReview;
+    if (template === 'reminder_digest') return text.templateReminderDigest;
+    return text.templateCustom;
   };
 
   const statusLabel = (status: string): string => {
@@ -259,6 +272,29 @@ const ScheduledTasksPage: React.FC = () => {
       running: text.statusRunning,
     };
     return map[status] ?? status;
+  };
+
+  const cycleLabel = (task: ScheduledTask): string => {
+    if (task.scheduleMode === 'interval') {
+      const minutes = task.intervalMinutes ?? 0;
+      if (minutes > 0 && minutes % 1440 === 0) {
+        return text.cycleEvery.replace('{value}', String(minutes / 1440)).replace('{unit}', text.unitDay);
+      }
+      if (minutes > 0 && minutes % 60 === 0) {
+        return text.cycleEvery.replace('{value}', String(minutes / 60)).replace('{unit}', text.unitHour);
+      }
+      return text.cycleEvery.replace('{value}', String(minutes)).replace('{unit}', text.unitMinute);
+    }
+    const days = task.weekdays?.length ? task.weekdays : [];
+    if (days.length === 7) {
+      return `${text.everyDay} ${task.timeOfDay}`;
+    }
+    const separator = language === 'en' ? ', ' : '、';
+    const names = days.map((day) => {
+      const label = text.weekdays[day] ?? '';
+      return language === 'zh' && label ? `周${label}` : label;
+    }).filter(Boolean).join(separator);
+    return `${names || text.everyDay} ${task.timeOfDay}`;
   };
 
   const openCreate = () => {
@@ -282,6 +318,10 @@ const ScheduledTasksPage: React.FC = () => {
       payload: buildPayload(form),
       weekdays: form.weekdays,
       timeOfDay: form.timeOfDay,
+      scheduleMode: form.scheduleMode,
+      intervalMinutes: form.scheduleMode === 'interval'
+        ? Math.round(Number(form.cycleValue) * (form.cycleUnit === 'day' ? 1440 : form.cycleUnit === 'hour' ? 60 : 1))
+        : null,
       enabled: form.enabled,
       tradingDayOnly: form.tradingDayOnly,
     };
@@ -289,7 +329,20 @@ const ScheduledTasksPage: React.FC = () => {
       setNotice(language === 'en' ? 'Task name is required' : '任务名称不能为空');
       return;
     }
-    if (input.taskType === 'agent_prompt' && String(input.payload.prompt || '').trim().length < 5) {
+    if (form.scheduleMode === 'interval') {
+      const interval = Number(input.intervalMinutes);
+      if (!Number.isFinite(interval) || interval < 1 || interval > 43200) {
+        setNotice(language === 'en' ? 'Cycle must be between 1 minute and 30 days' : '循环周期需在 1 分钟到 30 天之间');
+        return;
+      }
+    } else if (!form.weekdays.length) {
+      setNotice(language === 'en' ? 'Select at least one weekday' : '请至少选择一个重复日');
+      return;
+    }
+    if (
+      (input.taskType === 'agent_prompt' || (input.taskType === 'agent_task' && form.template === 'custom'))
+      && String(input.payload.prompt || '').trim().length < 5
+    ) {
       setNotice(language === 'en' ? 'Prompt must be at least 5 characters' : '助手指令至少 5 个字符');
       return;
     }
@@ -349,12 +402,14 @@ const ScheduledTasksPage: React.FC = () => {
     setForm((current) => ({ ...current, [key]: value }));
   };
 
-  const selectedWeekday = (new Date(`${selectedDate}T00:00:00`).getDay() + 6) % 7;
-  const disabledDayTasks = tasks.filter((task) => (
-    !task.enabled
-    && task.weekdays.includes(selectedWeekday)
-    && !dayOccurrences.some((item) => item.task.id === task.id)
-  ));
+  const cycleUnitOptions = [
+    { value: 'minute' as const, label: text.unitMinute },
+    { value: 'hour' as const, label: text.unitHour },
+    { value: 'day' as const, label: text.unitDay },
+  ];
+  const agentTemplateOptions = (['reminder_digest', 'paper_review', 'custom'] as AgentTemplate[]).map(
+    (value) => ({ value, label: templateLabel(value) }),
+  );
 
   return (
     <AppPage className="space-y-5">
@@ -386,177 +441,106 @@ const ScheduledTasksPage: React.FC = () => {
         </div>
       ) : null}
 
-      <section className="glass-card !border-transparent p-4 md:p-5">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CalendarDays className="h-4 w-4 text-primary" aria-hidden="true" />
-              <h2 className="text-base font-semibold text-foreground">{text.calendar}</h2>
-              <span className="text-sm text-secondary-text">{monthLabel}</span>
-            </div>
-            <div className="flex items-center gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={text.prevMonth}
-                onClick={() => {
-                  const next = new Date(month.getFullYear(), month.getMonth() - 1, 1);
-                  setMonth(next);
-                  setSelectedDate(toIsoDate(next));
-                }}
-              >
-                <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  const now = new Date();
-                  setMonth(now);
-                  setSelectedDate(toIsoDate(now));
-                }}
-              >
-                {text.today}
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                aria-label={text.nextMonth}
-                onClick={() => {
-                  const next = new Date(month.getFullYear(), month.getMonth() + 1, 1);
-                  setMonth(next);
-                  setSelectedDate(toIsoDate(next));
-                }}
-              >
-                <ChevronRight className="h-4 w-4" aria-hidden="true" />
-              </Button>
-            </div>
+      {tasks.length > 0 ? (
+        <section className="glass-card !border-transparent p-4 md:p-5">
+          <div className="mb-4 flex items-center gap-2">
+            <Clock className="h-4 w-4 text-primary" aria-hidden="true" />
+            <h2 className="text-base font-semibold text-foreground">{text.taskList}</h2>
+            <span className="text-sm text-secondary-text">{tasks.length}</span>
           </div>
-
-          <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-muted-text">
-            {text.weekdays.map((day) => <span key={day} className="py-1">{day}</span>)}
-          </div>
-          <div className="mt-1 grid grid-cols-7 gap-1">
-            {cells.map((cell) => {
-              const iso = toIsoDate(cell);
-              const inMonth = cell.getMonth() === month.getMonth();
-              const selected = iso === selectedDate;
-              const dayItems = occurrencesByDate[iso] ?? [];
-              return (
-                <button
-                  key={iso}
-                  type="button"
-                  onClick={() => {
-                    setSelectedDate(iso);
-                    setDayOpen(true);
-                  }}
-                  className={cn(
-                    'min-h-[5.5rem] rounded-lg border p-1.5 text-left align-top transition-colors',
-                    selected
-                      ? 'border-primary/40 bg-primary/10'
-                      : 'border-border/40 bg-card/30 hover:bg-hover',
-                    !inMonth && 'opacity-45',
-                  )}
-                >
-                  <span className={cn(
-                    'inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-[11px]',
-                    iso === todayIso ? 'bg-primary/20 font-semibold text-primary' : 'text-secondary-text',
-                  )}>
-                    {cell.getDate()}
-                  </span>
-                  <span className="mt-1 block space-y-0.5">
-                    {dayItems.slice(0, 2).map((item) => (
-                      <span
-                        key={`${item.task.id}-${item.scheduledFor}`}
-                        className={cn('block truncate rounded bg-surface/60 px-1 text-[10px] leading-4', STATUS_TONE[item.status])}
-                      >
-                        {item.scheduledFor.slice(11)} {item.task.name}
+          <div className="space-y-2">
+            {tasks.map((task) => (
+              <article
+                key={task.id}
+                data-testid={`scheduled-task-${task.id}`}
+                className={cn(
+                  'rounded-xl border border-border/50 bg-card/40 p-3',
+                  !task.enabled && 'opacity-75',
+                )}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h3 className="truncate text-sm font-semibold text-foreground">{task.name}</h3>
+                      <span className="rounded-full border border-border/60 px-1.5 py-0.5 text-[10px] text-secondary-text">
+                        {typeLabel(task.taskType)}
                       </span>
-                    ))}
-                    {dayItems.length > 2 ? (
-                      <span className="block text-[10px] text-muted-text">+{dayItems.length - 2}</span>
+                      <span className="rounded-full border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
+                        {cycleLabel(task)}
+                      </span>
+                      <span className={cn('text-[10px]', task.enabled ? 'text-success' : 'text-muted-text')}>
+                        {task.enabled ? text.enabled : text.disabled}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-secondary-text">
+                      <span>
+                        {text.nextRun}: {task.enabled && task.nextRunAt
+                          ? formatDateTime(task.nextRunAt, language)
+                          : text.noNextRun}
+                      </span>
+                      <span>
+                        {text.lastRun}: {task.lastRunAt
+                          ? formatDateTime(task.lastRunAt, language)
+                          : text.neverRun}
+                      </span>
+                      {task.lastStatus ? (
+                        <span className={STATUS_TONE[task.lastStatus] ?? 'text-secondary-text'}>
+                          {statusLabel(task.lastStatus)}
+                        </span>
+                      ) : null}
+                    </div>
+                    {task.lastMessage ? (
+                      <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-muted-text">
+                        {task.lastMessage}
+                      </p>
                     ) : null}
-                  </span>
-                </button>
-              );
-            })}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={!task.enabled}
+                      onClick={() => void runTask(task)}
+                      isLoading={busyTask === task.id}
+                    >
+                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      {text.runNow}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => void toggleTask(task)}
+                      disabled={busyTask === task.id}
+                    >
+                      {task.enabled ? text.disable : text.enable}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={text.edit}
+                      onClick={() => openEdit(task)}
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-label={text.delete}
+                      onClick={() => setDeleting(task)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-danger" aria-hidden="true" />
+                    </Button>
+                  </div>
+                </div>
+              </article>
+            ))}
           </div>
-      </section>
-
-      <Dialog
-        isOpen={dayOpen}
-        onClose={() => setDayOpen(false)}
-        title={selectedDate}
-        ariaLabel={`${text.calendar} ${selectedDate}`}
-        eyebrow={text.calendar}
-        widthClassName="sm:max-w-2xl"
-      >
-        <div className="space-y-2">
-          <p className="text-xs text-muted-text">
-            {new Intl.DateTimeFormat(language === 'en' ? 'en-US' : 'zh-CN', { weekday: 'long' }).format(
-              new Date(`${selectedDate}T00:00:00`),
-            )}
-          </p>
-          {dayOccurrences.length === 0 ? (
-            <p className="py-8 text-center text-xs text-muted-text">{text.noDayTasks}</p>
-          ) : null}
-          {dayOccurrences.map((item) => (
-            <div key={`${item.task.id}-${item.scheduledFor}`} className="rounded-xl border border-border/50 bg-card/40 p-3">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-foreground">{item.task.name}</p>
-                  <p className="mt-0.5 text-xs text-secondary-text">
-                    {item.scheduledFor.slice(11)} · {typeLabel(item.task.taskType)}
-                  </p>
-                </div>
-                <span className={cn('shrink-0 text-[11px]', STATUS_TONE[item.status])}>{statusLabel(item.status)}</span>
-              </div>
-              {item.message ? <p className="mt-2 line-clamp-3 text-[11px] text-muted-text">{item.message}</p> : null}
-              <div className="mt-2 flex flex-wrap justify-end gap-1">
-                <Button type="button" variant="ghost" size="sm" onClick={() => void runTask(item.task)} isLoading={busyTask === item.task.id}>
-                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                  {text.runNow}
-                </Button>
-                <Button type="button" variant="ghost" size="sm" onClick={() => void toggleTask(item.task)} disabled={busyTask === item.task.id}>
-                  {item.task.enabled ? text.disable : text.enable}
-                </Button>
-                <Button type="button" variant="ghost" size="sm" aria-label={text.edit} onClick={() => openEdit(item.task)}>
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                </Button>
-                <Button type="button" variant="ghost" size="sm" aria-label={text.delete} onClick={() => setDeleting(item.task)}>
-                  <Trash2 className="h-3.5 w-3.5 text-danger" aria-hidden="true" />
-                </Button>
-              </div>
-            </div>
-          ))}
-          {disabledDayTasks.map((task) => (
-            <div key={`disabled-${task.id}`} className="rounded-xl border border-border/50 bg-card/40 p-3 opacity-75">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-foreground">{task.name}</p>
-                  <p className="mt-0.5 text-xs text-secondary-text">
-                    {task.timeOfDay} · {typeLabel(task.taskType)}
-                  </p>
-                </div>
-                <span className="shrink-0 text-[11px] text-muted-text">{text.disabled}</span>
-              </div>
-              <div className="mt-2 flex flex-wrap justify-end gap-1">
-                <Button type="button" variant="ghost" size="sm" onClick={() => void toggleTask(task)} disabled={busyTask === task.id}>
-                  {text.enable}
-                </Button>
-                <Button type="button" variant="ghost" size="sm" aria-label={text.edit} onClick={() => openEdit(task)}>
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                </Button>
-                <Button type="button" variant="ghost" size="sm" aria-label={text.delete} onClick={() => setDeleting(task)}>
-                  <Trash2 className="h-3.5 w-3.5 text-danger" aria-hidden="true" />
-                </Button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </Dialog>
+        </section>
+      ) : null}
 
       <Dialog
         isOpen={dialogOpen}
@@ -584,43 +568,85 @@ const ScheduledTasksPage: React.FC = () => {
               options={TYPE_OPTIONS.map((type) => ({ value: type, label: typeLabel(type) }))}
               onChange={(value) => updateForm('taskType', value as ScheduledTaskType)}
             />
-            <label className="block text-sm">
-              <span className="mb-1 block font-medium text-foreground">{text.time}</span>
-              <input
-                type="time"
-                value={form.timeOfDay}
-                onChange={(event) => updateForm('timeOfDay', event.target.value)}
-                className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
-              />
-              <span className="mt-1 block text-[11px] text-muted-text">{text.timeHint}</span>
-            </label>
+            <Select
+              label={text.scheduleMode}
+              value={form.scheduleMode}
+              options={[
+                { value: 'interval', label: text.scheduleInterval },
+                { value: 'fixed', label: text.scheduleFixed },
+              ]}
+              onChange={(value) => updateForm('scheduleMode', value as ScheduledTaskScheduleMode)}
+            />
           </div>
 
-          <div>
-            <span className="mb-1.5 block text-sm font-medium text-foreground">{text.repeat}</span>
-            <div className="flex flex-wrap gap-1.5">
-              {text.weekdays.map((label, index) => {
-                const active = form.weekdays.includes(index);
-                return (
-                  <button
-                    key={label}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => updateForm(
-                      'weekdays',
-                      active ? form.weekdays.filter((day) => day !== index) : [...form.weekdays, index].sort((a, b) => a - b),
-                    )}
-                    className={cn(
-                      'h-8 min-w-9 rounded-lg border px-2 text-xs transition-colors',
-                      active ? 'border-primary/30 bg-primary/15 text-primary' : 'border-border/60 text-secondary-text hover:bg-hover',
-                    )}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+          {form.scheduleMode === 'interval' ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.intervalValue}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={43200}
+                    value={form.cycleValue}
+                    onChange={(event) => updateForm('cycleValue', event.target.value)}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                </label>
+                <Select
+                  label={text.intervalUnit}
+                  value={form.cycleUnit}
+                  options={cycleUnitOptions}
+                  onChange={(value) => updateForm('cycleUnit', value as CycleUnit)}
+                />
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-text">{text.intervalHint}</p>
             </div>
-          </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.time}</span>
+                  <input
+                    type="time"
+                    value={form.timeOfDay}
+                    onChange={(event) => updateForm('timeOfDay', event.target.value)}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                  <span className="mt-1 block text-[11px] text-muted-text">{text.timeHint}</span>
+                </label>
+              </div>
+              <div>
+                <span className="mb-1.5 block text-sm font-medium text-foreground">{text.repeat}</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {text.weekdays.map((label, index) => {
+                    const active = form.weekdays.includes(index);
+                    return (
+                      <button
+                        key={label}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => updateForm(
+                          'weekdays',
+                          active
+                            ? form.weekdays.filter((day) => day !== index)
+                            : [...form.weekdays, index].sort((a, b) => a - b),
+                        )}
+                        className={cn(
+                          'h-8 min-w-9 rounded-lg border px-2 text-xs transition-colors',
+                          active
+                            ? 'border-primary/30 bg-primary/15 text-primary'
+                            : 'border-border/60 text-secondary-text hover:bg-hover',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
 
           <label className="flex items-center gap-2 text-sm text-foreground">
             <input
@@ -630,6 +656,75 @@ const ScheduledTasksPage: React.FC = () => {
             />
             {text.tradingDayOnly}
           </label>
+
+          {form.taskType === 'agent_task' ? (
+            <div className="space-y-3">
+              <Select
+                label={text.template}
+                value={form.template}
+                options={agentTemplateOptions}
+                onChange={(value) => updateForm('template', value as AgentTemplate)}
+              />
+              {form.template === 'paper_review' ? (
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Select
+                    label={text.autonomy}
+                    value={form.autonomy}
+                    options={[
+                      { value: 'advisory', label: text.autonomyAdvisory },
+                      { value: 'auto_paper', label: text.autonomyAutoPaper },
+                    ]}
+                    onChange={(value) => updateForm('autonomy', value as AgentAutonomy)}
+                  />
+                  <label className="block text-sm">
+                    <span className="mb-1 block font-medium text-foreground">{text.lookbackDays}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={form.lookbackDays}
+                      onChange={(event) => updateForm('lookbackDays', event.target.value)}
+                      className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                    />
+                  </label>
+                </div>
+              ) : null}
+              {form.template === 'paper_review' ? (
+                <p className="text-[11px] leading-relaxed text-muted-text">{text.autonomyHint}</p>
+              ) : null}
+              <label className="block text-sm">
+                <span className="mb-1 block font-medium text-foreground">{text.prompt}</span>
+                <textarea
+                  value={form.prompt}
+                  onChange={(event) => updateForm('prompt', event.target.value)}
+                  placeholder={form.template === 'custom' ? text.promptHint : text.agentPromptExtraHint}
+                  rows={3}
+                  className="w-full rounded-lg border border-border/60 bg-background/50 px-3 py-2 text-sm text-foreground"
+                />
+                <span className="mt-1 block text-[11px] text-muted-text">
+                  {form.template === 'custom' ? text.agentPromptHint : text.templateHint}
+                </span>
+              </label>
+              <div className="flex flex-wrap gap-4">
+                <label className="flex items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={form.inbox}
+                    onChange={(event) => updateForm('inbox', event.target.checked)}
+                  />
+                  {text.inbox}
+                </label>
+                <label className="flex items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={form.notify}
+                    onChange={(event) => updateForm('notify', event.target.checked)}
+                  />
+                  {text.notify}
+                </label>
+              </div>
+            </div>
+          ) : null}
 
           {form.taskType === 'stock_analysis' ? (
             <div className="space-y-3">
@@ -834,7 +929,7 @@ const ScheduledTasksPage: React.FC = () => {
         onCancel={() => setDeleting(null)}
       />
 
-      {loading && !calendar ? <Loading label={text.loading} /> : null}
+      {loading && tasks.length === 0 ? <Loading label={text.loading} /> : null}
     </AppPage>
   );
 };

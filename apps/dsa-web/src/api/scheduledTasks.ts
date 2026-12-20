@@ -14,6 +14,8 @@ function toSnakeInput(input: Partial<ScheduledTaskInput>): Record<string, unknow
   if (input.payload !== undefined) payload.payload = input.payload;
   if (input.weekdays !== undefined) payload.weekdays = input.weekdays;
   if (input.timeOfDay !== undefined) payload.time_of_day = input.timeOfDay;
+  if (input.scheduleMode !== undefined) payload.schedule_mode = input.scheduleMode;
+  if (input.intervalMinutes !== undefined) payload.interval_minutes = input.intervalMinutes;
   if (input.enabled !== undefined) payload.enabled = input.enabled;
   if (input.tradingDayOnly !== undefined) payload.trading_day_only = input.tradingDayOnly;
   return payload;

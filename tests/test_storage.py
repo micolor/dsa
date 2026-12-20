@@ -1573,5 +1573,65 @@ def test_get_chat_sessions_content_search_respects_prefix_and_limit():
     assert limited[0]["match_snippet"]
     DatabaseManager.reset_instance()
 
+def test_get_chat_sessions_content_search_snippet_strips_markdown():
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    db.save_conversation_message(
+        "md-session",
+        "assistant",
+        "## 财报概览\n**毛利率** 明显改善，`现金流` 稳健",
+    )
+
+    results = db.get_chat_sessions(query="毛利率")
+
+    assert [item["session_id"] for item in results] == ["md-session"]
+    snippet = results[0]["match_snippet"]
+    assert "毛利率" in snippet
+    assert "**" not in snippet
+    assert "`" not in snippet
+    assert "##" not in snippet
+    DatabaseManager.reset_instance()
+
+
+def test_get_conversation_messages_anchor_window_and_fallback():
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    session_id = "anchor-window-session"
+    message_ids = [
+        db.save_conversation_message(
+            session_id,
+            "user" if index % 2 == 0 else "assistant",
+            f"message-{index}",
+        )
+        for index in range(12)
+    ]
+    db.save_conversation_message_metadata(
+        session_id,
+        message_ids[5],
+        {"skills": ["technical"]},
+    )
+
+    window = db.get_conversation_messages(
+        session_id,
+        limit=5,
+        anchor_message_id=message_ids[5],
+    )
+    assert [int(item["id"]) for item in window] == message_ids[3:8]
+    anchored = next(item for item in window if int(item["id"]) == message_ids[5])
+    assert anchored["metadata"] == {"skills": ["technical"]}
+
+    fallback = db.get_conversation_messages(
+        session_id,
+        limit=3,
+        anchor_message_id=999999,
+    )
+    assert [item["content"] for item in fallback] == [
+        "message-9",
+        "message-10",
+        "message-11",
+    ]
+    DatabaseManager.reset_instance()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1407,9 +1407,20 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setSidebarOpen(false);
   }, [requestScrollToBottom, clearAllCopyTimers, sessionId]);
 
-  const handleSwitchSession = useCallback((targetSessionId: string) => {
+  const handleSwitchSession = useCallback((
+    targetSessionId: string,
+    options?: { anchorMessageId?: number },
+  ) => {
+    const anchorMessageId = options?.anchorMessageId;
+    const hasAnchor = typeof anchorMessageId === 'number' && anchorMessageId > 0;
     if (targetSessionId === sessionId) {
       setSidebarOpen(false);
+      if (hasAnchor) {
+        setSessionMessagesLoading(true);
+        void Promise.resolve(switchSession(targetSessionId, { anchorMessageId })).finally(() => {
+          setSessionMessagesLoading(false);
+        });
+      }
       return;
     }
     clearAllCopyTimers();
@@ -1423,22 +1434,29 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setActiveStockCode(null);
     requestScrollToBottom('auto');
     setSessionMessagesLoading(true);
-    void Promise.resolve(switchSession(targetSessionId)).finally(() => {
+    const switchPromise = hasAnchor
+      ? switchSession(targetSessionId, { anchorMessageId })
+      : switchSession(targetSessionId);
+    void Promise.resolve(switchPromise).finally(() => {
       setSessionMessagesLoading(false);
     });
     setSidebarOpen(false);
   }, [requestScrollToBottom, sessionId, switchSession, clearAllCopyTimers]);
 
   const handleSessionItemClick = useCallback((session: ChatSessionItem) => {
-    if (session.match_message_id !== undefined && session.match_message_id !== null) {
+    const anchorMessageId = session.match_message_id ?? undefined;
+    if (anchorMessageId !== undefined) {
       setPendingMessageJump({
         sessionId: session.session_id,
-        messageId: String(session.match_message_id),
+        messageId: String(anchorMessageId),
       });
     } else {
       setPendingMessageJump(null);
     }
-    handleSwitchSession(session.session_id);
+    handleSwitchSession(
+      session.session_id,
+      anchorMessageId !== undefined ? { anchorMessageId } : undefined,
+    );
   }, [handleSwitchSession]);
 
   const openRenameSession = useCallback((target: { id: string; title: string }) => {

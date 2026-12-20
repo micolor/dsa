@@ -1,7 +1,7 @@
 import apiClient from './index';
 import { toCamelCase } from './utils';
 
-export type InboxType = 'daily_brief' | 'event' | 'weekly' | 'opportunity';
+export type InboxType = 'daily_brief' | 'event' | 'weekly' | 'opportunity' | 'scheduled';
 
 export interface InboxItem {
   id: number;
