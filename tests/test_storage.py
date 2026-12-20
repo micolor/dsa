@@ -1519,5 +1519,59 @@ class TestStorage(unittest.TestCase):
         self.assertEqual(sessions[-1]["session_id"], "bulk-session-0955")
         DatabaseManager.reset_instance()
 
+
+def test_get_chat_sessions_query_matches_assistant_content_with_snippet():
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    user_id = db.save_conversation_message("search-body", "user", "please check AAPL")
+    assistant_id = db.save_conversation_message(
+        "search-body",
+        "assistant",
+        "AAPL outlook is strong, but watch the valuation risk closely.",
+    )
+    db.save_conversation_message("search-other", "user", "unrelated question")
+
+    results = db.get_chat_sessions(query="OUTLOOK")
+
+    assert [item["session_id"] for item in results] == ["search-body"]
+    item = results[0]
+    assert item["match_message_id"] == assistant_id
+    assert item["match_role"] == "assistant"
+    assert "outlook" in item["match_snippet"].lower()
+    assert item["message_count"] == 2
+    assert user_id < assistant_id
+
+    first_user_match = db.get_chat_sessions(query="unrelated")
+    assert [entry["session_id"] for entry in first_user_match] == ["search-other"]
+    assert first_user_match[0]["match_message_id"] is not None
+    assert first_user_match[0]["match_role"] == "user"
+    assert "unrelated" in first_user_match[0]["match_snippet"].lower()
+    DatabaseManager.reset_instance()
+
+
+def test_get_chat_sessions_content_search_respects_prefix_and_limit():
+    DatabaseManager.reset_instance()
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    db.save_conversation_message("telegram_1:chat-a", "assistant", "shared keyword alpha")
+    db.save_conversation_message("telegram_1:chat-b", "assistant", "shared keyword beta")
+    db.save_conversation_message("telegram_2:chat-c", "assistant", "shared keyword gamma")
+
+    scoped = db.get_chat_sessions(
+        session_prefix="telegram_1",
+        query="shared keyword",
+    )
+    assert {item["session_id"] for item in scoped} == {
+        "telegram_1:chat-a",
+        "telegram_1:chat-b",
+    }
+    limited = db.get_chat_sessions(
+        session_prefix="telegram_1",
+        query="shared keyword",
+        limit=1,
+    )
+    assert len(limited) == 1
+    assert limited[0]["match_snippet"]
+    DatabaseManager.reset_instance()
+
 if __name__ == '__main__':
     unittest.main()

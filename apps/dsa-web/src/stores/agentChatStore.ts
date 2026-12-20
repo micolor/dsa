@@ -854,6 +854,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
       activeRequestId: requestId,
     });
     const replaceAssistantId = normalizeMessageId(payload.replace_assistant_message_id);
+    const replaceUserId = normalizeMessageId(payload.replace_user_message_id);
     const replacedMessageIds = new Set<string>();
     if (replaceAssistantId) {
       const targetIndex = initialStream.messages.findIndex((message) => message.id === replaceAssistantId);
@@ -864,6 +865,14 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
             replacedMessageIds.add(initialStream.messages[index].id);
             break;
           }
+        }
+      }
+    }
+    if (replaceUserId) {
+      const targetIndex = initialStream.messages.findIndex((message) => message.id === replaceUserId);
+      if (targetIndex >= 0) {
+        for (let index = targetIndex; index < initialStream.messages.length; index += 1) {
+          replacedMessageIds.add(initialStream.messages[index].id);
         }
       }
     }

@@ -174,3 +174,62 @@ def test_delete_turn_for_replacement_ignores_non_assistant_or_wrong_session() ->
         user_id,
         assistant_id,
     ]
+
+
+def test_delete_messages_from_user_prunes_the_turn_and_every_later_message() -> None:
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    service = AgentChatSessionService(db)
+    session_id = "edit-replace-session"
+    user_1 = db.save_conversation_message(session_id, "user", "first question")
+    assistant_1 = db.save_conversation_message(session_id, "assistant", "first answer")
+    user_2 = db.save_conversation_message(session_id, "user", "edit me")
+    assistant_2 = db.save_conversation_message(session_id, "assistant", "old answer")
+    user_3 = db.save_conversation_message(session_id, "user", "later question")
+    assistant_3 = db.save_conversation_message(session_id, "assistant", "later answer")
+    for message_id in (user_1, assistant_1, user_2, assistant_2, user_3, assistant_3):
+        db.save_conversation_message_metadata(session_id, message_id, {"marker": message_id})
+    db.save_agent_provider_turn(
+        session_id=session_id,
+        run_id="run-edit",
+        provider="deepseek",
+        model="deepseek/deepseek-chat",
+        anchor_user_message_id=user_2,
+        anchor_assistant_message_id=assistant_2,
+        messages=[{"role": "assistant", "content": "trace"}],
+        contains_reasoning=False,
+        contains_tool_calls=False,
+        contains_thinking_blocks=False,
+        must_roundtrip=True,
+        estimated_tokens=10,
+    )
+    db.upsert_conversation_summary(
+        session_id,
+        "summary covering overwritten tail",
+        assistant_3,
+        6,
+        120,
+    )
+
+    deleted = service.delete_messages_from_user_for_replacement(session_id, user_2)
+
+    assert deleted == [user_2, assistant_2, user_3, assistant_3]
+    remaining = db.get_conversation_messages(session_id)
+    assert [int(message["id"]) for message in remaining] == [user_1, assistant_1]
+    assert sorted(db.get_conversation_message_metadata_map(session_id)) == [user_1, assistant_1]
+    assert db.get_conversation_summary(session_id) is None
+    assert db.get_agent_provider_turns(session_id, must_roundtrip_only=True) == []
+
+
+def test_delete_messages_from_user_ignores_non_user_or_wrong_session() -> None:
+    db = DatabaseManager(db_url="sqlite:///:memory:")
+    service = AgentChatSessionService(db)
+    session_id = "edit-guard-session"
+    user_id = db.save_conversation_message(session_id, "user", "question")
+    assistant_id = db.save_conversation_message(session_id, "assistant", "answer")
+
+    assert service.delete_messages_from_user_for_replacement(session_id, assistant_id) == []
+    assert service.delete_messages_from_user_for_replacement("other-session", user_id) == []
+    assert [int(message["id"]) for message in db.get_conversation_messages(session_id)] == [
+        user_id,
+        assistant_id,
+    ]

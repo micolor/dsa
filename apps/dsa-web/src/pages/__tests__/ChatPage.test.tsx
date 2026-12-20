@@ -7,6 +7,7 @@ import apiClient from '../../api';
 import { createParsedApiError } from '../../api/error';
 import { UiLanguageProvider } from '../../contexts/UiLanguageContext';
 import { historyApi } from '../../api/history';
+import type { ResearchProgressEvent } from '../../api/agent';
 import type { Message, ProgressStep } from '../../stores/agentChatStore';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../utils/uiLanguage';
 import ChatPage from '../ChatPage';
@@ -119,6 +120,7 @@ vi.mock('../../api/agent', () => ({
     updateChatSession: mockUpdateChatSession,
     sendChat: mockSendChat,
     research: mockResearch,
+    researchStream: mockResearch,
     cancelResearch: mockCancelResearch,
   },
   isAbortError: (error: unknown) => (
@@ -2987,6 +2989,55 @@ describe('ChatPage', () => {
     await waitFor(() => expect(mockCancelResearch).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole('dialog', { name: '深度研究' })).not.toBeInTheDocument();
   });
+
+  it('shows streamed Deep Research phase progress before the report arrives', async () => {
+    const deferred = createDeferred<{
+      success: boolean;
+      content: string;
+      sources: string[];
+      token_usage: number;
+    }>();
+    let emitProgress: ((event: ResearchProgressEvent) => void) | undefined;
+    mockResearch.mockImplementation((...args: unknown[]) => {
+      const options = args[2] as { onProgress?: (event: ResearchProgressEvent) => void } | undefined;
+      emitProgress = options?.onProgress;
+      return deferred.promise;
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: '打开深度研究' });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: '深度研究' });
+    fireEvent.change(within(dialog).getByLabelText('研究问题'), {
+      target: { value: '分析 AI 算力产业链' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '开始研究' }));
+    await waitFor(() => expect(emitProgress).toBeDefined());
+
+    act(() => emitProgress?.({ phase: 'decompose', message: '' }));
+    expect(await within(dialog).findByText('正在拆解研究问题…')).toBeInTheDocument();
+
+    act(() => emitProgress?.({
+      phase: 'search',
+      message: '',
+      progress: 0.5,
+      index: 1,
+      total: 2,
+      question: '行业景气度',
+    }));
+    expect(await within(dialog).findByText('正在研究第 1/2 个子问题：行业景气度')).toBeInTheDocument();
+    expect(within(dialog).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '51');
+
+    deferred.resolve({ success: true, content: '## 报告', sources: [], token_usage: 10 });
+    expect(await within(dialog).findByText('研究结果')).toBeInTheDocument();
+  });
 });
 
 describe('extractStockCodeFromMessage', () => {
@@ -4218,6 +4269,42 @@ describe('ChatPage action execution and task cards', () => {
     expect(screen.queryByText('暂无历史对话')).not.toBeInTheDocument();
   });
 
+  it('shows message-content search snippets and jumps to the matched message', async () => {
+    mockStoreState.sessions = [
+      {
+        session_id: 'session-1',
+        title: '请简要分析 600519',
+        message_count: 2,
+        created_at: '2026-03-15T09:00:00Z',
+        last_active: '2026-03-15T09:05:00Z',
+        match_message_id: 101,
+        match_role: 'assistant',
+        match_snippet: '财报里提到毛利率明显改善，需要关注持续性。',
+      },
+    ] as unknown as typeof mockStoreState.sessions;
+    mockStoreState.sessionsQuery = '毛利率';
+    mockStoreState.messages = [
+      { id: '100', role: 'user', content: '分析贵州茅台' },
+      { id: '101', role: 'assistant', content: '财报里提到毛利率明显改善，需要关注持续性。' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const snippet = await screen.findByTestId('session-match-snippet-session-1');
+    expect(snippet).toHaveTextContent('毛利率明显改善');
+    expect(snippet.querySelector('mark')).toHaveTextContent('毛利率');
+
+    fireEvent.click(screen.getByRole('button', { name: '切换到对话 请简要分析 600519' }));
+    await waitFor(() => {
+      const target = document.querySelector('[data-message-id="101"]');
+      expect(target).toHaveAttribute('data-highlighted', 'true');
+    });
+  });
+
   it('pins a session without switching to it', async () => {
     render(
       <MemoryRouter initialEntries={['/chat']}>
@@ -4497,6 +4584,65 @@ describe('ChatPage action execution and task cards', () => {
     expect(input).toHaveValue('请分析 600519');
     expect(input).toHaveFocus();
     expect(mockStartStream).not.toHaveBeenCalled();
+  });
+
+  it('replaces the edited message and later turns when resending from the composer', async () => {
+    mockStoreState.messages = [
+      { id: '20', role: 'user', content: '旧问题' },
+      { id: '21', role: 'assistant', content: '旧回答' },
+      { id: '22', role: 'user', content: '后续问题' },
+      { id: '23', role: 'assistant', content: '后续回答' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const editButtons = await screen.findAllByRole('button', { name: '重新编辑这条消息' });
+    fireEvent.click(editButtons[0]);
+    expect(await screen.findByTestId('chat-editing-message')).toHaveTextContent('正在编辑历史消息');
+
+    const input = screen.getByPlaceholderText(/分析 600519/);
+    expect(input).toHaveValue('旧问题');
+    fireEvent.change(input, { target: { value: '改写后的问题' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+
+    await waitFor(() => {
+      expect(mockStartStream).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: '改写后的问题',
+          replace_user_message_id: 20,
+        }),
+        expect.any(Object),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('chat-editing-message')).not.toBeInTheDocument();
+    });
+  });
+
+  it('restores the composer draft when cancelling an edit', async () => {
+    mockStoreState.messages = [
+      { id: '20', role: 'user', content: '旧问题' },
+    ];
+
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByPlaceholderText(/分析 600519/);
+    fireEvent.change(input, { target: { value: '未发送草稿' } });
+    fireEvent.click(await screen.findByRole('button', { name: '重新编辑这条消息' }));
+    expect(input).toHaveValue('旧问题');
+    expect(screen.getByTestId('chat-editing-message')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+    expect(input).toHaveValue('未发送草稿');
+    expect(screen.queryByTestId('chat-editing-message')).not.toBeInTheDocument();
   });
 
   it('restores active stock context from the store and persists next context on send', async () => {

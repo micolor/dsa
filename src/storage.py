@@ -4847,12 +4847,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             extra_session_ids: Optional exact session ids to include in
                 addition to the scoped prefix.
             query: Optional case-insensitive substring matched against the
-                final title or session_id.
+                final title, session_id, or any message content.
 
         Returns:
             置顶会话优先、其内按最近活跃时间倒序的会话列表，每条包含
             session_id, title, message_count, created_at, last_active,
-            pinned, custom_title
+            pinned, custom_title，以及查询命中时的 match_message_id /
+            match_role / match_snippet。
         """
         from sqlalchemy import case, func
 
@@ -4911,20 +4912,72 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 .subquery()
             )
 
+            normalized_query = (query or "").strip()
+            pattern = ""
+            matching_messages = None
+            if normalized_query:
+                escaped = (
+                    normalized_query.lower()
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                pattern = f"%{escaped}%"
+                match_conditions = [
+                    ~ConversationMessage.session_id.startswith("proactive:"),
+                    ~ConversationMessage.session_id.startswith("scheduled:"),
+                    func.lower(ConversationMessage.content).like(pattern, escape="\\"),
+                ]
+                if conditions:
+                    match_conditions.append(or_(*conditions))
+                ranked_matches = (
+                    select(
+                        ConversationMessage.session_id.label("session_id"),
+                        ConversationMessage.id.label("match_message_id"),
+                        ConversationMessage.role.label("match_role"),
+                        ConversationMessage.content.label("match_content"),
+                        func.row_number()
+                        .over(
+                            partition_by=ConversationMessage.session_id,
+                            order_by=ConversationMessage.id.desc(),
+                        )
+                        .label("rn"),
+                    )
+                    .where(and_(*match_conditions))
+                    .subquery()
+                )
+                matching_messages = (
+                    select(
+                        ranked_matches.c.session_id.label("session_id"),
+                        ranked_matches.c.match_message_id,
+                        ranked_matches.c.match_role,
+                        ranked_matches.c.match_content,
+                    )
+                    .where(ranked_matches.c.rn == 1)
+                    .subquery()
+                )
+
             pinned_order = case(
                 (ConversationSessionMeta.pinned.is_(True), 0),
                 else_=1,
             )
+            select_columns = [
+                stats.c.session_id,
+                stats.c.message_count,
+                stats.c.created_at,
+                stats.c.last_active,
+                ConversationSessionMeta.custom_title.label("custom_title"),
+                func.coalesce(ConversationSessionMeta.pinned, False).label("pinned"),
+                first_user.c.first_user_content.label("first_user_content"),
+            ]
+            if matching_messages is not None:
+                select_columns.extend([
+                    matching_messages.c.match_message_id,
+                    matching_messages.c.match_role,
+                    matching_messages.c.match_content,
+                ])
             stmt = (
-                select(
-                    stats.c.session_id,
-                    stats.c.message_count,
-                    stats.c.created_at,
-                    stats.c.last_active,
-                    ConversationSessionMeta.custom_title.label("custom_title"),
-                    func.coalesce(ConversationSessionMeta.pinned, False).label("pinned"),
-                    first_user.c.first_user_content.label("first_user_content"),
-                )
+                select(*select_columns)
                 .select_from(stats)
                 .outerjoin(
                     ConversationSessionMeta,
@@ -4934,18 +4987,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     first_user,
                     first_user.c.session_id == stats.c.session_id,
                 )
-                .order_by(pinned_order, stats.c.last_active.desc())
             )
-
-            normalized_query = (query or "").strip()
-            if normalized_query:
-                escaped = (
-                    normalized_query.lower()
-                    .replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
+            if matching_messages is not None:
+                stmt = stmt.outerjoin(
+                    matching_messages,
+                    matching_messages.c.session_id == stats.c.session_id,
                 )
-                pattern = f"%{escaped}%"
+            stmt = stmt.order_by(pinned_order, stats.c.last_active.desc())
+
+            if normalized_query:
                 stmt = stmt.where(
                     or_(
                         func.lower(stats.c.session_id).like(pattern, escape="\\"),
@@ -4955,9 +5005,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         func.lower(
                             func.coalesce(first_user.c.first_user_content, "")
                         ).like(pattern, escape="\\"),
+                        matching_messages.c.match_message_id.is_not(None),
                     )
                 )
-            elif limit is not None:
+            if limit is not None:
                 stmt = stmt.limit(max(0, int(limit)))
 
             rows = session.execute(stmt).all()
@@ -4972,13 +5023,31 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     row.first_user_content
                 )
                 title = custom_title or derived_title
-                if normalized_query:
-                    lowered = normalized_query.lower()
-                    if (
-                        lowered not in (title or "").lower()
-                        and lowered not in sid.lower()
-                    ):
-                        continue
+                match_message_id: Optional[int] = None
+                match_role: Optional[str] = None
+                match_snippet: Optional[str] = None
+                if matching_messages is not None and row.match_message_id is not None:
+                    match_message_id = int(row.match_message_id)
+                    match_role = str(row.match_role or "") or None
+                    raw_content = " ".join(str(row.match_content or "").split())
+                    if raw_content:
+                        lowered_content = raw_content.lower()
+                        lowered_query = normalized_query.lower()
+                        hit_index = lowered_content.find(lowered_query)
+                        if hit_index < 0:
+                            match_snippet = raw_content[:160]
+                        else:
+                            radius = 48
+                            start = max(0, hit_index - radius)
+                            end = min(
+                                len(raw_content),
+                                hit_index + len(lowered_query) + radius,
+                            )
+                            match_snippet = (
+                                ("…" if start > 0 else "")
+                                + raw_content[start:end]
+                                + ("…" if end < len(raw_content) else "")
+                            )
                 results.append({
                     "session_id": sid,
                     "title": title,
@@ -4987,9 +5056,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     "last_active": row.last_active.isoformat() if row.last_active else None,
                     "pinned": bool(row.pinned),
                     "custom_title": custom_title,
+                    "match_snippet": match_snippet,
+                    "match_message_id": match_message_id,
+                    "match_role": match_role,
                 })
-            if normalized_query and limit is not None:
-                results = results[: max(0, int(limit))]
             return results
 
     def get_conversation_messages(self, session_id: str, limit: int = 100) -> List[Dict[str, Any]]:
@@ -5046,6 +5116,72 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     item["metadata"] = metadata
                 results.append(item)
             return results
+
+    def delete_conversation_messages_from(
+        self,
+        session_id: str,
+        user_message_id: int,
+    ) -> List[int]:
+        """Delete a user message and every later message in the session.
+
+        Used by edit-and-resend: the edited user turn and everything after it
+        are replaced by the new turn. Returns deleted message ids in ascending
+        order, or an empty list when the target does not exist in this session
+        or is not a user message.
+        """
+        try:
+            target_id = int(user_message_id)
+        except (TypeError, ValueError):
+            return []
+        with self.session_scope() as session:
+            target = session.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.id == target_id,
+                    ConversationMessage.role == "user",
+                )
+            ).scalar_one_or_none()
+            if target is None:
+                return []
+            ids = [
+                int(message_id)
+                for message_id in session.execute(
+                    select(ConversationMessage.id)
+                    .where(
+                        ConversationMessage.session_id == session_id,
+                        ConversationMessage.id >= target.id,
+                    )
+                    .order_by(ConversationMessage.id.asc())
+                ).scalars().all()
+            ]
+            session.execute(
+                delete(ConversationMessageMetadata).where(
+                    ConversationMessageMetadata.session_id == session_id,
+                    ConversationMessageMetadata.message_id >= target.id,
+                )
+            )
+            session.execute(
+                delete(AgentProviderTurn).where(
+                    AgentProviderTurn.session_id == session_id,
+                    or_(
+                        AgentProviderTurn.anchor_user_message_id >= target.id,
+                        AgentProviderTurn.anchor_assistant_message_id >= target.id,
+                    ),
+                )
+            )
+            session.execute(
+                delete(ConversationSummary).where(
+                    ConversationSummary.session_id == session_id,
+                    ConversationSummary.covered_message_id >= target.id,
+                )
+            )
+            session.execute(
+                delete(ConversationMessage).where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.id >= target.id,
+                )
+            )
+            return ids
 
     def delete_conversation_turn(
         self,

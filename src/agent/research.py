@@ -163,6 +163,9 @@ class ResearchAgent:
                     "phase": "search",
                     "message": f"Researching ({i + 1}/{len(questions)}): {question[:60]}...",
                     "progress": (i + 1) / len(questions),
+                    "index": i + 1,
+                    "total": len(questions),
+                    "question": question,
                 })
 
             finding = self._research_sub_question(

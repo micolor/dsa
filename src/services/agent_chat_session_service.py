@@ -154,5 +154,13 @@ class AgentChatSessionService:
         """Remove the previous user/assistant pair before retry or regeneration."""
         return self.db.delete_conversation_turn(session_id, assistant_message_id)
 
+    def delete_messages_from_user_for_replacement(
+        self,
+        session_id: str,
+        user_message_id: int,
+    ) -> List[int]:
+        """Remove an edited user message and everything after it before resending."""
+        return self.db.delete_conversation_messages_from(session_id, user_message_id)
+
     def delete_session(self, session_id: str) -> int:
         return self.db.delete_conversation_session(session_id)

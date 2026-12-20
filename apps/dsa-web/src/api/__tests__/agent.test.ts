@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { agentApi } from '../agent';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { agentApi, type ResearchProgressEvent } from '../agent';
 
 const { get, post, patch } = vi.hoisted(() => ({
   get: vi.fn(),
@@ -21,6 +21,10 @@ describe('agentApi', () => {
     get.mockReset();
     post.mockReset();
     patch.mockReset();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('uses the shared camelCase Agent backend status contract', async () => {
@@ -221,5 +225,105 @@ describe('agentApi', () => {
       { timeout: 15000 },
     );
     expect(result.accepted).toBe(true);
+  });
+
+  it('streams Deep Research progress and returns the final response', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      `data: ${JSON.stringify({ type: 'progress', phase: 'decompose', message: 'Planning' })}\n\n`,
+      `data: ${JSON.stringify({
+        type: 'progress',
+        phase: 'search',
+        message: 'Searching',
+        progress: 0.5,
+        index: 1,
+        total: 2,
+        question: '行业景气度',
+      })}\n\n`,
+      `data: ${JSON.stringify({
+        type: 'done',
+        success: true,
+        content: '## report',
+        sources: ['Sub-question 1: q1'],
+        token_usage: 42,
+        request_id: 'research-1',
+        session_id: 'session-1',
+        user_message_id: 8,
+        assistant_message_id: 9,
+      })}\n\n`,
+    ];
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    ));
+    vi.stubGlobal('fetch', fetchMock);
+    const progress: ResearchProgressEvent[] = [];
+    const controller = new AbortController();
+
+    const result = await agentApi.researchStream('分析 AI 算力产业链', '600519', {
+      sessionId: 'session-1',
+      requestId: 'research-1',
+      signal: controller.signal,
+      onProgress: (event) => progress.push(event),
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/agent/research/stream'),
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        signal: controller.signal,
+        body: JSON.stringify({
+          question: '分析 AI 算力产业链',
+          stock_code: '600519',
+          session_id: 'session-1',
+          request_id: 'research-1',
+        }),
+      }),
+    );
+    expect(progress).toEqual([
+      { phase: 'decompose', message: 'Planning' },
+      {
+        phase: 'search',
+        message: 'Searching',
+        progress: 0.5,
+        index: 1,
+        total: 2,
+        question: '行业景气度',
+      },
+    ]);
+    expect(result).toMatchObject({
+      success: true,
+      content: '## report',
+      sources: ['Sub-question 1: q1'],
+      token_usage: 42,
+      session_id: 'session-1',
+      user_message_id: 8,
+      assistant_message_id: 9,
+    });
+  });
+
+  it('surfaces a Deep Research stream error event', async () => {
+    const encoder = new TextEncoder();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            `data: ${JSON.stringify({ type: 'error', message: 'research failed' })}\n\n`,
+          ));
+          controller.close();
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    )));
+
+    await expect(agentApi.researchStream('分析 AI 算力产业链')).rejects.toThrow('research failed');
   });
 });

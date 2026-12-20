@@ -29,6 +29,8 @@ export interface ChatStreamRequest extends ChatRequest {
   context?: unknown;
   /** 重试/重新生成时替换的上一轮 assistant 消息 id（数字字符串）。 */
   replace_assistant_message_id?: number;
+  /** 编辑并重发时替换的 user 消息 id：删除该消息及之后的所有消息。 */
+  replace_user_message_id?: number;
 }
 
 export interface CancelChatStreamResponse {
@@ -64,6 +66,10 @@ export interface ChatSessionItem {
   last_active: string | null;
   pinned?: boolean;
   custom_title?: string | null;
+  /** 搜索命中消息的片段与定位信息（仅在 q 命中消息正文时返回）。 */
+  match_snippet?: string | null;
+  match_message_id?: number | null;
+  match_role?: string | null;
 }
 
 export interface ChatMessageMetadata {
@@ -134,15 +140,83 @@ export interface ResearchResponse {
   assistant_message_id?: number | null;
 }
 
+export interface ResearchProgressEvent {
+  phase: string;
+  message: string;
+  progress?: number;
+  index?: number;
+  total?: number;
+  question?: string;
+}
+
 export interface ResearchOptions {
   sessionId?: string;
   requestId?: string;
   signal?: AbortSignal;
 }
 
+export interface ResearchStreamOptions extends ResearchOptions {
+  onProgress?: (event: ResearchProgressEvent) => void;
+}
+
 export interface ResearchCancelResponse {
   accepted: boolean;
   request_id: string;
+}
+
+async function requestEventStream(
+  url: string,
+  payload: unknown,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const base = API_BASE_URL || '';
+  const fullUrl = `${base}${url}`;
+  try {
+    const response = await fetch(fullUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      credentials: 'include',
+      signal,
+    });
+
+    if (response.ok) {
+      return response;
+    }
+
+    const contentType = response.headers.get('content-type') || '';
+    let responseData: unknown = null;
+    if (contentType.includes('application/json')) {
+      responseData = await response.json().catch(() => null);
+    } else {
+      responseData = await response.text().catch(() => null);
+    }
+
+    const parsed = parseApiError({
+      response: {
+        status: response.status,
+        statusText: response.statusText,
+        data: responseData,
+      },
+    });
+    throw createApiError(parsed, {
+      response: {
+        status: response.status,
+        statusText: response.statusText,
+        data: responseData,
+      },
+    });
+  } catch (error: unknown) {
+    if (isApiRequestError(error)) {
+      throw error;
+    }
+    if (isAbortError(error)) {
+      throw error;
+    }
+
+    const parsed = parseApiError(error);
+    throw createApiError(parsed, { cause: error });
+  }
 }
 
 export const agentApi = {
@@ -218,6 +292,103 @@ export const agentApi = {
     );
     return response.data;
   },
+  async researchStream(
+    question: string,
+    stockCode?: string,
+    options?: ResearchStreamOptions,
+  ): Promise<ResearchResponse> {
+    const response = await requestEventStream(
+      '/api/v1/agent/research/stream',
+      {
+        question,
+        ...(stockCode ? { stock_code: stockCode } : {}),
+        ...(options?.sessionId ? { session_id: options.sessionId } : {}),
+        ...(options?.requestId ? { request_id: options.requestId } : {}),
+      },
+      options?.signal,
+    );
+    const reader = response.body?.getReader();
+    if (!reader) {
+      throw new Error('Deep research stream is unavailable.');
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalResponse: ResearchResponse | null = null;
+
+    const processLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data: ')) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line.slice(6));
+      } catch {
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      const record = parsed as Record<string, unknown>;
+      const type = typeof record.type === 'string' ? record.type : '';
+      if (type === 'progress') {
+        options?.onProgress?.({
+          phase: typeof record.phase === 'string' ? record.phase : 'research',
+          message: typeof record.message === 'string' ? record.message : '',
+          ...(typeof record.progress === 'number' ? { progress: record.progress } : {}),
+          ...(typeof record.index === 'number' ? { index: record.index } : {}),
+          ...(typeof record.total === 'number' ? { total: record.total } : {}),
+          ...(typeof record.question === 'string' ? { question: record.question } : {}),
+        });
+        return;
+      }
+      if (type === 'done') {
+        finalResponse = {
+          success: record.success === true,
+          content: typeof record.content === 'string' ? record.content : '',
+          sources: Array.isArray(record.sources)
+            ? record.sources.filter((item): item is string => typeof item === 'string')
+            : [],
+          token_usage: typeof record.token_usage === 'number' ? record.token_usage : 0,
+          ...(typeof record.error === 'string' || record.error === null
+            ? { error: record.error as string | null }
+            : {}),
+          cancelled: record.cancelled === true,
+          ...(typeof record.request_id === 'string' ? { request_id: record.request_id } : {}),
+          ...(typeof record.session_id === 'string' ? { session_id: record.session_id } : {}),
+          ...(typeof record.user_message_id === 'number'
+            ? { user_message_id: record.user_message_id }
+            : {}),
+          ...(typeof record.assistant_message_id === 'number'
+            ? { assistant_message_id: record.assistant_message_id }
+            : {}),
+        };
+        return;
+      }
+      if (type === 'error') {
+        const message = typeof record.message === 'string' && record.message.trim()
+          ? record.message
+          : '深度研究失败，请稍后重试。';
+        throw new Error(message);
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+
+    if (!finalResponse) {
+      throw new Error('Deep research stream ended before a result was returned.');
+    }
+    return finalResponse;
+  },
   async cancelResearch(requestId: string): Promise<ResearchCancelResponse> {
     const response = await apiClient.post<ResearchCancelResponse>(
       `/api/v1/agent/research/${encodeURIComponent(requestId)}/cancel`,
@@ -230,54 +401,11 @@ export const agentApi = {
     payload: ChatStreamRequest,
     options?: ChatStreamOptions,
   ): Promise<Response> {
-    const base = API_BASE_URL || '';
-    const url = `${base}/api/v1/agent/chat/stream`;
-    try {
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        credentials: 'include',
-        signal: options?.signal,
-      });
-
-      if (response.ok) {
-        return response;
-      }
-
-      const contentType = response.headers.get('content-type') || '';
-      let responseData: unknown = null;
-      if (contentType.includes('application/json')) {
-        responseData = await response.json().catch(() => null);
-      } else {
-        responseData = await response.text().catch(() => null);
-      }
-
-      const parsed = parseApiError({
-        response: {
-          status: response.status,
-          statusText: response.statusText,
-          data: responseData,
-        },
-      });
-      throw createApiError(parsed, {
-        response: {
-          status: response.status,
-          statusText: response.statusText,
-          data: responseData,
-        },
-      });
-    } catch (error: unknown) {
-      if (isApiRequestError(error)) {
-        throw error;
-      }
-      if (isAbortError(error)) {
-        throw error;
-      }
-
-      const parsed = parseApiError(error);
-      throw createApiError(parsed, { cause: error });
-    }
+    return requestEventStream(
+      '/api/v1/agent/chat/stream',
+      payload,
+      options?.signal,
+    );
   },
   async cancelChatStream(requestId: string): Promise<CancelChatStreamResponse> {
     const response = await apiClient.post<CancelChatStreamResponse>(

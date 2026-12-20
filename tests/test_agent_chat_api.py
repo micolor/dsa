@@ -1178,6 +1178,22 @@ def test_chat_sessions_list_supports_search_and_pin_fields(tmp_path: Path) -> No
             "plain-session",
         ]
 
+        db.save_conversation_message(
+            "body-session",
+            "assistant",
+            "财报里提到毛利率明显改善",
+        )
+        body_match = client.get(
+            "/api/v1/agent/chat/sessions",
+            params={"q": "毛利率"},
+        )
+        assert body_match.status_code == 200
+        body_sessions = body_match.json()["sessions"]
+        assert [item["session_id"] for item in body_sessions] == ["body-session"]
+        assert body_sessions[0]["match_message_id"] is not None
+        assert body_sessions[0]["match_role"] == "assistant"
+        assert "毛利率" in body_sessions[0]["match_snippet"]
+
 
 def test_chat_session_detail_restores_message_metadata_and_active_stock(
     tmp_path: Path,
@@ -1585,3 +1601,193 @@ def test_stream_replacement_deletes_previous_turn_before_preparing_new_turn(tmp_
     ]
     remaining_ids = {int(message["id"]) for message in remaining}
     assert remaining_ids.isdisjoint({old_user_id, old_assistant_id})
+
+
+def test_research_stream_emits_progress_and_persists_final_report(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'research-stream.db'}")
+    service = AgentChatSessionService(db)
+    result = SimpleNamespace(
+        success=True,
+        report="## streamed research report",
+        sub_questions=["q1", "q2"],
+        total_tokens=123,
+        error=None,
+        timed_out=False,
+        cancelled=False,
+    )
+
+    def fake_research(
+        question,
+        context=None,
+        progress_callback=None,
+        timeout_seconds=None,
+        cancel_event=None,
+    ):
+        if progress_callback is not None:
+            progress_callback({
+                "type": "research_phase",
+                "phase": "decompose",
+                "message": "Decomposing research query...",
+            })
+            progress_callback({
+                "type": "research_phase",
+                "phase": "search",
+                "message": "Researching (1/2): q1...",
+                "progress": 0.5,
+                "index": 1,
+                "total": 2,
+                "question": "q1",
+            })
+            progress_callback({
+                "type": "research_phase",
+                "phase": "synthesize",
+                "message": "Synthesising research report...",
+            })
+        return result
+
+    research_agent = MagicMock()
+    research_agent.research.side_effect = fake_research
+
+    async def collect() -> list[dict]:
+        with patch("api.v1.endpoints.agent.get_config", return_value=_research_config()), \
+             patch("src.agent.research.ResearchAgent", return_value=research_agent), \
+             patch("src.agent.factory.get_tool_registry", return_value=MagicMock()), \
+             patch("src.agent.llm_adapter.LLMToolAdapter", return_value=MagicMock()), \
+             patch("api.v1.endpoints.agent.AgentChatSessionService", return_value=service):
+            response = await agent_endpoint.agent_research_stream(
+                agent_endpoint.ResearchRequest(
+                    question="为什么景气度向上",
+                    stock_code="600519",
+                    session_id="research-stream-session",
+                    request_id="research-stream-req",
+                )
+            )
+            return [
+                json.loads(chunk.removeprefix("data: ").strip())
+                async for chunk in response.body_iterator
+            ]
+
+    events = asyncio.run(collect())
+
+    assert [event["type"] for event in events][-1] == "done"
+    progress_events = [event for event in events if event["type"] == "progress"]
+    assert [event["phase"] for event in progress_events] == [
+        "decompose",
+        "search",
+        "synthesize",
+    ]
+    search_event = progress_events[1]
+    assert search_event["progress"] == 0.5
+    assert search_event["index"] == 1
+    assert search_event["total"] == 2
+    assert search_event["question"] == "q1"
+    done = events[-1]
+    assert done["success"] is True
+    assert done["content"] == "## streamed research report"
+    assert done["session_id"] == "research-stream-session"
+    assert done["request_id"] == "research-stream-req"
+    assert [message["content"] for message in db.get_conversation_messages("research-stream-session")] == [
+        "为什么景气度向上",
+        "## streamed research report",
+    ]
+    with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+        assert "research-stream-req" not in agent_endpoint._ACTIVE_RESEARCH
+
+
+def test_research_stream_turns_runtime_error_into_error_event(tmp_path: Path) -> None:
+    research_agent = MagicMock()
+    research_agent.research.side_effect = RuntimeError("boom")
+
+    async def collect() -> list[dict]:
+        with patch("api.v1.endpoints.agent.get_config", return_value=_research_config()), \
+             patch("src.agent.research.ResearchAgent", return_value=research_agent), \
+             patch("src.agent.factory.get_tool_registry", return_value=MagicMock()), \
+             patch("src.agent.llm_adapter.LLMToolAdapter", return_value=MagicMock()):
+            response = await agent_endpoint.agent_research_stream(
+                agent_endpoint.ResearchRequest(
+                    question="为什么景气度向上",
+                    request_id="research-stream-error",
+                )
+            )
+            return [
+                json.loads(chunk.removeprefix("data: ").strip())
+                async for chunk in response.body_iterator
+            ]
+
+    events = asyncio.run(collect())
+
+    assert events == [{"type": "error", "message": "服务器内部错误"}]
+    with agent_endpoint._ACTIVE_RESEARCH_LOCK:
+        assert "research-stream-error" not in agent_endpoint._ACTIVE_RESEARCH
+
+
+def test_stream_edit_replacement_deletes_edited_message_and_later_turns(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'edit-replace.db'}")
+    session_id = "edit-stream-session"
+    db.save_conversation_message(session_id, "user", "kept question")
+    db.save_conversation_message(session_id, "assistant", "kept answer")
+    edited_user_id = db.save_conversation_message(session_id, "user", "old edit question")
+    db.save_conversation_message(session_id, "assistant", "old edit answer")
+    db.save_conversation_message(session_id, "user", "later question")
+    db.save_conversation_message(session_id, "assistant", "later answer")
+    session_service = AgentChatSessionService(db)
+    executor = _executor(_result(backend="litellm"))
+
+    async def exercise() -> list[dict]:
+        with patch("api.v1.endpoints.agent.asyncio.to_thread", side_effect=_immediate_to_thread), \
+             patch("api.v1.endpoints.agent.get_config", return_value=_litellm_config()), \
+             patch("api.v1.endpoints.agent._build_executor", return_value=executor):
+            response = await agent_endpoint.agent_chat_stream(
+                agent_endpoint.ChatRequest(
+                    message="new edit question",
+                    session_id=session_id,
+                    request_id="edit-stream-request",
+                    replace_user_message_id=edited_user_id,
+                ),
+                session_service=session_service,
+            )
+            return [
+                json.loads(chunk.removeprefix("data: ").strip())
+                async for chunk in response.body_iterator
+            ]
+
+    events = asyncio.run(exercise())
+
+    assert [event["type"] for event in events] == ["accepted", "done"]
+    remaining = db.get_conversation_messages(session_id)
+    assert [message["content"] for message in remaining] == [
+        "kept question",
+        "kept answer",
+    ]
+    assert all(int(message["id"]) < edited_user_id for message in remaining)
+
+
+def test_sync_chat_edit_replacement_invokes_truncation_before_execution(tmp_path: Path) -> None:
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'edit-sync.db'}")
+    session_id = "edit-sync-session"
+    db.save_conversation_message(session_id, "user", "keep?")
+    edited_user_id = db.save_conversation_message(session_id, "user", "old edit question")
+    db.save_conversation_message(session_id, "assistant", "old answer")
+    session_service = AgentChatSessionService(db)
+    executor = _executor(_result(backend="litellm"))
+    executor.chat.return_value = _result(backend="litellm")
+
+    async def exercise():
+        with patch("api.v1.endpoints.agent.asyncio.to_thread", side_effect=_immediate_to_thread), \
+             patch("api.v1.endpoints.agent.get_config", return_value=_litellm_config()), \
+             patch("api.v1.endpoints.agent._build_executor", return_value=executor), \
+             patch("api.v1.endpoints.agent._schedule_context_prewarm"):
+            return await agent_endpoint.agent_chat(
+                agent_endpoint.ChatRequest(
+                    message="new edit question",
+                    session_id=session_id,
+                    replace_user_message_id=edited_user_id,
+                ),
+                session_service=session_service,
+            )
+
+    response = asyncio.run(exercise())
+
+    assert response.success is True
+    remaining = db.get_conversation_messages(session_id)
+    assert [message["content"] for message in remaining] == ["keep?"]

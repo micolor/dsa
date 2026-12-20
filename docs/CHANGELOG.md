@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 问股深度研究流式进度：新增 `POST /api/v1/agent/research/stream` SSE 接口，按拆解 / 子问题搜索 / 报告合成阶段推送 `progress` 事件（搜索阶段带当前子问题与 `index/total`），完成与失败分别返回 `done` / `error`；Web 端深度研究弹窗展示阶段文案、当前子问题与进度条，取消 / 关闭弹窗仍会中断后端正进行的研究，原同步 `/api/v1/agent/research` 保持兼容
+- [改进] 问股编辑并重发真正替换旧回合：用户消息编辑后发送会携带 `replace_user_message_id`，同步与流式 Chat 接口都会截断该用户消息及其之后的全部消息（含消息元数据、provider trace 与滚动摘要），不再叠加重复历史；Web 端显示编辑提示与取消按钮，取消编辑还原原草稿，发送被接受后同步清理本地乐观消息；非持久化（无数字 id）消息仍只回填输入框
+- [改进] 问股会话搜索支持消息正文：`GET /api/v1/agent/chat/sessions?q=...` 除标题 / 会话 ID 外匹配任意消息正文，返回最近命中消息的 `match_message_id` / `match_role` / `match_snippet`；Web 侧栏展示关键词高亮片段，点击结果切到对应会话并自动滚动、高亮命中消息
+- [文档] 重新生成 `docs/architecture/api_spec.json` 并同步 `docs/full-guide.md`、`docs/full-guide_EN.md` 与 `docs/agent-stream-events.md`：补齐 `research/stream` SSE 接口、`replace_user_message_id`、会话搜索命中字段与流式进度契约
 - [改进] 问股深度研究闭环：成功的 Deep Research 报告会写入当前会话（带 `research` 元数据与子问题来源），刷新或切换会话后仍可查看并基于报告继续追问；新增协作取消接口 `POST /api/v1/agent/research/{request_id}/cancel` 与弹窗停止按钮，关闭弹窗或卸载页面会取消进行中请求，取消信号贯穿拆解、子问题研究与报告合成，取消结果不落库。
 - [改进] 问股重试与重新生成：失败 / 已停止 / 已超时回复重试时会保留原始图片（仅当前会话内存中的 base64/mime）并通过 `replace_assistant_message_id` 删除旧失败回合并重发；最后一条成功的非深度研究助手回复提供「重新生成」入口并替换当前回合；重试 / 重新生成不会覆盖输入框草稿或清空待发送图片。
 - [改进] 问股 `site` 模式按子意图进一步裁剪工具集：定时任务 / 基金 / 自选 / 告警 / 持仓 / 历史 / 大盘 / 情报 / 系统各自只暴露相关读写、任务与提案工具（持仓 / 基金 / 定时任务保留核心行情读取，持仓 / 自选 / 历史 / 大盘含股票引用时扩展混合查询工具，纯大盘 / 情报 / 系统查询不再附带持仓等核心股票工具）；无法识别的站点操作回退到完整站点工具集，避免写操作能力静默丢失。

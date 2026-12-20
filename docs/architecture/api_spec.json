@@ -280,7 +280,7 @@
           "Agent"
         ],
         "summary": "List Chat Sessions",
-        "description": "获取聊天会话列表\n\nArgs:\n    limit: Maximum number of sessions to return.\n    user_id: Optional platform-prefixed user identifier for session\n        isolation.  When provided, only sessions whose session_id\n        starts with this prefix are returned.  The value must\n        include the platform prefix, e.g. ``telegram_12345``,\n        ``feishu_ou_abc``.\n    q: Optional case-insensitive substring filter on title or session id.",
+        "description": "获取聊天会话列表\n\nArgs:\n    limit: Maximum number of sessions to return.\n    user_id: Optional platform-prefixed user identifier for session\n        isolation.  When provided, only sessions whose session_id\n        starts with this prefix are returned.  The value must\n        include the platform prefix, e.g. ``telegram_12345``,\n        ``feishu_ou_abc``.\n    q: Optional case-insensitive substring filter on title, session id, or\n        message content. Matching sessions include match_message_id,\n        match_role, and match_snippet for jump-to-message navigation.",
         "operationId": "list_chat_sessions_api_v1_agent_chat_sessions_get",
         "parameters": [
           {
@@ -557,6 +557,46 @@
                 "schema": {
                   "$ref": "#/components/schemas/ResearchResponse"
                 }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/agent/research/stream": {
+      "post": {
+        "tags": [
+          "Agent"
+        ],
+        "summary": "Agent Research Stream",
+        "description": "Run Deep Research and stream progress over SSE.\n\nEvents are ``data:`` JSON objects:\n  - progress: phase/message/progress (plus index/total/question for search)\n  - done: the final ResearchResponse fields\n  - error: terminal failure message\nCancellation uses the same ``/research/{request_id}/cancel`` endpoint.",
+        "operationId": "agent_research_stream_api_v1_agent_research_stream_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
               }
             }
           },
@@ -14780,6 +14820,18 @@
             ],
             "title": "Replace Assistant Message Id"
           },
+          "replace_user_message_id": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replace User Message Id"
+          },
           "image_base64": {
             "anyOf": [
               {
@@ -24801,6 +24853,39 @@
               }
             ],
             "title": "Custom Title"
+          },
+          "match_snippet": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Match Snippet"
+          },
+          "match_message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Match Message Id"
+          },
+          "match_role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Match Role"
           }
         },
         "type": "object",

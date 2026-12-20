@@ -60,6 +60,18 @@ request body of the corresponding write endpoint (snake_case), and `summary` is 
 tool for direct display on the confirmation card. A client receiving an unknown `kind` must ignore the
 event and must not issue any request from it.
 
+## Deep Research Stream Events
+
+`POST /api/v1/agent/research/stream` uses the same SSE envelope (`data: <json>\n\n`) for Deep Research progress. Its payloads are separate from the chat event types above:
+
+| Type | Meaning | Important Fields |
+| --- | --- | --- |
+| `progress` | Research stage progress. | `phase` (`decompose` / `search` / `synthesize`), `message`; search events also carry `index`, `total`, `question`, and optional `progress` |
+| `done` | Research completed (including a cancelled terminal result). | `response` (same payload as the synchronous `/api/v1/agent/research` response) |
+| `error` | Research failed before a normal response. | `message` |
+
+The synchronous `POST /api/v1/agent/research` endpoint remains unchanged. Cancellation still goes through `POST /api/v1/agent/research/{request_id}/cancel`; closing the streaming connection cancels the background research task and releases the active-request slot.
+
 ## Web Behavior
 
 The Web chat UI now recognizes `stage_start`, `stage_done`,
@@ -106,6 +118,7 @@ The focused tests should confirm that:
   `thinking` and `generating`
 - orchestrator timeout events remain separate from budget-skip events
 - SSE cleanup behavior remains unchanged
+- Research streaming emits progress, done, and error events and persists successful reports
 - Web chat state and Chat page rendering still pass
 
 ## Rollback

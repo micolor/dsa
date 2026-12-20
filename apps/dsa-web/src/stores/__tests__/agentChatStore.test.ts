@@ -1815,3 +1815,41 @@ describe('agentChatStore research persistence and turn replacement', () => {
     });
   });
 });
+
+describe('agentChatStore edit-and-resend replacement', () => {
+  it('prunes the edited user message and every later turn before inserting the new reply', async () => {
+    useAgentChatStore.setState({
+      sessionId: 'session-test',
+      messages: [
+        { id: '10', role: 'user', content: 'first question' },
+        { id: '11', role: 'assistant', content: 'first answer' },
+        { id: '12', role: 'user', content: 'edited question' },
+        { id: '13', role: 'assistant', content: 'edited answer' },
+      ],
+    });
+    vi.mocked(agentApi.chatStream).mockResolvedValue(
+      createStreamResponse([
+        accepted('request-edit-replace', 'session-test', 'litellm', 30),
+        `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          content: 'rewritten answer',
+          backend: 'litellm',
+          assistant_message_id: 31,
+        })}`,
+      ]),
+    );
+
+    await useAgentChatStore.getState().startStream({
+      message: 'rewritten question',
+      session_id: 'session-test',
+      request_id: 'request-edit-replace',
+      replace_user_message_id: 12,
+    });
+
+    const messages = useAgentChatStore.getState().messages;
+    expect(messages).toHaveLength(4);
+    expect(messages.map((message) => message.id)).toEqual(['10', '11', '30', '31']);
+    expect(messages[3]).toMatchObject({ content: 'rewritten answer' });
+  });
+});

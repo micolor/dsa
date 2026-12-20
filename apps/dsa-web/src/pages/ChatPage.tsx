@@ -35,7 +35,7 @@ import { createParsedApiError, getParsedApiError } from '../api/error';
 import { applyActionProposal, getConfigUpdatePreview } from '../utils/actionProposal';
 import type { ActionProposal } from '../types/actionProposal';
 import type { ActionExecuted, ActionTask } from '../types/agentAction';
-import type { AgentStatusResponse, ResearchResponse, SkillInfo } from '../api/agent';
+import type { AgentStatusResponse, ChatSessionItem, ResearchProgressEvent, ResearchResponse, SkillInfo } from '../api/agent';
 import { DashboardStateBlock } from '../components/dashboard';
 import {
   useAgentChatStore,
@@ -178,11 +178,29 @@ const getMessageReplaySkillIds = (msg: Message): string[] | undefined => {
   return undefined;
 };
 
-const toPersistedAssistantMessageId = (msg: Message): number | undefined => {
-  const normalized = msg.id.trim();
+const toPersistedMessageId = (messageId: string | null | undefined): number | undefined => {
+  const normalized = (messageId ?? '').trim();
   if (!/^[1-9]\d*$/.test(normalized)) return undefined;
   const numeric = Number(normalized);
   return Number.isSafeInteger(numeric) ? numeric : undefined;
+};
+
+const renderSessionMatchSnippet = (snippet: string, query: string): React.ReactNode => {
+  const normalizedQuery = query.trim();
+  if (!normalizedQuery) return snippet;
+  const lowerSnippet = snippet.toLowerCase();
+  const lowerQuery = normalizedQuery.toLowerCase();
+  const hitIndex = lowerSnippet.indexOf(lowerQuery);
+  if (hitIndex < 0) return snippet;
+  return (
+    <>
+      {snippet.slice(0, hitIndex)}
+      <mark className="rounded bg-primary/15 px-0.5 text-foreground">
+        {snippet.slice(hitIndex, hitIndex + normalizedQuery.length)}
+      </mark>
+      {snippet.slice(hitIndex + normalizedQuery.length)}
+    </>
+  );
 };
 
 const formatTokenCount = (tokens: number): string => {
@@ -582,6 +600,8 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const [input, setInput] = useState('');
   const [pendingImage, setPendingImage] = useState<PendingChatImage | null>(null);
+  // 正在编辑的历史用户消息 id；发送时用 replace_user_message_id 截断并从该处重发。
+  const [editingUserMessageId, setEditingUserMessageId] = useState<string | null>(null);
   const [queuedMessage, setQueuedMessage] = useState<QueuedChatMessage | null>(null);
   const queuedMessageSeqRef = useRef(0);
   const lastAutoSentQueuedIdRef = useRef<number | null>(null);
@@ -636,7 +656,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchCancelling, setResearchCancelling] = useState(false);
   const [researchResult, setResearchResult] = useState<ResearchResponse | null>(null);
+  const [researchProgress, setResearchProgress] = useState<ResearchProgressEvent | null>(null);
   const [researchError, setResearchError] = useState<string | null>(null);
+  // 从会话正文搜索点击结果后，待滚动定位并高亮的命中消息。
+  const [pendingMessageJump, setPendingMessageJump] = useState<{
+    sessionId: string;
+    messageId: string;
+  } | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [watchlistCodes, setWatchlistCodes] = useState<string[]>([]);
   // 自选列表没读到时不能把 codes=[] 当成「不在自选里」这个结论展示给用户。
   const [watchlistLoadFailed, setWatchlistLoadFailed] = useState(false);
@@ -686,6 +713,8 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const agentStatusRequestIdRef = useRef(0);
   const researchRequestIdRef = useRef(0);
   const researchActiveRef = useRef<{ requestId: string; controller: AbortController } | null>(null);
+  const editDraftBackupRef = useRef<string | null>(null);
+  const highlightMessageTimerRef = useRef<number | null>(null);
   // 显式清空 activeStockContext（新建/切换会话）后，跳过同一 sessionId 下的即时回填，
   // 等新会话加载或用户发出下一轮再恢复；真实切换会换成新的 sessionId。
   const skipStockRestoreSessionRef = useRef<string | null>(null);
@@ -702,6 +731,10 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
           window.clearTimeout(timerId);
         }
       });
+      if (highlightMessageTimerRef.current !== null) {
+        window.clearTimeout(highlightMessageTimerRef.current);
+        highlightMessageTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -859,7 +892,8 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   ).refreshSessionDetail;
 
   const [sessionSearchInput, setSessionSearchInput] = useState(storeSessionsQuery);
-  const hasSessionQuery = (storeSessionsQuery || sessionSearchInput).trim().length > 0;
+  const activeSessionQuery = (storeSessionsQuery || sessionSearchInput).trim();
+  const hasSessionQuery = activeSessionQuery.length > 0;
 
   useEffect(() => {
     if (sessionSearchInput.trim() === storeSessionsQuery) {
@@ -1052,11 +1086,50 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       return;
     }
     lastJumpedSessionRef.current = sessionId;
+    if (pendingMessageJump?.sessionId === sessionId) {
+      return;
+    }
     requestScrollToBottom('auto');
     scrollToBottom('auto');
-  }, [sessionId, messages.length, requestScrollToBottom, scrollToBottom]);
+  }, [sessionId, messages.length, pendingMessageJump, requestScrollToBottom, scrollToBottom]);
 
   useEffect(() => {
+    if (pendingMessageJump && pendingMessageJump.sessionId === sessionId) {
+      const targetExists = messages.some(
+        (message) => message.id === pendingMessageJump.messageId,
+      );
+      if (targetExists) {
+        const frame = window.requestAnimationFrame(() => {
+          const viewport = messagesViewportRef.current;
+          const target = viewport
+            ? Array.from(viewport.querySelectorAll<HTMLElement>('[data-message-id]'))
+              .find((element) => element.dataset.messageId === pendingMessageJump.messageId)
+            : null;
+          if (target) {
+            shouldStickToBottomRef.current = false;
+            target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            setHighlightedMessageId(pendingMessageJump.messageId);
+            if (highlightMessageTimerRef.current !== null) {
+              window.clearTimeout(highlightMessageTimerRef.current);
+            }
+            highlightMessageTimerRef.current = window.setTimeout(() => {
+              setHighlightedMessageId((current) => (
+                current === pendingMessageJump.messageId ? null : current
+              ));
+              highlightMessageTimerRef.current = null;
+            }, 2400);
+            setShowJumpToBottom(true);
+          }
+          setPendingMessageJump(null);
+        });
+        return () => window.cancelAnimationFrame(frame);
+      }
+      if (messages.length === 0 || sessionMessagesLoading) {
+        return;
+      }
+      setPendingMessageJump(null);
+      return;
+    }
     // 空态没有「最新消息」可看：首次挂载时滚到底会把欢迎卡片的上半截推出视口，
     // 窄屏上标题和输入示例都看不到。切到空会话时容器还沿用上一段对话的 scrollTop
     // （浏览器只会把它夹到新的最大滚动值），显式回到顶部。
@@ -1082,7 +1155,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     });
 
     return () => window.cancelAnimationFrame(frame);
-  }, [messages, progressSteps, loading, sessionId, scrollToBottom]);
+  }, [messages, progressSteps, loading, sessionId, scrollToBottom, pendingMessageJump, sessionMessagesLoading]);
 
   useEffect(() => {
     if (!loading) {
@@ -1093,6 +1166,12 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   useEffect(() => {
     clearCompletionBadge();
   }, [clearCompletionBadge]);
+
+  // 切换 / 新建会话后退出历史消息编辑态，避免替换目标跨会话残留。
+  useEffect(() => {
+    setEditingUserMessageId(null);
+    editDraftBackupRef.current = null;
+  }, [sessionId]);
 
   useEffect(() => {
     setSessionMessagesLoading(true);
@@ -1316,6 +1395,10 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     clearAllCopyTimers();
     followUpContextRef.current = null;
     setQueuedMessage(null);
+    setEditingUserMessageId(null);
+    editDraftBackupRef.current = null;
+    setPendingMessageJump(null);
+    setHighlightedMessageId(null);
     skipStockRestoreSessionRef.current = sessionId;
     setActiveStockContext(null);
     setActiveStockCode(null);
@@ -1332,6 +1415,9 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     clearAllCopyTimers();
     followUpContextRef.current = null;
     setQueuedMessage(null);
+    setEditingUserMessageId(null);
+    editDraftBackupRef.current = null;
+    setHighlightedMessageId(null);
     skipStockRestoreSessionRef.current = sessionId;
     setActiveStockContext(null);
     setActiveStockCode(null);
@@ -1342,6 +1428,18 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     });
     setSidebarOpen(false);
   }, [requestScrollToBottom, sessionId, switchSession, clearAllCopyTimers]);
+
+  const handleSessionItemClick = useCallback((session: ChatSessionItem) => {
+    if (session.match_message_id !== undefined && session.match_message_id !== null) {
+      setPendingMessageJump({
+        sessionId: session.session_id,
+        messageId: String(session.match_message_id),
+      });
+    } else {
+      setPendingMessageJump(null);
+    }
+    handleSwitchSession(session.session_id);
+  }, [handleSwitchSession]);
 
   const openRenameSession = useCallback((target: { id: string; title: string }) => {
     setPendingRenameSession(target);
@@ -1422,6 +1520,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setResearchQuestion('');
     setResearchStockCode(activeStockCode ? normalizeStockCode(activeStockCode) : '');
     setResearchResult(null);
+    setResearchProgress(null);
     setResearchError(null);
     setResearchLoading(false);
     setResearchCancelling(false);
@@ -1434,6 +1533,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setResearchOpen(false);
     setResearchLoading(false);
     setResearchCancelling(false);
+    setResearchProgress(null);
   }, [cancelActiveResearch]);
 
   const handleRunResearch = useCallback(async () => {
@@ -1450,11 +1550,16 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setResearchCancelling(false);
     setResearchError(null);
     setResearchResult(null);
+    setResearchProgress(null);
     try {
-      const response = await agentApi.research(question, stockCode || undefined, {
+      const response = await agentApi.researchStream(question, stockCode || undefined, {
         sessionId: sessionId || undefined,
         requestId,
         signal: controller.signal,
+        onProgress: (event) => {
+          if (!isMountedRef.current || researchRequestIdRef.current !== guardId) return;
+          setResearchProgress(event);
+        },
       });
       if (!isMountedRef.current || researchRequestIdRef.current !== guardId) return;
       setResearchResult(response);
@@ -1526,6 +1631,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setResearchOpen(false);
     setResearchLoading(false);
     setResearchCancelling(false);
+    setResearchProgress(null);
     if (savedSessionId) {
       void refreshSessionDetailAction?.(savedSessionId);
       void loadSessions();
@@ -1650,11 +1756,13 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         fromQueue?: boolean;
         overrideImage?: PendingChatImage | null;
         replaceAssistantMessageId?: number;
+        replaceUserMessageId?: number;
         keepComposer?: boolean;
       },
     ) => {
       const fromQueue = options?.fromQueue === true;
       const keepComposer = options?.keepComposer === true;
+      const isComposerSubmission = overrideMessage === undefined && !fromQueue;
       const hasOverrideImage = options !== undefined
         && Object.prototype.hasOwnProperty.call(options, 'overrideImage');
       const msgText = (overrideMessage ?? input).trim();
@@ -1668,6 +1776,15 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
       // 悬浮面板已有自己的首屏引导，这条「向 AI 询问个股分析」的整页提示会浮在
       // 页面右上角、盖在面板外面，第一次发送时看起来像是弹错了地方。
       if (!isDock) showIntroToast();
+      const replaceUserId = options?.replaceUserMessageId
+        ?? (isComposerSubmission && editingUserMessageId
+          ? toPersistedMessageId(editingUserMessageId)
+          : undefined);
+      const usingEditTarget = Boolean(replaceUserId);
+      if (!isComposerSubmission && editingUserMessageId !== null) {
+        setEditingUserMessageId(null);
+        editDraftBackupRef.current = null;
+      }
       if (overrideMessage !== undefined && !fromQueue && !keepComposer) {
         setInput(msgText);
       }
@@ -1723,6 +1840,9 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         ...(options?.replaceAssistantMessageId
           ? { replace_assistant_message_id: options.replaceAssistantMessageId }
           : {}),
+        ...(replaceUserId
+          ? { replace_user_message_id: replaceUserId }
+          : {}),
         context: contextForSend ?? undefined,
       };
       // 后端在流开始之前完成读图，所以 accepted 到达即意味着读图阶段结束。
@@ -1747,6 +1867,10 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
             setActiveStockCode(nextActiveStockContext.stock_code);
             setSessionStockContextAction?.(sessionId, nextActiveStockContext);
           }
+          if (usingEditTarget) {
+            setEditingUserMessageId(null);
+            editDraftBackupRef.current = null;
+          }
           if (!fromQueue && !keepComposer) {
             // 回复生成期间输入框保持可编辑：只有输入框里仍然是本轮刚发的内容时才清空，
             // 否则会把用户已经在为下一轮输入的草稿一起擦掉。
@@ -1760,14 +1884,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         },
       });
     },
-    [activeStockContext, agentAvailable, agentStatus, getSkillNames, input, isDock, loading, normalizeSelectedSkillIds, pendingImage, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, setSessionStockContextAction, showIntroToast, startStream, stockIndex],
+    [activeStockContext, agentAvailable, agentStatus, editingUserMessageId, getSkillNames, input, isDock, loading, normalizeSelectedSkillIds, pendingImage, requestScrollToBottom, selectedSkillIds, sessionId, sessionSelectedSkillIds, setSessionStockContextAction, showIntroToast, startStream, stockIndex],
   );
 
   const handleReplayTurn = useCallback((assistantMessage: Message, userMessage: Message) => {
     if (loading || !agentAvailable || !agentStatus) return;
     const replayImage = getMessageReplayImage(userMessage);
     if (!userMessage.content.trim() && !replayImage) return;
-    const replaceAssistantMessageId = toPersistedAssistantMessageId(assistantMessage);
+    const replaceAssistantMessageId = toPersistedMessageId(assistantMessage.id);
     void handleSend(userMessage.content, getMessageReplaySkillIds(userMessage), undefined, {
       overrideImage: replayImage,
       keepComposer: true,
@@ -1867,14 +1991,41 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     void handleSend(label, undefined, q.stockContext);
   };
 
-  const handleEditUserMessage = useCallback((content: string) => {
-    setInput(content);
+  const handleEditUserMessage = useCallback((msg: Message) => {
+    if (loading || !msg.content.trim()) return;
+    // 只有已经落库（数字 id）的消息才能让后端按回合截断替换；其余仅回填输入框。
+    if (toPersistedMessageId(msg.id) === undefined) {
+      setEditingUserMessageId(null);
+      editDraftBackupRef.current = null;
+      setInput(msg.content);
+      setMobileSkillPickerOpen(false);
+      const textarea = inputTextareaRef.current;
+      if (textarea) {
+        textarea.focus();
+        textarea.scrollIntoView?.({ block: 'nearest' });
+      }
+      return;
+    }
+    if (editingUserMessageId === null) {
+      editDraftBackupRef.current = input;
+    }
+    setEditingUserMessageId(msg.id);
+    setInput(msg.content);
     setMobileSkillPickerOpen(false);
     const textarea = inputTextareaRef.current;
     if (textarea) {
       textarea.focus();
       textarea.scrollIntoView?.({ block: 'nearest' });
     }
+  }, [editingUserMessageId, input, loading]);
+
+  const handleCancelEditMessage = useCallback(() => {
+    setEditingUserMessageId(null);
+    if (editDraftBackupRef.current !== null) {
+      setInput(editDraftBackupRef.current);
+    }
+    editDraftBackupRef.current = null;
+    inputTextareaRef.current?.focus();
   }, []);
 
   // 自动消失的计时交给 AutoDismissToast：同一提示换新时它会重新计时。
@@ -2472,7 +2623,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                     isActive ? 'home-history-item-selected' : ''
                   }`}
                   ariaLabel={`切换到对话 ${s.title}`}
-                  onClick={() => handleSwitchSession(s.session_id)}
+                  onClick={() => handleSessionItemClick(s)}
                   pressed={isActive}
                   leading={(
                     <div
@@ -2521,6 +2672,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                       )}
                     </>
                   )}
+                  footer={s.match_snippet ? (
+                    <p
+                      data-testid={`session-match-snippet-${s.session_id}`}
+                      className="mt-1.5 line-clamp-2 rounded-md bg-primary/5 px-2 py-1 text-[11px] leading-relaxed text-secondary-text"
+                    >
+                      {renderSessionMatchSnippet(s.match_snippet, activeSessionQuery)}
+                    </p>
+                  ) : undefined}
                   extraActions={(
                     <>
                       <Button
@@ -2574,6 +2733,33 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const selectedSkillSummary = selectedSkillIds.length > 0
     ? getSkillNames(selectedSkillIds).join('、')
     : t('chat.generalAnalysis');
+
+  const researchProgressPercent = (() => {
+    if (!researchProgress) return 8;
+    if (researchProgress.phase === 'decompose') return 8;
+    if (researchProgress.phase === 'synthesize') return 92;
+    if (typeof researchProgress.progress === 'number' && Number.isFinite(researchProgress.progress)) {
+      const ratio = Math.max(0, Math.min(1, researchProgress.progress));
+      return Math.round(12 + ratio * 78);
+    }
+    return 30;
+  })();
+  const researchProgressLabel = (() => {
+    if (!researchProgress) return t('chat.deepResearchRunningHint');
+    if (researchProgress.phase === 'decompose') return t('chat.deepResearchPhaseDecompose');
+    if (researchProgress.phase === 'synthesize') return t('chat.deepResearchPhaseSynthesize');
+    if (researchProgress.phase === 'search') {
+      if (researchProgress.index && researchProgress.total) {
+        return formatUiText(t('chat.deepResearchPhaseSearch'), {
+          index: researchProgress.index,
+          total: researchProgress.total,
+          question: researchProgress.question || '',
+        });
+      }
+      return t('chat.deepResearchPhaseSearchFallback');
+    }
+    return researchProgress.message || t('chat.deepResearchRunningHint');
+  })();
 
   // 页面级提示统一走全局右上角通道：状态在就弹出，状态清了（或页面卸载）自动撤下。
   // 这些都是持续型状态，不自动消失——带按钮的提示若几秒后自己没了，用户就再也点不到
@@ -2996,7 +3182,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                 return (
                 <div
                   key={msg.id}
-                  className={cn(CHAT_MESSAGE_COLUMN_CLASS, 'flex', msg.role === 'user' ? 'flex-row-reverse' : '')}
+                  data-message-id={msg.id}
+                  data-highlighted={highlightedMessageId === msg.id ? 'true' : undefined}
+                  className={cn(
+                    CHAT_MESSAGE_COLUMN_CLASS,
+                    'flex transition-shadow duration-300',
+                    msg.role === 'user' ? 'flex-row-reverse' : '',
+                    highlightedMessageId === msg.id && 'rounded-xl ring-2 ring-primary/40 ring-offset-4 ring-offset-card',
+                  )}
                 >
                   {/* 不再渲染头像：一行的两边直接由内容自己交代 —— 用户气泡贴右、
                       AI 回复左侧起排。左右各让出的 48px（32px 头像 + 16px gap）回到正文宽度。
@@ -3154,9 +3347,10 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                         <div className="mt-2 flex justify-end">
                           <button
                             type="button"
-                            onClick={() => handleEditUserMessage(msg.content)}
+                            onClick={() => handleEditUserMessage(msg)}
+                            disabled={loading}
                             aria-label={t('chat.editMessageAria')}
-                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"
+                            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted-text transition-colors hover:bg-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:cursor-not-allowed disabled:opacity-50"
                           >
                             <Pencil className="h-3 w-3" aria-hidden="true" />
                             {t('chat.editMessage')}
@@ -3382,6 +3576,24 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                 </div>
               )}
               </div>
+              )}
+
+              {editingUserMessageId && (
+                <div className="flex items-center gap-2 px-1 pb-1.5" data-testid="chat-editing-message">
+                  <div className="inline-flex min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-primary/25 bg-primary/10 px-2.5 py-1 text-xs">
+                    <Pencil className="h-3 w-3 flex-shrink-0 text-primary" aria-hidden="true" />
+                    <span className="flex-shrink-0 font-medium text-primary">{t('chat.editingMessage')}</span>
+                    <span className="min-w-0 truncate text-secondary-text">{t('chat.editingMessageHint')}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCancelEditMessage}
+                    aria-label={t('chat.cancelEditMessage')}
+                    className="chat-composer-icon-btn flex-shrink-0 rounded-full"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
               )}
 
               {queuedMessage && (
@@ -3742,13 +3954,31 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
         {researchLoading && (
           <div
             role="status"
-            className="flex items-center gap-2 rounded-xl border border-border/60 bg-surface/30 px-3 py-2 text-xs text-secondary-text"
+            aria-live="polite"
+            data-testid="deep-research-progress"
+            className="space-y-2 rounded-xl border border-border/60 bg-surface/30 px-3 py-2.5 text-xs text-secondary-text"
           >
-            <span
-              className="h-3.5 w-3.5 flex-shrink-0 animate-spin rounded-full border-2 border-primary/25 border-t-primary"
-              aria-hidden="true"
-            />
-            {t('chat.deepResearchRunningHint')}
+            <div className="flex items-start gap-2">
+              <span
+                className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 animate-spin rounded-full border-2 border-primary/25 border-t-primary"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <p className="leading-relaxed text-secondary-text">{researchProgressLabel}</p>
+                <div
+                  className="h-1.5 overflow-hidden rounded-full bg-surface-hover"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={researchProgressPercent}
+                >
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width] duration-500"
+                    style={{ width: `${researchProgressPercent}%` }}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         )}
         {researchResult?.cancelled && (
