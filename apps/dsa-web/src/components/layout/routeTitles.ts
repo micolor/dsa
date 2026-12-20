@@ -16,6 +16,7 @@ export const ROUTE_TITLES: Record<string, { title: UiTextKey; description: UiTex
   '/research/signals': { title: 'layout.route.decisionSignals.title', description: 'layout.route.decisionSignals.description' },
   '/research/backtest': { title: 'layout.route.backtest.title', description: 'layout.route.backtest.description' },
   '/alerts': { title: 'layout.route.alerts.title', description: 'layout.route.alerts.description' },
+  '/inbox': { title: 'layout.route.inbox.title', description: 'layout.route.inbox.description' },
   '/scheduled-tasks': { title: 'layout.route.scheduledTasks.title', description: 'layout.route.scheduledTasks.description' },
   '/paper': { title: 'layout.route.paper.title', description: 'layout.route.paper.description' },
   '/usage': { title: 'layout.route.usage.title', description: 'layout.route.usage.description' },

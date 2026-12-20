@@ -143,3 +143,21 @@ def test_initial_scope_populates_effective_context_for_name_without_scope():
     assert strict_result.stock_scope.mode == "switch"
     assert strict_result.stock_scope.expected_stock_code == "600519"
     assert strict_result.effective_context["stock_name"] == "贵州茅台"
+
+
+def test_ai_feature_terms_are_not_extracted_as_us_ticker():
+    for message in (
+        "请基于当前「AI 建议」页面帮我做一次研究",
+        "看看最近的AI建议",
+        "我的AI建议命中率怎么样",
+        "把 600519 的 AI 建议标记为已关闭",
+        "看看 AI 信号",
+    ):
+        codes = [ref.code for ref in extract_stock_references(message)]
+        assert "AI" not in codes, message
+    assert [ref.code for ref in extract_stock_references("把 600519 的 AI 建议标记为已关闭")] == [
+        "600519"
+    ]
+    # 明确讨论美股 C3.ai 时仍保留代码识别能力。
+    assert [ref.code for ref in extract_stock_references("分析 AI")] == ["AI"]
+    assert [ref.code for ref in extract_stock_references("AI 股价怎么样")] == ["AI"]

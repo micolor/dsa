@@ -47,6 +47,17 @@ _CN_MARKETS = {"cn", "bse", "bj", "sh", "sz"}
 _NAME_TERM_PREFIX_GUARDS = {
     "值得买": {"更", "最", "不", "很", "挺", "太", "还", "才", "谁", "哪", "个"},
 }
+# “AI” 同时是美股 C3.ai 的代码，但中文问股里更常见的是 “AI 建议 / AI 信号 /
+# AI 选股” 等功能词。仅在后面紧跟这些功能词时忽略该 token，裸 “AI” 或
+# “分析 AI” 仍按美股代码处理。
+_NON_TICKER_AI_FOLLOW_RE = re.compile(
+    r"^\s*(?:"
+    r"建议|信号|推荐|选股|回测|研究|助手|复盘|判断|预测|摘要|功能|模块|页面|工具|策略"
+    r"|分析(?:报告|结果|页面|模块|建议)?"
+    r"|signals?|recommendations?|screening|backtests?|research|assistant|summary"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -157,11 +168,17 @@ def _extract_code_matches(text: str) -> List[tuple[int, str]]:
     matches: List[tuple[int, str]] = []
     seen: Set[str] = set()
 
-    def _add_match(start: int, raw: str) -> None:
+    def _add_match(start: int, raw: str, end: Optional[int] = None) -> None:
         if _is_markerless_unpadded_hk_code(raw):
             return
         normalized = _normalize_stock_code(raw)
         if not normalized or _is_denied_candidate(normalized, text):
+            return
+        if (
+            normalized.upper() == "AI"
+            and end is not None
+            and _NON_TICKER_AI_FOLLOW_RE.search(text[end:])
+        ):
             return
         if normalized in seen:
             return
@@ -179,7 +196,8 @@ def _extract_code_matches(text: str) -> List[tuple[int, str]]:
         for match in re.finditer(pattern, text, flags):
             raw = match.group(1) if match.lastindex else match.group(0)
             start = match.start(1) if match.lastindex else match.start()
-            _add_match(start, raw)
+            end = match.end(1) if match.lastindex else match.end()
+            _add_match(start, raw, end)
 
     if (
         _SWITCH_PATTERN.search(text)
@@ -188,7 +206,7 @@ def _extract_code_matches(text: str) -> List[tuple[int, str]]:
         or _CHOICE_COMPARE_PATTERN.search(text)
     ):
         for match in _LOWERCASE_TICKER_PATTERN.finditer(text):
-            _add_match(match.start(1), match.group(1))
+            _add_match(match.start(1), match.group(1), match.end(1))
 
     return matches
 

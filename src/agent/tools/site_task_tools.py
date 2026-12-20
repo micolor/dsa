@@ -92,8 +92,37 @@ def _handle_run_backtest(
     code: Optional[str] = None,
     force: bool = False,
     limit: int = 200,
+    eval_window_days: Optional[int] = None,
+    min_age_days: Optional[int] = None,
+    analysis_date_from: Optional[str] = None,
+    analysis_date_to: Optional[str] = None,
 ) -> str:
-    task = submit_backtest(code, force=bool(force), limit=int(limit))
+    parsed_from = None
+    parsed_to = None
+    try:
+        if analysis_date_from:
+            parsed_from = date.fromisoformat(str(analysis_date_from))
+        if analysis_date_to:
+            parsed_to = date.fromisoformat(str(analysis_date_to))
+    except ValueError:
+        return json.dumps(
+            {"error": "analysis_date_from/analysis_date_to 必须是 YYYY-MM-DD"},
+            ensure_ascii=False,
+        )
+    if parsed_from and parsed_to and parsed_from > parsed_to:
+        return json.dumps(
+            {"error": "analysis_date_from 不能晚于 analysis_date_to"},
+            ensure_ascii=False,
+        )
+    task = submit_backtest(
+        code,
+        force=bool(force),
+        limit=int(limit),
+        eval_window_days=int(eval_window_days) if eval_window_days is not None else None,
+        min_age_days=int(min_age_days) if min_age_days is not None else None,
+        analysis_date_from=parsed_from,
+        analysis_date_to=parsed_to,
+    )
     target = f"「{code}」" if code else "全量"
     return _envelope("backtest_run", f"已提交{target}回测任务", task)
 
@@ -225,11 +254,18 @@ start_market_review = ToolDefinition(
 
 run_backtest = ToolDefinition(
     name="run_backtest",
-    description="提交后验/回测任务，可指定股票或全量。",
+    description=(
+        "提交回测任务（后台执行），评估历史个股分析报告的方向准确率、止损止盈与模拟成交；"
+        "可指定股票、日期范围、分析阶段、评估窗口和最小天龄。"
+    ),
     parameters=[
         ToolParameter(name="code", type="string", description="股票代码，省略为全量", required=False),
         ToolParameter(name="force", type="boolean", description="强制重算", required=False),
         ToolParameter(name="limit", type="integer", description="最多评估条数，默认 200", required=False),
+        ToolParameter(name="eval_window_days", type="integer", description="评估窗口交易日数（1-120）", required=False),
+        ToolParameter(name="min_age_days", type="integer", description="只评估至少 N 天前的分析", required=False),
+        ToolParameter(name="analysis_date_from", type="string", description="分析日期起始 YYYY-MM-DD（含）", required=False),
+        ToolParameter(name="analysis_date_to", type="string", description="分析日期结束 YYYY-MM-DD（含）", required=False),
     ],
     handler=_handle_run_backtest,
     category="site_task",
@@ -238,9 +274,13 @@ run_backtest = ToolDefinition(
 
 start_screening = ToolDefinition(
     name="start_screening",
-    description="提交选股任务，后台执行。",
+    description=(
+        "提交选股任务（后台执行）。先用 get_screening_view(view='strategies') 获取策略 ID，"
+        "并用 get_screening_view(view='status') 确认选股已开启；结果完成后可用 "
+        "get_screening_view(view='history') 查看。"
+    ),
     parameters=[
-        ToolParameter(name="strategy", type="string", description="策略 ID", required=True),
+        ToolParameter(name="strategy", type="string", description="策略 ID（来自 get_screening_view(view='strategies')）", required=True),
         ToolParameter(name="market", type="string", description="市场，默认 cn", required=False),
         ToolParameter(name="max_results", type="integer", description="候选数量上限，默认 20", required=False),
         ToolParameter(name="variant_seed", type="string", description="结果变体种子", required=False),

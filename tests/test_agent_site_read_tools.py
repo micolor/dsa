@@ -1247,3 +1247,170 @@ def test_get_inbox_view_reads_messages_and_bounds_content(monkeypatch):
 
     payload = json.loads(registry.execute("get_inbox_view", **{}))
     assert "content" not in payload["items"][0]
+
+
+def test_get_backtest_view_forwards_date_phase_and_page_filters(monkeypatch):
+    calls = []
+
+    class FakeBacktest:
+        def get_summary(self, **kwargs):
+            calls.append(("summary", kwargs))
+            return {"scope": kwargs["scope"], "code": kwargs["code"]}
+
+        def get_recent_evaluations(self, **kwargs):
+            calls.append(("recent", kwargs))
+            return {"items": [], "total": 0}
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_read_tools._backtest_service",
+        lambda: FakeBacktest(),
+    )
+    registry = _registry()
+    payload = json.loads(registry.execute("get_backtest_view", **{
+        "view": "summary",
+        "scope": "stock",
+        "stock_code": "600519",
+        "eval_window_days": 5,
+        "analysis_date_from": "2026-01-01",
+        "analysis_date_to": "2026-03-01",
+        "analysis_phase": "postmarket",
+    }))
+    assert payload["scope"] == "stock"
+    assert payload["code"] == "600519"
+
+    payload = json.loads(registry.execute("get_backtest_view", **{
+        "view": "recent",
+        "stock_code": "600519",
+        "analysis_date_from": "2026-01-01",
+        "analysis_date_to": "2026-03-01",
+        "page": 3,
+        "limit": 20,
+    }))
+    assert payload["items"] == []
+    assert calls[0][0] == "summary"
+    assert calls[0][1]["analysis_date_from"].isoformat() == "2026-01-01"
+    assert calls[0][1]["analysis_date_to"].isoformat() == "2026-03-01"
+    assert calls[0][1]["analysis_phase"] == "postmarket"
+    assert calls[1][0] == "recent"
+    assert calls[1][1]["page"] == 3
+    assert calls[1][1]["analysis_date_from"].isoformat() == "2026-01-01"
+
+    for bad in (
+        {"view": "recent", "analysis_date_from": "bad-date"},
+        {"view": "recent", "analysis_date_from": "2026-03-02", "analysis_date_to": "2026-03-01"},
+    ):
+        payload = json.loads(registry.execute("get_backtest_view", **bad))
+        assert payload["error"]
+
+
+def test_get_backtest_view_reports_unsupported_skill_scope_explicitly(monkeypatch):
+    class FakeBacktest:
+        def get_skill_summary(self, skill_id, **kwargs):
+            return None
+
+        def get_strategy_summary(self, strategy_id, **kwargs):
+            return None
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_read_tools._backtest_service",
+        lambda: FakeBacktest(),
+    )
+    registry = _registry()
+    payload = json.loads(registry.execute("get_backtest_view", **{
+        "view": "summary",
+        "scope": "skill",
+        "skill_id": "bull_trend",
+    }))
+    assert payload["supported"] is False
+    assert "skill_stats" in payload["message"]
+
+    payload = json.loads(registry.execute("get_backtest_view", **{
+        "view": "summary",
+        "scope": "strategy",
+        "strategy_id": "core",
+    }))
+    assert payload["supported"] is False
+    assert "overall" in payload["message"]
+
+
+def test_get_signal_view_forwards_advanced_list_and_outcome_filters(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "src.agent.tools.site_read_tools._signal_service",
+        lambda: _signal_double(calls),
+    )
+    payload = json.loads(_registry().execute("get_signal_view", **{
+        "view": "signals",
+        "status": "active",
+        "market": "cn",
+        "market_phase": "postmarket",
+        "decision_profile": "balanced",
+        "source_type": "analysis",
+        "source_report_id": 42,
+        "holding_only": True,
+        "page": 2,
+        "page_size": 50,
+    }))
+    assert payload["total"] == 1
+    assert calls[0][0] == "list"
+    kwargs = calls[0][1]
+    assert kwargs["market"] == "cn"
+    assert kwargs["market_phase"] == "postmarket"
+    assert kwargs["decision_profile"] == "balanced"
+    assert kwargs["source_type"] == "analysis"
+    assert kwargs["source_report_id"] == 42
+    assert kwargs["holding_only"] is True
+    assert kwargs["page"] == 2
+    assert kwargs["page_size"] == 50
+
+    out_calls = {}
+
+    class FakeOutcomes:
+        def list_outcomes(self, **kwargs):
+            out_calls.update(kwargs)
+            return {"items": [], "total": 0}
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_read_tools._outcome_service",
+        lambda: FakeOutcomes(),
+    )
+    _registry().execute("get_signal_view", **{
+        "view": "outcomes",
+        "market": "cn",
+        "action": "buy",
+        "anchor_from": "2026-01-01",
+        "anchor_to": "2026-03-01",
+    })
+    assert out_calls["market"] == "cn"
+    assert out_calls["action"] == "buy"
+    assert out_calls["anchor_from"] == "2026-01-01"
+    assert out_calls["anchor_to"] == "2026-03-01"
+
+    payload = json.loads(_registry().execute("get_signal_view", **{
+        "view": "stats",
+        "holding_only": True,
+        "market": "cn",
+    }))
+    assert payload["error"] == "unsupported_filters_for_stats"
+    assert payload["filters"] == ["market", "holding_only"]
+
+
+def test_get_signal_view_reads_feedback_and_requires_signal_id(monkeypatch):
+    calls = []
+
+    class FakeOutcomes:
+        def get_feedback(self, signal_id):
+            calls.append(signal_id)
+            return {"signal_id": signal_id, "feedback_value": "useful"}
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_read_tools._outcome_service",
+        lambda: FakeOutcomes(),
+    )
+    registry = _registry()
+    payload = json.loads(registry.execute("get_signal_view", **{"view": "feedback"}))
+    assert payload["error"] == "signal_id is required for view=feedback"
+
+    payload = json.loads(registry.execute("get_signal_view", **{"view": "feedback", "signal_id": 9}))
+    assert payload["feedback_value"] == "useful"
+    assert calls == [9]

@@ -54,7 +54,7 @@
 | [问股全站操作助手](agent-chat-site-operations.md) | 问股读取全站数据、低风险直接执行、后台任务与高风险确认卡片的执行语义、工具清单、明确排除项和审计回滚方式 |
 | [问股助手：回答依据、长期记忆与反馈](ask-stock-assistant.md) | 回答依据面板与工具来源脱敏、可编辑/清除的长期偏好记忆、赞踩反馈与失败归因、黄金问题集回归 |
 | [定时任务与任务列表](scheduled-tasks.md) | 用户自定义周期任务、任务列表、循环周期、Agent 周期任务（提醒汇总/模拟盘评估）、调度语义与安全边界 |
-| [主动助手总览](proactive-assistant.md) ([English](proactive-assistant_EN.md)) | 助手日报、事件提醒、每周复盘、机会扫描四层能力，以及风险画像、顶部铃铛收件箱、调度、去重、推送策略和安全边界 |
+| [主动助手总览](proactive-assistant.md) ([English](proactive-assistant_EN.md)) | 助手日报、事件提醒、每周复盘、机会扫描四层能力，以及风险画像、站内消息页（原铃铛收件箱）、调度、去重、推送策略和安全边界 |
 | [图片识别 Prompt](image-extract-prompt.md) | 图片识别股票信息的 Prompt 与使用边界 |
 | [OpenClaw Skill 集成](openclaw-skill-integration.md) | OpenClaw / Skill 外部集成说明 |
 

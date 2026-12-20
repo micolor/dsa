@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { renderWithToastHost as render } from '../../testUtils/renderWithToastHost';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ScreeningHotspotDetail } from '../../api/screening';
 import StockScreeningPage from '../StockScreeningPage';
 import { useScreeningTaskStore } from '../../stores/screeningTaskStore';
@@ -11,6 +11,8 @@ const {
   getHotspotDetail,
   getHotspots,
   getStrategies,
+  getScreeningHistory,
+  getScreeningRun,
   getScreenTask,
   navigate,
   resetGetScreenTask,
@@ -49,6 +51,8 @@ const {
     getHotspotDetail: vi.fn(),
     getHotspots: vi.fn(),
     getStrategies: vi.fn(),
+    getScreeningHistory: vi.fn(),
+    getScreeningRun: vi.fn(),
     getScreenTask,
     navigate: vi.fn(),
     resetGetScreenTask: () => {
@@ -85,6 +89,8 @@ vi.mock('../../api/screening', () => ({
     getHotspotDetail: (payload: unknown) => getHotspotDetail(payload),
     getHotspots: (payload: unknown) => getHotspots(payload),
     getStrategies: () => getStrategies(),
+    getHistory: (payload: unknown) => getScreeningHistory(payload),
+    getRun: (runId: string) => getScreeningRun(runId),
     getScreenTask: (taskId: string) => getScreenTask(taskId),
     screen: (payload: unknown) => screenStocks(payload),
     startScreen: (payload: unknown) => startScreenTask(payload),
@@ -126,6 +132,9 @@ describe('StockScreeningPage', () => {
     getHotspotDetail.mockReset();
     getHotspots.mockReset();
     getStrategies.mockReset();
+    getScreeningHistory.mockReset();
+    getScreeningRun.mockReset();
+    getScreeningHistory.mockResolvedValue({ enabled: true, runs: [], runCount: 0 });
     navigate.mockReset();
     resetGetScreenTask();
     resetLastScreenResult();
@@ -1691,5 +1700,80 @@ describe('StockScreeningPage', () => {
     expect(screen.getByText('贵州茅台最新公告')).toBeInTheDocument();
     expect(screen.getByText('数据补充提示')).toBeInTheDocument();
     expect(screen.getByText('stock_news_unavailable')).toBeInTheDocument();
+  });
+});
+
+
+describe('StockScreeningPage history', () => {
+  beforeEach(() => {
+    useScreeningTaskStore.setState({ activeScreenTask: null });
+    enableScreening.mockReset();
+    getScreeningStatus.mockReset();
+    getHotspotDetail.mockReset();
+    getHotspots.mockReset();
+    getStrategies.mockReset();
+    getScreeningHistory.mockReset();
+    getScreeningRun.mockReset();
+    getScreeningHistory.mockResolvedValue({ enabled: true, runs: [], runCount: 0 });
+    navigate.mockReset();
+    resetGetScreenTask();
+    resetLastScreenResult();
+    screenStocks.mockReset();
+    startScreenTask.mockClear();
+    getStrategies.mockResolvedValue(mockStrategiesResponse);
+    getHotspots.mockResolvedValue({ enabled: true, provider: 'akshare', hotspots: [], hotspotCount: 0 });
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('lists persisted screening runs and restores a past run from the database', async () => {
+    getScreeningStatus.mockResolvedValueOnce({ enabled: true, available: true });
+    getScreeningHistory.mockResolvedValueOnce({
+      enabled: true,
+      runCount: 1,
+      runs: [
+        {
+          runId: 'run-history-1',
+          strategy: 'dual_low',
+          market: 'cn',
+          candidateCount: 1,
+          llmRanked: false,
+          createdAt: '2026-12-20T10:00:00',
+        },
+      ],
+    });
+    getScreeningRun.mockResolvedValueOnce({
+      runId: 'run-history-1',
+      strategy: 'dual_low',
+      market: 'cn',
+      candidateCount: 1,
+      enabled: true,
+      result: {
+        enabled: true,
+        strategy: 'dual_low',
+        market: 'cn',
+        candidateCount: 1,
+        candidates: [
+          { rank: 1, code: '000001', name: '历史候选', score: 88.5, reason: '历史结果', raw: {} },
+        ],
+      },
+    });
+
+    render(<StockScreeningPage />);
+
+    expect(await screen.findByText('最近选股记录')).toBeInTheDocument();
+    const viewButton = await screen.findByRole('button', { name: /查看结果/ });
+    expect(viewButton).toBeInTheDocument();
+    expect(screen.getByText(/因子排序/)).toBeInTheDocument();
+
+    fireEvent.click(viewButton);
+
+    await waitFor(() => expect(getScreeningRun).toHaveBeenCalledWith('run-history-1'));
+    expect(await screen.findByText('历史候选')).toBeInTheDocument();
+    expect(await screen.findByText('当前结果')).toBeInTheDocument();
+    expect(window.localStorage.getItem('dsa.screening.lastResult.v1')).not.toBeNull();
   });
 });

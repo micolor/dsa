@@ -77,11 +77,63 @@ class ProactiveInboxService:
         return {
             "items": items,
             "unread_count": self.unread_count(),
-            "total": len(items),
+            "total": self._count_messages(
+                message_types,
+                message_id=message_id,
+                unread_only=unread_only,
+            ),
+            "counts": self._inbox_counts(),
             "page": safe_page,
             "page_size": safe_size,
             "has_more": has_more,
         }
+
+    def _count_messages(
+        self,
+        message_types: List[str],
+        *,
+        message_id: Optional[int] = None,
+        unread_only: bool = False,
+    ) -> int:
+        counter = getattr(self.db, "count_proactive_messages", None)
+        if callable(counter):
+            return int(counter(
+                message_types,
+                message_id=message_id,
+                unread_only=unread_only,
+            ))
+        rows = self.db.list_proactive_messages(
+            message_types,
+            limit=100000,
+            offset=0,
+            message_id=message_id,
+            unread_only=unread_only,
+        )
+        return len(rows)
+
+    def _inbox_counts(self) -> Dict[str, Any]:
+        getter = getattr(self.db, "get_proactive_inbox_counts", None)
+        if callable(getter):
+            counts = getter(list(INBOX_TYPE_KEYS))
+            return {
+                "total": int(counts.get("total", 0)),
+                "unread": int(counts.get("unread", 0)),
+                "by_type": counts.get("by_type", {}),
+            }
+        rows = self.db.list_proactive_messages(list(INBOX_TYPE_KEYS), limit=100000, offset=0)
+        by_type = {message_type: {"total": 0, "unread": 0} for message_type in INBOX_TYPE_KEYS}
+        total = 0
+        unread = 0
+        for row in rows:
+            message_type = str(row.get("message_type") or "")
+            if message_type not in by_type:
+                continue
+            by_type[message_type]["total"] += 1
+            total += 1
+            if row.get("read_at") is None:
+                by_type[message_type]["unread"] += 1
+                unread += 1
+        return {"total": total, "unread": unread, "by_type": by_type}
 
     def unread_count(self) -> int:
         """Badge-only count without loading any message bodies."""

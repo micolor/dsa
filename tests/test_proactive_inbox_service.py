@@ -33,6 +33,35 @@ class _FakeDb:
             if row["message_type"] in message_types and row.get("read_at") is None
         )
 
+    def count_proactive_messages(
+        self,
+        message_types,
+        *,
+        message_id=None,
+        unread_only=False,
+    ):
+        rows = [row for row in self.rows if row["message_type"] in message_types]
+        if message_id is not None:
+            rows = [row for row in rows if row["id"] == message_id]
+        if unread_only:
+            rows = [row for row in rows if row.get("read_at") is None]
+        return len(rows)
+
+    def get_proactive_inbox_counts(self, message_types):
+        by_type = {message_type: {"total": 0, "unread": 0} for message_type in message_types}
+        for row in self.rows:
+            message_type = row["message_type"]
+            if message_type not in by_type:
+                continue
+            by_type[message_type]["total"] += 1
+            if row.get("read_at") is None:
+                by_type[message_type]["unread"] += 1
+        return {
+            "total": sum(item["total"] for item in by_type.values()),
+            "unread": sum(item["unread"] for item in by_type.values()),
+            "by_type": by_type,
+        }
+
     def mark_proactive_inbox_read(self, message_ids):
         self.read_ids.update(message_ids)
         return len(message_ids)
@@ -171,3 +200,25 @@ def test_unknown_type_falls_back_to_all_items():
     result = service.list(type="unknown")
 
     assert len(result["items"]) == 2
+
+
+def test_list_returns_summary_counts_and_filtered_total():
+    rows = _rows()
+    rows.append({
+        "id": 3,
+        "message_type": "opportunity",
+        "title": "机会扫描 · 2026-11-05",
+        "content": "# 机会扫描\n\n候选 1。",
+        "created_at": "2026-11-05T16:00:00+08:00",
+        "read_at": None,
+    })
+    service = ProactiveInboxService(db=_FakeDb(rows))
+
+    result = service.list(type="event", page_size=1)
+
+    assert result["total"] == 1
+    assert result["counts"]["total"] == 3
+    assert result["counts"]["unread"] == 2
+    assert result["counts"]["by_type"]["event"] == {"total": 1, "unread": 1}
+    assert result["counts"]["by_type"]["opportunity"] == {"total": 1, "unread": 1}
+    assert result["counts"]["by_type"]["weekly"] == {"total": 0, "unread": 0}

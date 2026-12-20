@@ -1,0 +1,184 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import InboxPage from '../InboxPage';
+
+const { listInbox, markRead, markUnread, markAllRead, addToWatchlist } = vi.hoisted(() => ({
+  listInbox: vi.fn(),
+  markRead: vi.fn().mockResolvedValue(1),
+  markUnread: vi.fn().mockResolvedValue(1),
+  markAllRead: vi.fn().mockResolvedValue(1),
+  addToWatchlist: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock('../../api/inbox', () => ({
+  INBOX_UPDATED_EVENT: 'dsa-inbox-updated',
+  inboxApi: {
+    list: listInbox,
+    unreadCount: vi.fn().mockResolvedValue(1),
+    markRead,
+    markUnread,
+    markAllRead,
+  },
+}));
+
+vi.mock('../../api/systemConfig', () => ({
+  systemConfigApi: { addToWatchlist },
+}));
+
+function item(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 1,
+    sessionId: '',
+    type: 'event',
+    typeLabel: '事件',
+    title: '长青科技（001324）跌破 MA20',
+    preview: '现价 18.51 < MA20 18.76。',
+    content: '## 长青科技（001324）跌破 MA20\n\n现价 18.51 < MA20 18.76。',
+    stockCode: '001324',
+    createdAt: '2026-11-05T14:32:00+08:00',
+    read: false,
+    readAt: null,
+    ...overrides,
+  };
+}
+
+function inboxResult(items: ReturnType<typeof item>[], countsOverride?: Record<string, unknown>) {
+  return {
+    items,
+    unreadCount: items.filter((entry) => !entry.read).length,
+    total: items.length,
+    counts: countsOverride ?? {
+      total: items.length,
+      unread: items.filter((entry) => !entry.read).length,
+      byType: {
+        event: { total: items.length, unread: items.filter((entry) => !entry.read).length },
+      },
+    },
+    page: 1,
+    pageSize: 20,
+    hasMore: false,
+  };
+}
+
+describe('InboxPage', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    markRead.mockResolvedValue(1);
+    markUnread.mockResolvedValue(1);
+    markAllRead.mockResolvedValue(1);
+    listInbox.mockResolvedValue(inboxResult([item()]));
+  });
+
+  it('renders the overview summary and message list', async () => {
+    const weekly = item({
+      id: 2,
+      type: 'weekly',
+      typeLabel: '周复盘',
+      title: '每周复盘 · 2026-11-06',
+      content: '# 每周复盘',
+      stockCode: null,
+      read: true,
+      createdAt: '2026-11-06T15:30:00+08:00',
+    });
+    listInbox.mockResolvedValue(inboxResult([item(), weekly], {
+      total: 2,
+      unread: 1,
+      byType: {
+        event: { total: 1, unread: 1 },
+        weekly: { total: 1, unread: 0 },
+      },
+    }));
+
+    render(
+      <MemoryRouter>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('共 2 条消息，1 条未读')).toBeInTheDocument();
+    expect(screen.getByText('长青科技（001324）跌破 MA20')).toBeInTheDocument();
+    expect(screen.getByText('每周复盘 · 2026-11-06')).toBeInTheDocument();
+    const overview = screen.getByRole('region', { name: '消息概览' });
+    expect(within(overview).getByRole('button', { name: /事件/ })).toBeInTheDocument();
+    expect(within(overview).getByRole('button', { name: /周复盘/ })).toBeInTheDocument();
+  });
+
+  it('opens a message inline, marks it read and supports marking unread', async () => {
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId('inbox-item-1'));
+
+    await waitFor(() => expect(markRead).toHaveBeenCalledWith([1]));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(await screen.findByTestId('inbox-detail-markdown')).toHaveTextContent('MA20');
+    expect(screen.getByText('已读')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '标记未读' }));
+    await waitFor(() => expect(markUnread).toHaveBeenCalledWith([1]));
+  });
+
+  it('opens a message from a deep link and marks it read', async () => {
+    const target = item({ id: 2, title: '机会扫描 · 2026-11-06', type: 'opportunity', typeLabel: '机会' });
+    listInbox.mockImplementation((query: { id?: number } = {}) => {
+      if (query.id === 2) return Promise.resolve(inboxResult([target]));
+      return Promise.resolve(inboxResult([item(), target]));
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/inbox?message=2']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('inbox-detail-markdown')).toHaveTextContent('MA20');
+    await waitFor(() => expect(markRead).toHaveBeenCalledWith([2]));
+    expect(await screen.findByText('已读')).toBeInTheDocument();
+    expect(listInbox).toHaveBeenCalledWith({ id: 2, pageSize: 1 });
+  });
+
+  it('adds a message stock to the watchlist from the detail pane', async () => {
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId('inbox-item-1'));
+    const addButton = await screen.findByRole('button', { name: '加入自选' });
+    fireEvent.click(addButton);
+
+    await waitFor(() => expect(addToWatchlist).toHaveBeenCalledWith('001324'));
+    expect(await screen.findByRole('button', { name: '已加入自选' })).toBeDisabled();
+  });
+
+  it('filters by unread status and marks all messages read', async () => {
+    listInbox.mockImplementation(() => Promise.resolve(
+      inboxResult([item()], {
+        total: 1,
+        unread: 1,
+        byType: { event: { total: 1, unread: 1 } },
+      }),
+    ));
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId('inbox-item-1');
+    fireEvent.click(screen.getByRole('button', { name: /只看未读/ }));
+    await waitFor(() => expect(listInbox).toHaveBeenLastCalledWith(expect.objectContaining({
+      unreadOnly: true,
+      page: 1,
+    })));
+
+    fireEvent.click(screen.getByRole('button', { name: '全部已读' }));
+    await waitFor(() => expect(markAllRead).toHaveBeenCalledTimes(1));
+  });
+});

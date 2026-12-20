@@ -55,6 +55,12 @@ _SITE_KEYWORDS = (
     "持仓", "账户", "组合", "自选", "告警", "配置", "设置", "历史", "回测",
     "选股", "模拟盘", "任务", "情报源", "调度", "通知", "用量", "token",
     "报告", "记录", "净值", "基金", "复盘", "汇率", "投递",
+    # 研究模块页面术语：“AI 建议”不是个股分析请求，且 “AI” 容易被识别成美股
+    # 代码 C3.ai。这里显式归入站点意图，避免落到 quote/full/compare 或 multi 流水线。
+    "ai建议", "ai 建议", "ai信号", "ai 信号", "ai选股", "ai 选股", "ai回测", "ai 回测",
+    "研究模块", "研究工作台", "选股策略", "选股结果", "回测结果", "回测准确率",
+    "预测准确率", "信号后验", "信号表现", "决策信号", "ai signal", "ai signals",
+    "decision signal", "screening", "backtest",
 )
 
 # Low-risk actions / proposals that are only reachable from the single Agent.
@@ -152,6 +158,7 @@ _SITE_TOOL_NAMES = (
     "get_analysis_task_view",
     "get_config_view",
     "get_backtest_view",
+    "get_stock_backtest_summary",
     "get_screening_view",
     "get_signal_view",
     "get_fund_review_view",
@@ -245,6 +252,7 @@ _SITE_PORTFOLIO_TOOLS = (
     "get_portfolio_ledger_view",
     "get_paper_view",
     "get_fund_review_view",
+    "get_signal_view",
     "refresh_paper_valuation",
     "refresh_fx_rates",
     "propose_portfolio_trade",
@@ -283,6 +291,7 @@ _SITE_ALERT_TOOLS = (
 _SITE_HISTORY_TOOLS = (
     "get_history_view",
     "get_backtest_view",
+    "get_stock_backtest_summary",
     "get_screening_view",
     "get_signal_view",
     "get_analysis_task_view",
@@ -380,6 +389,10 @@ _SITE_PORTFOLIO_KEYWORDS = (
 )
 _SITE_HISTORY_KEYWORDS = (
     "历史", "回测", "选股", "筛选", "信号", "报告", "记录", "复盘",
+    "ai建议", "ai 建议", "ai signal", "ai signals", "决策信号", "研究模块",
+    "研究工作台", "选股策略", "选股结果", "回测结果", "策略表现", "命中率",
+    "胜率", "准确率", "后验", "候选", "热点", "题材", "screening", "backtest",
+    "research",
 )
 _SITE_INTELLIGENCE_KEYWORDS = ("情报", "资讯源", "抓取资讯", "抓取情报")
 _SITE_SYSTEM_KEYWORDS = (

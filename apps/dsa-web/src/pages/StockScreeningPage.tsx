@@ -10,6 +10,7 @@ import {
   Factory,
   Flame,
   Gem,
+  History,
   Landmark,
   Loader2,
   Pickaxe,
@@ -31,6 +32,7 @@ import {
   type ScreeningHotspotDetail,
   type ScreeningHotspot,
   type ScreeningHotspotsResponse,
+  type ScreeningRunSummary,
   type ScreeningScreenResponse,
   type ScreeningScreenTaskStatus,
   type ScreeningStrategy,
@@ -754,6 +756,24 @@ const formatHotspotUpdatedAt = (value: string | null) => {
   });
 };
 
+const formatScreeningHistoryTime = (value: string | null | undefined) => {
+  if (!value) {
+    return '时间未知';
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return value;
+  }
+  return parsed.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+};
+
 const getHotspotStrength = (item: ScreeningHotspot, index: number) => {
   const heat = Number(item.heatScore ?? 0);
   const changePct = Number(item.changePct ?? 0);
@@ -935,6 +955,11 @@ const StockScreeningPage: React.FC = () => {
   const [error, setError] = useState('');
   const [strategyLoadError, setStrategyLoadError] = useState('');
   const [activeTaskId, setActiveTaskId] = useState<string | null>(restoredTask?.taskId ?? null);
+  const [historyRuns, setHistoryRuns] = useState<ScreeningRunSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [loadingHistoryRunId, setLoadingHistoryRunId] = useState<string | null>(null);
+  const historyRequestIdRef = useRef(0);
   const setScreenTask = useScreeningTaskStore((state) => state.setScreenTask);
   const clearScreenTask = useScreeningTaskStore((state) => state.clearScreenTask);
 
@@ -974,6 +999,81 @@ const StockScreeningPage: React.FC = () => {
     // 而表单已是新策略，界面上就出现一份当前策略从未产出过的候选名单。
     clearPersistedScreenResult();
   };
+
+  const loadHistory = useCallback(async () => {
+    const requestId = historyRequestIdRef.current + 1;
+    historyRequestIdRef.current = requestId;
+    setHistoryLoading(true);
+    try {
+      if (typeof screeningApi.getHistory !== 'function') {
+        setHistoryRuns([]);
+        return;
+      }
+      const response = await screeningApi.getHistory({ limit: 5 });
+      if (!mountedRef.current || historyRequestIdRef.current !== requestId) {
+        return;
+      }
+      const runs = Array.isArray(response?.runs)
+        ? response.runs.filter((run): run is ScreeningRunSummary => Boolean(run) && typeof run === 'object')
+        : [];
+      setHistoryRuns(runs);
+      setHistoryError('');
+    } catch (err) {
+      if (!mountedRef.current || historyRequestIdRef.current !== requestId) {
+        return;
+      }
+      setHistoryError(toApiErrorMessage(err, '选股历史加载失败，请稍后重试。'));
+    } finally {
+      if (mountedRef.current && historyRequestIdRef.current === requestId) {
+        setHistoryLoading(false);
+      }
+    }
+  }, []);
+
+  const handleLoadHistoryRun = useCallback(async (runId: string) => {
+    const normalizedRunId = runId.trim();
+    if (!normalizedRunId || loadingHistoryRunId) {
+      return;
+    }
+    setLoadingHistoryRunId(normalizedRunId);
+    setHistoryError('');
+    try {
+      if (typeof screeningApi.getRun !== 'function') {
+        throw new Error('选股历史接口不可用');
+      }
+      const detail = await screeningApi.getRun(normalizedRunId);
+      if (!mountedRef.current) {
+        return;
+      }
+      const storedResult = detail?.result && typeof detail.result === 'object' ? detail.result : null;
+      if (!storedResult) {
+        setHistoryError('该选股记录没有可恢复的候选结果。');
+        return;
+      }
+      const restoredCandidates = toScreenCandidates(storedResult.candidates);
+      const restoredResult: ScreeningScreenResponse = {
+        ...storedResult,
+        enabled: storedResult.enabled ?? true,
+        candidates: restoredCandidates,
+        candidateCount: restoredCandidates.length || detail.candidateCount || 0,
+        runId: storedResult.runId ?? detail.runId ?? normalizedRunId,
+        strategy: storedResult.strategy ?? detail.strategy,
+        market: storedResult.market ?? detail.market,
+      };
+      applyScreenResult(restoredResult);
+      if (detail.strategy && detail.strategy !== strategy) {
+        setStrategy(detail.strategy);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setHistoryError(toApiErrorMessage(err, '加载选股记录失败，请稍后重试。'));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLoadingHistoryRunId(null);
+      }
+    }
+  }, [applyScreenResult, loadingHistoryRunId, strategy]);
 
   const loadHotspotDetail = useCallback(async (
     topic: string,
@@ -1222,6 +1322,17 @@ const StockScreeningPage: React.FC = () => {
     };
   }, [loadHotspots, loadStrategies]);
 
+  // 选股历史保存在后端数据库；页面重开或清理本地缓存后仍可回看最近运行。
+  useEffect(() => {
+    if (!isScreeningEnabled) {
+      historyRequestIdRef.current += 1;
+      setHistoryRuns([]);
+      setHistoryLoading(false);
+      return;
+    }
+    void loadHistory();
+  }, [isScreeningEnabled, loadHistory]);
+
   // 恢复 sessionStorage 中的在途选股任务时，先发布到全局任务图标，避免首次轮询前图标为空。
   useEffect(() => {
     if (!restoredTask?.taskId) {
@@ -1262,6 +1373,7 @@ const StockScreeningPage: React.FC = () => {
       if (task.status === 'completed') {
         if (task.result) {
           applyScreenResult(task.result);
+          void loadHistory();
           setError('');
         } else {
           setError('选股任务已完成，但服务端未返回候选结果。');
@@ -1341,7 +1453,7 @@ const StockScreeningPage: React.FC = () => {
         window.clearTimeout(timer);
       }
     };
-  }, [activeTaskId, applyScreenResult, clearScreenTask, displayedStrategy, setScreenTask]);
+  }, [activeTaskId, applyScreenResult, clearScreenTask, displayedStrategy, loadHistory, setScreenTask]);
 
   const handleEnable = async () => {
     setEnabling(true);
@@ -1705,6 +1817,88 @@ const StockScreeningPage: React.FC = () => {
             : selectedStrategy?.description || '策略会先执行硬过滤和因子评分，再进行风险与组合约束。'}
         </div>
       </section>
+
+      {isScreeningEnabled ? (
+        <section className="glass-card !border-transparent p-4 md:p-5">
+          <DashboardPanelHeader
+            className="mb-4"
+            leading={<History className="h-4 w-4 text-cyan" />}
+            title="最近选股记录"
+            titleClassName="text-sm font-medium"
+            actions={(
+              <Button
+                size="sm"
+                variant="secondary"
+                isLoading={historyLoading}
+                loadingText="刷新中..."
+                disabled={historyLoading}
+                onClick={() => void loadHistory()}
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                刷新记录
+              </Button>
+            )}
+          />
+          {historyError ? (
+            <InlineAlert variant="warning" message={historyError} className="mb-3" />
+          ) : null}
+          {historyLoading && historyRuns.length === 0 ? (
+            <EmptyState
+              className="px-4 py-6"
+              icon={<Loader2 className="h-5 w-5 animate-spin" />}
+              title="正在加载选股记录"
+            />
+          ) : historyRuns.length === 0 ? (
+            <EmptyState
+              className="px-4 py-6"
+              title="暂无选股记录"
+              description="运行一次选股后，结果会保存在这里，方便随时回看。"
+            />
+          ) : (
+            <div className="space-y-2">
+              {historyRuns.map((run) => {
+                const runId = run.runId;
+                const matchedStrategy = strategies.find((item) => item.id === run.strategy);
+                const strategyLabel = matchedStrategy?.name || matchedStrategy?.title || run.strategy || '未知策略';
+                const isCurrent = Boolean(screenMeta?.runId && runId && screenMeta.runId === runId);
+                const isLoadingRun = loadingHistoryRunId === runId;
+                return (
+                  <button
+                    key={runId || `${run.strategy}-${run.createdAt || ''}`}
+                    type="button"
+                    onClick={() => void handleLoadHistoryRun(runId)}
+                    disabled={!runId || loadingHistoryRunId !== null}
+                    className={`flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-70 ${
+                      isCurrent
+                        ? 'border-primary/40 bg-primary/10'
+                        : 'border-border/70 bg-surface/50 hover:bg-hover'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="truncate text-sm font-medium text-foreground">{strategyLabel}</span>
+                        <Badge size="sm" variant={isCurrent ? 'info' : 'default'}>
+                          {run.candidateCount ?? 0} 条候选
+                        </Badge>
+                        {run.llmRanked === false ? (
+                          <Badge size="sm" variant="warning">因子排序</Badge>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-xs text-secondary-text">
+                        {formatScreeningHistoryTime(run.createdAt)} · {run.market || 'cn'}
+                        {run.snapshotCount != null ? ` · 快照 ${formatNumber(run.snapshotCount)}` : ''}
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-xs font-medium text-primary">
+                      {isLoadingRun ? '加载中...' : isCurrent ? '当前结果' : '查看结果'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {screenMeta && alertMessages.length > 0 ? (
         <InlineAlert

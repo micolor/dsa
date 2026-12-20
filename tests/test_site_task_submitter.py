@@ -426,3 +426,40 @@ def test_submit_fund_nav_backfill_has_no_cap(monkeypatch):
 
     assert backfill.call_args.kwargs["limit"] == 10_000
     assert backfill.call_args.kwargs["dry_run"] is False
+
+
+def test_submit_backtest_forwards_optional_window_and_date_filters(monkeypatch):
+    from datetime import date
+
+    queue = MagicMock()
+    queue.submit_background_task.return_value = FakeTask()
+    monkeypatch.setattr(submitter, "_queue", lambda: queue)
+
+    run_backtest = MagicMock(return_value={"total": 1})
+
+    class FakeBacktestService:
+        def run_backtest(self, **kwargs):
+            return run_backtest(**kwargs)
+
+    monkeypatch.setattr("src.services.backtest_service.BacktestService", FakeBacktestService)
+
+    submitter.submit_backtest(
+        "600519",
+        force=False,
+        limit=20,
+        eval_window_days=5,
+        min_age_days=3,
+        analysis_date_from=date(2026, 1, 1),
+        analysis_date_to=date(2026, 3, 1),
+    )
+    queue.submit_background_task.call_args.args[0]()
+
+    run_backtest.assert_called_once_with(
+        code="600519",
+        force=False,
+        limit=20,
+        eval_window_days=5,
+        min_age_days=3,
+        analysis_date_from=date(2026, 1, 1),
+        analysis_date_to=date(2026, 3, 1),
+    )

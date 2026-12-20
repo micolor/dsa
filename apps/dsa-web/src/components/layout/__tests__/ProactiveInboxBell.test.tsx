@@ -1,30 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { ProactiveInboxBell } from '../ProactiveInboxBell';
 
-const { listInbox, markRead, markAllRead, markUnread } = vi.hoisted(() => ({
+const { listInbox, markAllRead } = vi.hoisted(() => ({
   listInbox: vi.fn(),
-  markRead: vi.fn().mockResolvedValue(1),
   markAllRead: vi.fn().mockResolvedValue(1),
-  markUnread: vi.fn().mockResolvedValue(1),
 }));
 
 vi.mock('../../../api/inbox', () => ({
   INBOX_UPDATED_EVENT: 'dsa-inbox-updated',
-  INBOX_OPEN_ALL_EVENT: 'dsa-inbox-open-all',
   inboxApi: {
     list: listInbox,
     unreadCount: vi.fn().mockResolvedValue(1),
-    markRead,
+    markRead: vi.fn().mockResolvedValue(1),
     markAllRead,
-    markUnread,
+    markUnread: vi.fn().mockResolvedValue(1),
   },
 }));
 
-vi.mock('../../../api/systemConfig', () => ({
-  systemConfigApi: { addToWatchlist: vi.fn().mockResolvedValue([]) },
-}));
+function LocationProbe() {
+  const location = useLocation();
+  return <div data-testid="location">{`${location.pathname}${location.search}`}</div>;
+}
 
 function item(overrides: Record<string, unknown> = {}) {
   return {
@@ -46,106 +44,62 @@ function item(overrides: Record<string, unknown> = {}) {
 describe('ProactiveInboxBell', () => {
   beforeEach(() => {
     listInbox.mockReset();
-    markRead.mockReset().mockResolvedValue(1);
     markAllRead.mockReset().mockResolvedValue(1);
-    markUnread.mockReset().mockResolvedValue(1);
     listInbox.mockResolvedValue({
       items: [item()],
       unreadCount: 1,
       total: 1,
+      counts: {
+        total: 1,
+        unread: 1,
+        byType: { event: { total: 1, unread: 1 } },
+      },
       page: 1,
-      pageSize: 20,
+      pageSize: 8,
       hasMore: false,
     });
   });
 
-  it('shows the unread badge and opens the inbox panel', async () => {
+  it('shows the unread badge and opens the messages panel', async () => {
     render(
       <MemoryRouter>
         <ProactiveInboxBell />
+        <LocationProbe />
       </MemoryRouter>,
     );
 
     expect(await screen.findByTestId('inbox-unread-badge')).toHaveTextContent('1');
-    fireEvent.click(screen.getByRole('button', { name: '主动提醒' }));
+    fireEvent.click(screen.getByRole('button', { name: '站内消息' }));
     expect(await screen.findByText('长青科技（001324）跌破 MA20')).toBeInTheDocument();
     expect(listInbox).toHaveBeenCalledWith({ unreadOnly: true, pageSize: 8 });
   });
 
-  it('shows only unread messages in the dropdown and can open the full list', async () => {
-    listInbox.mockImplementation((query: { unreadOnly?: boolean; id?: number } = {}) => Promise.resolve({
-      items: query.unreadOnly === true ? [item()] : [item()],
-      unreadCount: 1,
-      total: 1,
-      page: 1,
-      pageSize: query.unreadOnly ? 8 : 20,
-      hasMore: false,
-    }));
-
+  it('navigates to the inbox page from view all and message rows instead of opening a modal', async () => {
     render(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/']}>
         <ProactiveInboxBell />
+        <LocationProbe />
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '主动提醒' }));
+    fireEvent.click(await screen.findByRole('button', { name: '站内消息' }));
     fireEvent.click(await screen.findByRole('button', { name: '查看全部消息' }));
+    expect(screen.getByTestId('location')).toHaveTextContent('/inbox');
 
-    expect(await screen.findByText('全部主动提醒')).toBeInTheDocument();
-    expect(listInbox).toHaveBeenCalledWith({ type: undefined, page: 1, pageSize: 20 });
-
-    // 全屏列表点击消息仍以半屏详情抽屉打开。
-    fireEvent.click(screen.getByText('长青科技（001324）跌破 MA20'));
-    expect(await screen.findByTestId('inbox-detail-markdown')).toHaveTextContent('MA20');
-  });
-
-  it('marks an item read when opened and renders the detail', async () => {
-    render(
-      <MemoryRouter>
-        <ProactiveInboxBell />
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(await screen.findByRole('button', { name: '主动提醒' }));
+    fireEvent.click(screen.getByRole('button', { name: '站内消息' }));
     fireEvent.click(await screen.findByText('长青科技（001324）跌破 MA20'));
-
-    await waitFor(() => expect(markRead).toHaveBeenCalledWith([1]));
-    expect(await screen.findByTestId('inbox-detail-markdown')).toHaveTextContent('MA20');
+    expect(screen.getByTestId('location')).toHaveTextContent('/inbox?message=1');
   });
 
-  it('opens the matching message from a notification deep link', async () => {
-    listInbox.mockImplementation((query: { id?: number } = {}) => Promise.resolve({
-      items: query.id === 1 ? [item()] : [item()],
-      unreadCount: 1,
-      total: 1,
-      page: 1,
-      pageSize: 20,
-      hasMore: false,
-    }));
-
+  it('routes notification deep links to the inbox page', async () => {
     render(
       <MemoryRouter initialEntries={['/?inbox=1']}>
         <ProactiveInboxBell />
+        <LocationProbe />
       </MemoryRouter>,
     );
 
-    expect(await screen.findByTestId('inbox-detail-markdown')).toHaveTextContent('MA20');
-    expect(listInbox).toHaveBeenCalledWith({ id: 1, pageSize: 1 });
-    await waitFor(() => expect(markRead).toHaveBeenCalledWith([1]));
-  });
-
-  it('opens the all-messages drawer from the sidebar nav event', async () => {
-    render(
-      <MemoryRouter>
-        <ProactiveInboxBell />
-      </MemoryRouter>,
-    );
-
-    await screen.findByTestId('inbox-unread-badge');
-    fireEvent(window, new Event('dsa-inbox-open-all'));
-
-    expect(await screen.findByText('长青科技（001324）跌破 MA20')).toBeInTheDocument();
-    expect(listInbox).toHaveBeenCalledWith({ type: undefined, page: 1, pageSize: 20 });
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/inbox?message=1'));
   });
 
   it('marks all items read from the panel header', async () => {
@@ -155,7 +109,7 @@ describe('ProactiveInboxBell', () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: '主动提醒' }));
+    fireEvent.click(await screen.findByRole('button', { name: '站内消息' }));
     fireEvent.click(await screen.findByRole('button', { name: '全部已读' }));
 
     await waitFor(() => expect(markAllRead).toHaveBeenCalledTimes(1));

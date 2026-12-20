@@ -23,6 +23,7 @@ const ChatPage = lazy(() => import('./pages/ChatPage'));
 const PortfolioPage = lazy(() => import('./pages/PortfolioPage'));
 const DecisionSignalsPage = lazy(() => import('./pages/DecisionSignalsPage'));
 const AlertsPage = lazy(() => import('./pages/AlertsPage'));
+const InboxPage = lazy(() => import('./pages/InboxPage'));
 const TokenUsagePage = lazy(() => import('./pages/TokenUsagePage'));
 const ResearchLayout = lazy(() => import('./components/layout/ResearchLayout'));
 const ScheduledTasksPage = lazy(() => import('./pages/ScheduledTasksPage'));
@@ -123,6 +124,7 @@ const AppContent: React.FC = () => {
           element={<LegacyResearchRedirect to="/research/backtest" />}
         />
         <Route path="/alerts" element={<AlertsPage />} />
+        <Route path="/inbox" element={<InboxPage />} />
         <Route path="/scheduled-tasks" element={<ScheduledTasksPage />} />
         <Route path="/paper" element={<PaperTradingPage />} />
         <Route path="/usage" element={<TokenUsagePage />} />

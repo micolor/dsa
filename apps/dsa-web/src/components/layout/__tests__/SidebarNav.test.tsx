@@ -23,7 +23,6 @@ vi.mock('../../../stores/agentChatStore', () => ({
 }));
 
 vi.mock('../../../api/inbox', () => ({
-  INBOX_OPEN_ALL_EVENT: 'dsa-inbox-open-all',
   INBOX_UPDATED_EVENT: 'dsa-inbox-updated',
   inboxApi: {
     list: vi.fn(),
@@ -64,10 +63,10 @@ describe('SidebarNav', () => {
     expect(screen.getByText('系统')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: '研究' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: '模拟盘' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '提醒' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '消息' })).toHaveAttribute('href', '/inbox');
   });
 
-  it('shows the unread count on the reminders entry', async () => {
+  it('shows the unread count on the messages entry', async () => {
     mockInboxUnreadCount.mockResolvedValueOnce(3);
 
     render(
@@ -76,8 +75,8 @@ describe('SidebarNav', () => {
       </MemoryRouter>,
     );
 
-    const reminders = screen.getByRole('button', { name: '提醒' });
-    expect(await within(reminders).findByText('3')).toBeInTheDocument();
+    const messages = screen.getByRole('link', { name: '消息' });
+    expect(await within(messages).findByText('3')).toBeInTheDocument();
   });
 
   it('shows the shared completion badge only when chat completion is pending', () => {

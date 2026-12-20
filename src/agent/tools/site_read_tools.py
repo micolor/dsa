@@ -8,14 +8,15 @@ never expose sensitive configuration values.
 
 ``get_signal_view`` with ``view="stats"`` returns aggregate outcome stats and
 supports only the ``status`` and ``horizon`` filters.  Combinations it cannot
-honour (``stock_code``, ``signal_id``, ``action``, ``outcome``, ``eval_status``)
-are rejected with an ``unsupported_filters_for_stats`` error rather than being
-silently ignored.
+honour (``stock_code``, ``signal_id``, ``action``, ``outcome``, ``eval_status``,
+and the other list/outcome filters) are rejected with an
+``unsupported_filters_for_stats`` error rather than being silently ignored.
 """
 
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Any, Optional
 
 from src.agent.tools.registry import ToolDefinition, ToolParameter, ToolPolicy
@@ -460,6 +461,15 @@ def _handle_get_config_view(
     )
 
 
+def _parse_optional_date_filter(value: Optional[str], field_name: str) -> Optional[date]:
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        return date.fromisoformat(str(value).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be YYYY-MM-DD") from exc
+
+
 def _handle_get_backtest_view(
     view: str = "summary",
     scope: str = "overall",
@@ -469,31 +479,127 @@ def _handle_get_backtest_view(
     eval_window_days: Optional[int] = None,
     limit: int = 20,
     analysis_phase: Optional[str] = None,
+    analysis_date_from: Optional[str] = None,
+    analysis_date_to: Optional[str] = None,
+    page: int = 1,
 ) -> str:
     service = _backtest_service_instance()
+    page = max(1, int(page or 1))
+    limit = max(1, min(int(limit), 100))
+    try:
+        date_from = _parse_optional_date_filter(analysis_date_from, "analysis_date_from")
+        date_to = _parse_optional_date_filter(analysis_date_to, "analysis_date_to")
+    except ValueError as exc:
+        return _error(str(exc))
+    if date_from and date_to and date_from > date_to:
+        return _error("analysis_date_from must be on or before analysis_date_to")
+
     if view == "recent":
-        return _dump(service.get_recent_evaluations(
-            code=stock_code,
-            eval_window_days=eval_window_days,
-            limit=max(1, min(int(limit), 100)),
-            analysis_phase=analysis_phase,
-        ))
+        recent_kwargs: dict = {
+            "code": stock_code,
+            "eval_window_days": eval_window_days,
+            "limit": limit,
+        }
+        if page > 1:
+            recent_kwargs["page"] = page
+        if analysis_phase:
+            recent_kwargs["analysis_phase"] = analysis_phase
+        if date_from:
+            recent_kwargs["analysis_date_from"] = date_from
+        if date_to:
+            recent_kwargs["analysis_date_to"] = date_to
+        try:
+            return _dump(service.get_recent_evaluations(**recent_kwargs))
+        except ValueError as exc:
+            return _error(str(exc))
     if view != "summary":
         return _error(f"unknown view: {view}; expected summary|recent")
+
+    has_window_filters = any(
+        value is not None for value in (date_from, date_to, analysis_phase)
+    )
+
+    def _summary_result_kwargs(code: Optional[str]) -> dict:
+        return {
+            "scope": scope,
+            "code": code,
+            "eval_window_days": eval_window_days,
+            "analysis_date_from": date_from,
+            "analysis_date_to": date_to,
+            "analysis_phase": analysis_phase,
+        }
+
     if scope == "stock":
         if not stock_code:
             return _error("stock_code is required for scope=stock")
-        return _dump(service.get_stock_summary(stock_code, eval_window_days=eval_window_days))
+        try:
+            if has_window_filters:
+                result = service.get_summary(**_summary_result_kwargs(stock_code))
+            else:
+                result = service.get_stock_summary(stock_code, eval_window_days=eval_window_days)
+        except ValueError as exc:
+            return _error(str(exc))
+        if result is None:
+            return _dump({
+                "scope": "stock",
+                "code": stock_code,
+                "summary": None,
+                "message": "暂无该股票的回测汇总；可先调用 run_backtest 生成结果。",
+            })
+        return _dump(result)
     if scope == "skill":
         if not skill_id:
             return _error("skill_id is required for scope=skill")
-        return _dump(service.get_skill_summary(skill_id, eval_window_days=eval_window_days))
+        try:
+            result = service.get_skill_summary(skill_id, eval_window_days=eval_window_days)
+        except ValueError as exc:
+            return _error(str(exc))
+        if result is None:
+            return _dump({
+                "scope": "skill",
+                "skill_id": skill_id,
+                "supported": False,
+                "summary": None,
+                "message": (
+                    "当前回测只持久化整体与单股汇总，没有 skill 维度回测摘要；"
+                    "技能意见的历史胜率请改用 get_signal_view(view='skill_stats')。"
+                ),
+            })
+        return _dump(result)
     if scope == "strategy":
         if not strategy_id:
             return _error("strategy_id is required for scope=strategy")
-        return _dump(service.get_strategy_summary(strategy_id, eval_window_days=eval_window_days))
+        try:
+            result = service.get_strategy_summary(strategy_id, eval_window_days=eval_window_days)
+        except ValueError as exc:
+            return _error(str(exc))
+        if result is None:
+            return _dump({
+                "scope": "strategy",
+                "strategy_id": strategy_id,
+                "supported": False,
+                "summary": None,
+                "message": (
+                    "当前回测只持久化整体与单股汇总，没有策略维度回测摘要；"
+                    "整体表现请用 scope=overall，技能意见胜率请用 get_signal_view(view='skill_stats')。"
+                ),
+            })
+        return _dump(result)
     if scope == "overall":
-        return _dump(service.get_global_summary(eval_window_days=eval_window_days))
+        try:
+            if has_window_filters:
+                result = service.get_summary(**_summary_result_kwargs(None))
+            else:
+                result = service.get_global_summary(eval_window_days=eval_window_days)
+        except ValueError as exc:
+            return _error(str(exc))
+        if result is None:
+            return _dump({
+                "scope": "overall",
+                "summary": None,
+                "message": "暂无回测汇总；可先调用 run_backtest 生成结果。",
+            })
+        return _dump(result)
     return _error(f"unknown scope: {scope}")
 
 
@@ -506,37 +612,37 @@ def _handle_get_screening_view(
     topic: Optional[str] = None,
     top: int = 12,
 ) -> str:
-    service = _screening_service_instance()
-    if view == "strategies":
-        return _dump(service.strategies())
-    if view == "status":
-        return _dump(service.status())
-    if view == "history":
-        if run_id:
-            from fastapi import HTTPException
+    from fastapi import HTTPException
 
-            try:
+    service = _screening_service_instance()
+    try:
+        if view == "strategies":
+            return _dump(service.strategies())
+        if view == "status":
+            return _dump(service.status())
+        if view == "history":
+            if run_id:
                 return _dump(service.history_detail(run_id))
-            except HTTPException as exc:
-                detail = exc.detail
-                if isinstance(detail, dict):
-                    return _dump({
-                        "error": detail.get("error") or "screening_history_error",
-                        "message": detail.get("message"),
-                        "status_code": exc.status_code,
-                    })
-                return _dump({
-                    "error": "screening_history_error",
-                    "message": str(detail),
-                    "status_code": exc.status_code,
-                })
-        return _dump(service.history(limit=max(1, min(int(limit), 100)), strategy=strategy, market=market))
-    if view == "hotspots":
-        if topic:
-            return _dump(service.hotspot_detail(topic=topic))
-        return _dump(service.hotspots(top=max(1, min(int(top), 50))))
-    if view == "source_history":
-        return _dump(service.source_history(limit=max(1, min(int(limit), 100))))
+            return _dump(service.history(limit=max(1, min(int(limit), 100)), strategy=strategy, market=market))
+        if view == "hotspots":
+            if topic:
+                return _dump(service.hotspot_detail(topic=topic))
+            return _dump(service.hotspots(top=max(1, min(int(top), 50))))
+        if view == "source_history":
+            return _dump(service.source_history(limit=max(1, min(int(limit), 100))))
+    except HTTPException as exc:
+        detail = exc.detail
+        if isinstance(detail, dict):
+            return _dump({
+                "error": detail.get("error") or "screening_error",
+                "message": detail.get("message"),
+                "status_code": exc.status_code,
+            })
+        return _dump({
+            "error": "screening_error",
+            "message": str(detail),
+            "status_code": exc.status_code,
+        })
     return _error(
         f"unknown view: {view}; expected strategies|status|history|hotspots|source_history"
     )
@@ -552,6 +658,19 @@ def _handle_get_signal_view(
     outcome: Optional[str] = None,
     eval_status: Optional[str] = None,
     skill_id: Optional[str] = None,
+    market: Optional[str] = None,
+    market_phase: Optional[str] = None,
+    decision_profile: Optional[str] = None,
+    source_type: Optional[str] = None,
+    source_report_id: Optional[int] = None,
+    trace_id: Optional[str] = None,
+    trigger_source: Optional[str] = None,
+    created_from: Optional[str] = None,
+    created_to: Optional[str] = None,
+    holding_only: bool = False,
+    account_id: Optional[int] = None,
+    anchor_from: Optional[str] = None,
+    anchor_to: Optional[str] = None,
     page: int = 1,
     page_size: int = 20,
 ) -> str:
@@ -566,28 +685,78 @@ def _handle_get_signal_view(
         except ValueError as exc:
             return _error(str(exc))
     if view == "signals":
+        service = _signal_service_instance()
         if signal_id is not None:
-            return _dump(_signal_service_instance().get_signal(int(signal_id)))
-        return _dump(_signal_service_instance().list_signals(
-            stock_code=stock_code,
-            status=status,
-            action=action,
-            page=page,
-            page_size=page_size,
-        ))
+            try:
+                return _dump(service.get_signal(int(signal_id)))
+            except ValueError as exc:
+                return _error(str(exc))
+        params = {
+            "stock_code": stock_code,
+            "status": status,
+            "action": action,
+            "page": page,
+            "page_size": page_size,
+        }
+        optional_filters = {
+            "market": market,
+            "market_phase": market_phase,
+            "decision_profile": decision_profile,
+            "source_type": source_type,
+            "source_report_id": source_report_id,
+            "trace_id": trace_id,
+            "trigger_source": trigger_source,
+            "created_from": created_from,
+            "created_to": created_to,
+            "account_id": account_id,
+        }
+        for key, value in optional_filters.items():
+            if value is not None and value != "":
+                params[key] = value
+        if holding_only:
+            params["holding_only"] = True
+        try:
+            return _dump(service.list_signals(**params))
+        except ValueError as exc:
+            return _error(str(exc))
     if view == "latest_active":
         if not stock_code:
             return _error("stock_code is required for view=latest_active")
-        return _dump(_signal_service_instance().get_latest_active(stock_code=stock_code))
+        latest_params = {"stock_code": stock_code}
+        if market not in (None, ""):
+            latest_params["market"] = market
+        try:
+            return _dump(_signal_service_instance().get_latest_active(**latest_params))
+        except ValueError as exc:
+            return _error(str(exc))
     if view == "outcomes":
-        return _dump(_outcome_service_instance().list_outcomes(
-            signal_id=signal_id,
-            horizon=horizon,
-            eval_status=eval_status,
-            outcome=outcome,
-            page=page,
-            page_size=page_size,
-        ))
+        params = {
+            "signal_id": signal_id,
+            "horizon": horizon,
+            "eval_status": eval_status,
+            "outcome": outcome,
+            "page": page,
+            "page_size": page_size,
+        }
+        for key, value in {
+            "market": market,
+            "action": action,
+            "anchor_from": anchor_from,
+            "anchor_to": anchor_to,
+        }.items():
+            if value is not None and value != "":
+                params[key] = value
+        try:
+            return _dump(_outcome_service_instance().list_outcomes(**params))
+        except ValueError as exc:
+            return _error(str(exc))
+    if view == "feedback":
+        if signal_id is None:
+            return _error("signal_id is required for view=feedback")
+        try:
+            return _dump(_outcome_service_instance().get_feedback(int(signal_id)))
+        except ValueError as exc:
+            return _error(str(exc))
     if view == "stats":
         unsupported = {
             "signal_id": signal_id,
@@ -598,6 +767,19 @@ def _handle_get_signal_view(
             # skill_id 只服务于 skill_stats；stats 分支若静默忽略它，模型会把
             # 全量统计当成单 skill 的结论汇报。
             "skill_id": skill_id,
+            "market": market,
+            "market_phase": market_phase,
+            "decision_profile": decision_profile,
+            "source_type": source_type,
+            "source_report_id": source_report_id,
+            "trace_id": trace_id,
+            "trigger_source": trigger_source,
+            "created_from": created_from,
+            "created_to": created_to,
+            "account_id": account_id,
+            "anchor_from": anchor_from,
+            "anchor_to": anchor_to,
+            "holding_only": True if holding_only else None,
         }
         provided = [name for name, value in unsupported.items() if value not in (None, "")]
         if provided:
@@ -611,7 +793,7 @@ def _handle_get_signal_view(
             statuses=[status] if status else None,
         ))
     return _error(
-        f"unknown view: {view}; expected signals|latest_active|outcomes|stats|skill_stats"
+        f"unknown view: {view}; expected signals|latest_active|outcomes|feedback|stats|skill_stats"
     )
 
 
@@ -860,18 +1042,22 @@ get_config_view = ToolDefinition(
 get_backtest_view = ToolDefinition(
     name="get_backtest_view",
     description=(
-        "读取回测/后验统计：整体、单股、skill 或策略摘要，或最近评估明细。"
-        "用于回答「最近判断准不准」「某只股票历史回测如何」。"
+        "读取回测统计（整体或单股摘要）与最近评估明细。回测评估的是历史个股分析报告"
+        "（方向准确率、止损止盈、模拟成交）；skill/strategy 维度当前没有持久化回测摘要，"
+        "技能意见历史胜率请用 get_signal_view(view='skill_stats')。"
     ),
     parameters=[
         ToolParameter(name="view", type="string", description="summary|recent", required=False),
-        ToolParameter(name="scope", type="string", description="overall|stock|skill|strategy", required=False),
+        ToolParameter(name="scope", type="string", description="overall|stock|skill|strategy（skill/strategy 当前仅返回不支持说明）", required=False),
         ToolParameter(name="stock_code", type="string", description="股票代码；scope=stock 时必填，recent 视图可按其筛选", required=False),
         ToolParameter(name="skill_id", type="string", description="scope=skill 时必填", required=False),
         ToolParameter(name="strategy_id", type="string", description="scope=strategy 时必填", required=False),
-        ToolParameter(name="eval_window_days", type="integer", description="评估窗口天数", required=False),
-        ToolParameter(name="analysis_phase", type="string", description="recent 视图的阶段筛选", required=False),
-        ToolParameter(name="limit", type="integer", description="recent 返回条数，最大 100", required=False),
+        ToolParameter(name="eval_window_days", type="integer", description="评估窗口天数（1-120）", required=False),
+        ToolParameter(name="analysis_phase", type="string", description="分析阶段筛选：premarket|intraday|postmarket|unknown", required=False),
+        ToolParameter(name="analysis_date_from", type="string", description="分析日期起始 YYYY-MM-DD（含）", required=False),
+        ToolParameter(name="analysis_date_to", type="string", description="分析日期结束 YYYY-MM-DD（含）", required=False),
+        ToolParameter(name="limit", type="integer", description="recent 每页条数，最大 100", required=False),
+        ToolParameter(name="page", type="integer", description="recent 页码，默认 1", required=False),
     ],
     handler=_handle_get_backtest_view,
     category="site_read",
@@ -880,7 +1066,11 @@ get_backtest_view = ToolDefinition(
 
 get_screening_view = ToolDefinition(
     name="get_screening_view",
-    description="读取选股策略列表、运行状态、历史结果、热点快照或数据源历史。",
+    description=(
+        "读取选股模块：strategies（策略列表，运行选股前先读取策略 ID）、status（开关与可用性）、"
+        "history（最近运行摘要；传 run_id 读取单次完整结果）、hotspots（热点题材/指定题材详情）、"
+        "source_history（数据源历史）。"
+    ),
     parameters=[
         ToolParameter(name="view", type="string", description="strategies|status|history|hotspots|source_history", required=False),
         ToolParameter(name="run_id", type="string", description="history 视图返回单次详情", required=False),
@@ -897,16 +1087,34 @@ get_screening_view = ToolDefinition(
 
 get_signal_view = ToolDefinition(
     name="get_signal_view",
-    description="读取决策信号、某标的当前有效信号、信号后验结果、统计或技能历史胜率。",
+    description=(
+        "读取 AI 建议 / 决策信号：signals（列表，支持市场、股票、动作、阶段、来源、"
+        "状态、profile、持仓过滤；status 省略为全部，查当前有效/待处理请传 status=active，"
+        "并关注 action 与 plan_quality 判断可执行性）、latest_active（某标的当前有效信号）、"
+        "outcomes（后验台账）、feedback（用户反馈）、stats（后验统计）、skill_stats（技能意见历史胜率）。"
+    ),
     parameters=[
-        ToolParameter(name="view", type="string", description="signals|latest_active|outcomes|stats|skill_stats", required=False),
-        ToolParameter(name="signal_id", type="integer", description="信号 ID", required=False),
+        ToolParameter(name="view", type="string", description="signals|latest_active|outcomes|feedback|stats|skill_stats", required=False),
+        ToolParameter(name="signal_id", type="integer", description="信号 ID；signals 详情或 feedback 视图必填", required=False),
         ToolParameter(name="stock_code", type="string", description="股票代码", required=False),
-        ToolParameter(name="status", type="string", description="信号状态筛选", required=False),
-        ToolParameter(name="action", type="string", description="信号动作筛选", required=False),
+        ToolParameter(name="status", type="string", description="信号状态：active|expired|invalidated|closed|archived；stats 视图按状态过滤", required=False),
+        ToolParameter(name="action", type="string", description="信号动作：buy|add|hold|reduce|sell|watch|avoid|alert；outcomes 视图按动作过滤", required=False),
+        ToolParameter(name="market", type="string", description="市场：cn|hk|us|jp|kr|tw", required=False),
+        ToolParameter(name="market_phase", type="string", description="信号阶段：premarket|intraday|lunch_break|closing_auction|postmarket|non_trading|unknown", required=False),
+        ToolParameter(name="decision_profile", type="string", description="决策风格：conservative|balanced|aggressive（unknown 表示 legacy 空值）", required=False),
+        ToolParameter(name="source_type", type="string", description="来源类型：analysis|agent|alert|market_review|manual", required=False),
+        ToolParameter(name="source_report_id", type="integer", description="来源分析报告 ID", required=False),
+        ToolParameter(name="trace_id", type="string", description="来源 trace ID", required=False),
+        ToolParameter(name="trigger_source", type="string", description="触发来源", required=False),
+        ToolParameter(name="created_from", type="string", description="创建时间下界 ISO 字符串", required=False),
+        ToolParameter(name="created_to", type="string", description="创建时间上界 ISO 字符串", required=False),
+        ToolParameter(name="holding_only", type="boolean", description="signals 视图只返回当前持仓标的（仅 active 账户缓存持仓）", required=False),
+        ToolParameter(name="account_id", type="integer", description="holding_only 时指定持仓账户 ID", required=False),
         ToolParameter(name="horizon", type="string", description="后验周期 1d/3d/5d/10d 等", required=False),
         ToolParameter(name="outcome", type="string", description="后验结果筛选", required=False),
         ToolParameter(name="eval_status", type="string", description="后验评估状态筛选", required=False),
+        ToolParameter(name="anchor_from", type="string", description="outcomes 视图锚点日期起始 YYYY-MM-DD", required=False),
+        ToolParameter(name="anchor_to", type="string", description="outcomes 视图锚点日期结束 YYYY-MM-DD", required=False),
         ToolParameter(name="skill_id", type="string", description="skill_stats 视图按技能筛选；省略为全部技能", required=False),
         ToolParameter(name="page", type="integer", description="页码，默认 1", required=False),
         ToolParameter(name="page_size", type="integer", description="每页条数，最大 100", required=False),

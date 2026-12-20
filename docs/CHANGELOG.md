@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] 问股识别“AI 建议”误判：`AI` 曾是美股 C3.ai 代码，导致研究页「AI 建议」Tab 的「问助手」预填内容被路由成 quote、带股票代码的“把 600519 的 AI 建议…”进入 compare/多股对比，“我的AI建议命中率”进入 full 多智能体流水线；现对紧跟建议/信号/选股/回测/研究等中文或英文功能词的 `AI` 不再当作代码，研究模块术语归入站点意图并暴露选股/信号/回测相关工具
+- [改进] 研究模块与问股兼容补齐：`get_signal_view` 支持 signals 的市场/阶段/来源/报告 ID/profile/持仓/时间等筛选项，outcomes 支持市场/动作/锚点日期过滤，新增 feedback 与 latest_active 市场过滤；`get_backtest_view` 支持日期/阶段/分页过滤并对未持久化的 skill/strategy 摘要返回明确不支持说明；`run_backtest` 支持评估窗口、最小天龄与日期范围；研究页「问助手」改为 SPA 跳转并按 Tab 预填对应读取指令
+- [改进] 研究模块体验收口：选股页新增「最近选股记录」，从后端读取最近运行并一键恢复历史候选；回测页用途说明明确与 AI 建议后验统计的边界；补充意图路由、站点工具与前端测试及文档
+- [改进] 站内消息模块统一与消息概览：侧栏「消息」与顶部铃铛统一进入独立 `/inbox` 页面，不再用全屏抽屉和详情弹窗；页首「消息概览」展示全部/未读与按类型（事件/机会/定时任务/周复盘/日报）统计并支持点击筛选，消息列表支持全部/只看未读、类型筛选、分页，点击消息在右侧详情侧边抽屉中查看完整 Markdown（抽屉不加模糊/压暗遮罩，左侧列表保持清晰可见），保留全部已读、标记未读与事件「加入自选」；`GET /api/v1/inbox/messages` 返回真实筛选总数 `total` 与 `counts`（总量/未读/各类型分布），推送深链 `?inbox=<id>` 跳转 `/inbox?message=<id>`；文案明确站内消息与规则告警的分工
 - [新功能] 问股回答依据面板：每轮回答从工具调用日志与流水线事件构建 `evidence`（工具名/中文展示名、脱敏参数预览、成功/失败/超时、耗时、缓存、时间戳、数据缺失提示），随助手消息元数据持久化并出现在流式 `done` 事件；Web 端提供可展开「回答依据」面板，旧消息无该字段时自动隐藏；参数中的敏感键（password/secret/token/api_key 等）脱敏
 - [新功能] 问股长期记忆：新增 `agent_user_memories` 表与 `GET/POST/PATCH/DELETE /api/v1/agent/memories` 接口（最多 50 条、每条 1–500 字符，支持 `preference`/`context` 分类、单条编辑删除与按分类清空）；输入区工具栏「记忆」弹窗可查看/编辑/清除；记忆自动注入 Agent 系统提示词并明确以当前指令与真实数据为准
 - [新功能] 问股回答反馈与失败归因：新增 `agent_message_feedback` 表与 `PUT/DELETE /api/v1/agent/messages/{message_id}/feedback`，支持赞/踩、8 类失败归因与补充说明；会话详情返回 `feedback` 并可在刷新后恢复；Web 回复下方提供反馈按钮与归因面板

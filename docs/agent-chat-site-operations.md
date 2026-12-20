@@ -37,14 +37,31 @@
 - `get_config_view`：非敏感配置项（`config`）、LLM 用量（`usage`，支持
   `period=today|month|all`）、数据质量差异（`data_quality`）、通知投递记录
   （`notifications`）。密钥、Token、密码类字段永远不会返回。
-- `get_screening_view`：策略、运行状态、历史、热点、数据源历史（`source_history`）。
-- `get_signal_view`：信号、当前有效信号、后验结果、统计，以及技能历史胜率
-  （`skill_stats`，可按 `skill_id`/`horizon` 过滤）。
+- `get_screening_view`：策略（`strategies`）、运行状态（`status`）、历史摘要
+  （`history`，传 `run_id` 返回单次完整结果）、热点（`hotspots`，可传 `topic`）与
+  数据源历史（`source_history`）。选股关闭或数据库不可用时返回结构化错误，不抛出异常。
+  运行选股前先读策略 ID 与状态；`start_screening` 只接受已存在的策略 ID。
+- `get_signal_view`：AI 建议 / 决策信号视图。`signals` 支持 `stock_code`、`status`、
+  `action`、`market`、`market_phase`、`source_type`、`source_report_id`、`trace_id`、
+  `trigger_source`、`decision_profile`、`created_from`、`created_to`、`holding_only`、
+  `account_id` 与分页；`status` 省略返回全部状态，查当前有效或待处理信号需传
+  `status=active`，并结合 `action` 与 `plan_quality` 判断可执行性。其余视图：
+  `latest_active`（可传 `market`）、`outcomes`（支持 `signal_id`、`horizon`、
+  `eval_status`、`outcome`、`market`、`action`、`anchor_from`、`anchor_to`）、
+  `feedback`（需 `signal_id`）、`stats`（仅支持 `status`/`horizon` 过滤，其他筛选
+  会返回 `unsupported_filters_for_stats`）、`skill_stats`（可按 `skill_id`/`horizon`
+  过滤，与回测汇总不是同一口径）。
 - `get_fund_review_view`：基金净值复盘台账、统计，以及净值区间序列
   （`nav_range`，需 `fund_code`、`start_date`、`end_date`）。
 - `get_inbox_view`：读取主动提醒收件箱（日报/事件/周复盘/机会扫描），返回未读数与
   消息列表；默认不返回完整正文，`include_content=true` 时截断到 4000 字符。
-- 其余：`get_analysis_task_view`、`get_backtest_view`、`get_paper_view`、
+- `get_backtest_view`：回测页评估的是历史个股分析报告（方向准确率、止盈止损、
+  模拟成交）。`summary` 支持 `overall`/`stock` 以及 `eval_window_days`、
+  `analysis_date_from`、`analysis_date_to`、`analysis_phase`；`recent` 支持股票、
+  窗口、日期、阶段、分页与条数（最大 100）。`skill`/`strategy` 维度当前没有持久化
+  回测摘要，会返回 `supported=false` 说明；技能意见历史胜率请用
+  `get_signal_view(view="skill_stats")`，不要从回测汇总推断。
+- 其余：`get_analysis_task_view`、`get_paper_view`、
   `get_portfolio_ledger_view`、`get_intelligence_view`、`get_scheduler_view`、
   `get_scheduled_tasks_view`、`get_usage_view`、`get_data_quality_view`、
   `get_notification_delivery_view`。
@@ -62,12 +79,28 @@
 
 ## 后台任务
 
-个股分析、大盘复盘、回测、选股、情报抓取、基金复盘补录/评估、信号后验、模拟盘回填、
+个股分析、大盘复盘、回测（`run_backtest` 支持 `code`、`force`、`limit`、
+`eval_window_days`、`min_age_days`、`analysis_date_from`、`analysis_date_to`，与 Web
+回测页参数对齐）、选股（`start_screening`）、情报抓取、基金复盘补录/评估、信号后验、模拟盘回填、
 模拟盘自动交易（`run_paper_auto_trade`）、主动助手手动触发（助手日报 / 事件提醒 /
 每周复盘 / 机会扫描 / 主动数据刷新，`run_proactive_*`）。主动类任务沿用现有通知配置，
 可能按配置推送。
 基金复盘评估与信号后验评估不设条数上限：任务按 400/500 条分批循环，直到没有可处理行。
 任务状态统一查询 `GET /api/v1/analysis/status/{task_id}`。
+
+## 研究页与问股口径
+
+- 研究模块三块职责不同：选股是策略从全市场筛选候选；AI 建议是结构化决策信号及其
+  待处理队列、后验与反馈；回测是历史个股分析报告的表现校验。问股回答研究页问题时
+  应分别调用 `get_screening_view`、`get_signal_view`、`get_backtest_view`，不要混用
+  统计口径。
+- “AI 建议 / AI 信号 / AI 选股 / AI 回测”等功能词不会再被当成美股代码 `AI`
+  （C3.ai）；包含这些词的消息会进入站点意图并暴露研究相关读取与提案工具。裸 `AI`
+  或“分析 AI”仍按美股代码处理。研究页“问助手”使用 SPA 跳转到 `/chat?prompt=...`，
+  预填内容指向当前 Tab 的读取工具（不自动发送）。
+- 历史报告来源信号仍通过 AI 建议列表的 `source_report_id` 精确查询；问股
+  `get_signal_view(view="signals", source_type="analysis", source_report_id=...)`
+  与 Web 页面保持同一后端精确查询语义。
 
 ## 提案（高风险）
 

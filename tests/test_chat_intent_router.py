@@ -32,6 +32,15 @@ from src.agent.chat_intent_router import (
         ("修改一下我的自选分组", None, "site"),
         ("新建一个持仓账户", None, "site"),
         ("帮我刷新汇率", {"stock_code": "600519", "stock_name": "贵州茅台"}, "site"),
+        # 研究模块术语：AI 建议 / 决策信号不能被拆成美股代码 AI 或走 multi 流水线
+        ("请基于当前「AI 建议」页面帮我做一次研究", None, "site"),
+        ("请基于当前「AI 信号」页面帮我做一次研究", None, "site"),
+        ("请基于当前「选股」页面帮我做一次研究", None, "site"),
+        ("请基于当前「回测」页面帮我做一次研究", None, "site"),
+        ("看看最近的AI建议", None, "site"),
+        ("我的AI建议命中率怎么样", None, "site"),
+        ("把 600519 的 AI 建议标记为已关闭", None, "site"),
+        ("Read the current AI signals data", None, "site"),
         # quote
         ("600519 现在多少钱", None, "quote"),
         ("600519 现在多少钱？", None, "quote"),
@@ -126,6 +135,33 @@ def test_site_tool_set_keeps_core_stock_reads_for_mixed_queries() -> None:
         "get_capital_flow",
     ):
         assert required in names
+
+
+def test_research_questions_expose_research_tools() -> None:
+    for message in (
+        "请基于当前「AI 建议」页面帮我做一次研究",
+        "看看最近的AI建议",
+        "我的AI建议命中率怎么样",
+        "把 600519 的 AI 建议标记为已关闭",
+        "请基于当前「选股」页面帮我做一次研究",
+        "请基于当前「回测」页面帮我做一次研究",
+    ):
+        names = allowed_tool_names_for_intent("site", message)
+        assert names is not None, message
+        for required in (
+            "get_signal_view",
+            "get_screening_view",
+            "get_backtest_view",
+            "propose_signal_change",
+            "run_backtest",
+            "start_screening",
+        ):
+            assert required in names, (message, required)
+
+    portfolio_names = allowed_tool_names_for_intent("site", "我的持仓里的AI建议")
+    assert portfolio_names is not None
+    assert "get_signal_view" in portfolio_names
+    assert "get_portfolio_snapshot" in portfolio_names
 
 
 def test_technical_prunes_news_and_compare_adds_news_backtest_without_site_tools() -> None:

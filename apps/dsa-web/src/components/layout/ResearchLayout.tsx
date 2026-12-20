@@ -1,6 +1,6 @@
 import type React from 'react';
 import { Suspense, useEffect } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '../common';
 import { PageLoadingFallback } from './RouteBoundary';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -11,12 +11,28 @@ type ResearchTab = {
   key: 'screening' | 'signals' | 'backtest';
   to: string;
   labelKey: UiTextKey;
+  assistantPromptKey: UiTextKey;
 };
 
 const RESEARCH_TABS: ResearchTab[] = [
-  { key: 'screening', to: '/research/screening', labelKey: 'research.tabs.screening' },
-  { key: 'signals', to: '/research/signals', labelKey: 'research.tabs.signals' },
-  { key: 'backtest', to: '/research/backtest', labelKey: 'research.tabs.backtest' },
+  {
+    key: 'screening',
+    to: '/research/screening',
+    labelKey: 'research.tabs.screening',
+    assistantPromptKey: 'research.askAssistantPrompt.screening',
+  },
+  {
+    key: 'signals',
+    to: '/research/signals',
+    labelKey: 'research.tabs.signals',
+    assistantPromptKey: 'research.askAssistantPrompt.signals',
+  },
+  {
+    key: 'backtest',
+    to: '/research/backtest',
+    labelKey: 'research.tabs.backtest',
+    assistantPromptKey: 'research.askAssistantPrompt.backtest',
+  },
 ];
 
 /**
@@ -27,6 +43,7 @@ const RESEARCH_TABS: ResearchTab[] = [
 export const ResearchLayout: React.FC = () => {
   const { t } = useUiLanguage();
   const location = useLocation();
+  const navigate = useNavigate();
   const activeTab = RESEARCH_TABS.find((tab) => location.pathname.startsWith(tab.to)) ?? RESEARCH_TABS[0];
 
   useEffect(() => {
@@ -34,8 +51,8 @@ export const ResearchLayout: React.FC = () => {
   }, [activeTab.labelKey, t]);
 
   const askAssistant = () => {
-    const prompt = t('research.askAssistantPrompt', { tab: t(activeTab.labelKey) });
-    window.location.assign(`/chat?prompt=${encodeURIComponent(prompt)}`);
+    const prompt = t(activeTab.assistantPromptKey);
+    navigate(`/chat?prompt=${encodeURIComponent(prompt)}`);
   };
 
   return (

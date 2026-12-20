@@ -4859,6 +4859,60 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             return int(session.execute(stmt).scalar() or 0)
 
+    def count_proactive_messages(
+        self,
+        message_types: List[str],
+        *,
+        message_id: Optional[int] = None,
+        unread_only: bool = False,
+    ) -> int:
+        """Count proactive messages matching the same filters as list_proactive_messages."""
+        if not message_types:
+            return 0
+        with self.session_scope() as session:
+            stmt = select(func.count(ProactiveMessage.id)).where(
+                ProactiveMessage.message_type.in_(message_types)
+            )
+            if message_id is not None:
+                stmt = stmt.where(ProactiveMessage.id == int(message_id))
+            if unread_only:
+                read_ids = select(ProactiveInboxRead.message_id)
+                stmt = stmt.where(~ProactiveMessage.id.in_(read_ids))
+            return int(session.execute(stmt).scalar() or 0)
+
+    def get_proactive_inbox_counts(self, message_types: List[str]) -> Dict[str, Any]:
+        """Return total/unread counts per inbox type for summaries and filters."""
+        by_type = {
+            str(message_type): {"total": 0, "unread": 0}
+            for message_type in message_types
+        }
+        if not message_types:
+            return {"total": 0, "unread": 0, "by_type": by_type}
+        with self.session_scope() as session:
+            stmt = (
+                select(
+                    ProactiveMessage.message_type,
+                    func.count(ProactiveMessage.id),
+                    func.count(ProactiveInboxRead.message_id),
+                )
+                .outerjoin(
+                    ProactiveInboxRead,
+                    ProactiveMessage.id == ProactiveInboxRead.message_id,
+                )
+                .where(ProactiveMessage.message_type.in_(message_types))
+                .group_by(ProactiveMessage.message_type)
+            )
+            total = 0
+            unread_total = 0
+            for message_type, total_count, read_count in session.execute(stmt).all():
+                total_i = int(total_count or 0)
+                read_i = int(read_count or 0)
+                unread_i = max(0, total_i - read_i)
+                by_type[str(message_type)] = {"total": total_i, "unread": unread_i}
+                total += total_i
+                unread_total += unread_i
+        return {"total": total, "unread": unread_total, "by_type": by_type}
+
     def mark_proactive_inbox_read(self, message_ids: List[int]) -> int:
         ids = [int(item) for item in message_ids if isinstance(item, int)]
         if not ids:

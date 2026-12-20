@@ -197,3 +197,39 @@ def test_run_paper_auto_trade_rejects_out_of_range_lookback(monkeypatch):
         "run_paper_auto_trade", **{"lookback_days": 999}
     ))
     assert "lookback_days" in payload["error"]
+
+
+def test_run_backtest_forwards_window_and_date_filters(monkeypatch):
+    calls = []
+
+    def fake_submit(code, **kwargs):
+        calls.append((code, kwargs))
+        return FakeTask()
+
+    monkeypatch.setattr("src.agent.tools.site_task_tools.submit_backtest", fake_submit)
+    payload = json.loads(_registry().execute("run_backtest", **{
+        "code": "600519",
+        "force": True,
+        "limit": 50,
+        "eval_window_days": 5,
+        "min_age_days": 3,
+        "analysis_date_from": "2026-01-01",
+        "analysis_date_to": "2026-03-01",
+    }))
+    assert payload["kind"] == "backtest_run"
+    assert calls[0][0] == "600519"
+    assert calls[0][1]["eval_window_days"] == 5
+    assert calls[0][1]["min_age_days"] == 3
+    assert calls[0][1]["analysis_date_from"].isoformat() == "2026-01-01"
+    assert calls[0][1]["analysis_date_to"].isoformat() == "2026-03-01"
+
+    payload = json.loads(_registry().execute("run_backtest", **{
+        "analysis_date_from": "not-a-date",
+    }))
+    assert payload["error"]
+    payload = json.loads(_registry().execute("run_backtest", **{
+        "analysis_date_from": "2026-03-02",
+        "analysis_date_to": "2026-03-01",
+    }))
+    assert payload["error"]
+    assert len(calls) == 1

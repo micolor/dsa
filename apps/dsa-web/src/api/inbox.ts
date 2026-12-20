@@ -17,10 +17,22 @@ export interface InboxItem {
   readAt: string | null;
 }
 
+export interface InboxTypeCount {
+  total: number;
+  unread: number;
+}
+
+export interface InboxCounts {
+  total: number;
+  unread: number;
+  byType: Partial<Record<InboxType, InboxTypeCount>>;
+}
+
 export interface InboxResult {
   items: InboxItem[];
   unreadCount: number;
   total: number;
+  counts: InboxCounts;
   page: number;
   pageSize: number;
   hasMore: boolean;
@@ -36,8 +48,6 @@ export interface InboxQuery {
 }
 
 export const INBOX_UPDATED_EVENT = 'dsa-inbox-updated';
-/** 由侧栏「提醒」入口触发，打开铃铛的「全部消息」抽屉。 */
-export const INBOX_OPEN_ALL_EVENT = 'dsa-inbox-open-all';
 
 function notifyInboxUpdated() {
   try {

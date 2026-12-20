@@ -194,7 +194,7 @@ Web 在统计区展开后新增“复盘台账”卡片：上半部分为月度�
 
 ## Web 展示
 
-Web 入口位于 `/decision-signals`：
+Web 入口位于「研究」工作台的 `/research/signals`（旧 `/decision-signals` 重定向）：
 
 - 默认查询 `status=active`。
 - 页面顶部提供页面级“当前股票”主路径，独立于高级列表筛选。用户提交主股票、选择自动补全候选或点击候选 chip 后，latest active 与时间线共用同一个已应用股票上下文；只修改输入草稿不会触发 latest 或时间线查询。
@@ -214,7 +214,7 @@ Web 入口位于 `/decision-signals`：
 - 保存时的 guardrail 调整 warning 会保留显示。如果 persist 重算被 guardrail 阻断，Web 会显示 `blocked_reason` 和结构化 warning，保留 preview 供用户理解，且不会把失败结果加入时间线。
 - 首页分析表单不提供 `decision_profile`；默认自动生成路径仍只使用 `balanced`。
 - Web 只能把信号标记为 `closed`、`invalidated` 或 `archived`，不提供 terminal 状态恢复为 active。
-- 历史报告详情不再内嵌展示报告绑定的 `source_type=analysis` 信号，也不会因打开报告详情触发 `source_report_id` 信号查询；需要查看报告来源信号时统一进入 `/decision-signals` 页面按来源报告 ID 精确筛选，或打开 `/decision-signals?sourceReportId=<recordId>` deep link。该筛选和 deep link 都会使用 `source_type=analysis + source_report_id` 的精确查询，以保留旧报告的 best-effort 懒回填入口。
+- 历史报告详情不再内嵌展示报告绑定的 `source_type=analysis` 信号，也不会因打开报告详情触发 `source_report_id` 信号查询；需要查看报告来源信号时统一进入 `/research/signals` 页面按来源报告 ID 精确筛选，或打开 `/research/signals?sourceReportId=<recordId>` deep link。该筛选和 deep link 都会使用 `source_type=analysis + source_report_id` 的精确查询，以保留旧报告的 best-effort 懒回填入口。
 - 持仓页异步查询每个唯一持仓的 latest active 信号，单只查询失败只显示降级提示，不阻断组合快照或其他持仓信号。
 - 「AI 建议」页首屏为「待处理」区，启用中的信号按「可以动手 / 需要确认 / 观察」三档分组。分档规则是两级短路判定（`apps/dsa-web/src/utils/decisionSignalQueue.ts` 的 `classifyDecisionSignalQueue`）：**先**看 `action` 是否属于会改仓位的集合 `{buy, add, reduce, sell}`，**再**看 `plan_quality` 是否恰好等于 `complete`。因此只有 `action ∈ {buy, add, reduce, sell}` 且 `plan_quality = complete` 进入「可以动手」；同一改仓位动作但 `plan_quality` 不是 `complete`（`partial`、`minimal`、`unknown`，以及后端不会下发的越界取值）一律进入「需要确认」；`action` 落在改仓位集合之外时（`hold`、`watch`、`avoid`、`alert`，以及未知或缺失取值）无论 `plan_quality` 为何都进入「观察」，且「观察」档默认收起。`plan_quality` 只对改仓位的动作起作用，三档覆盖全部输入，不存在兜底桶。
 - 分档只看 `action` 与 `plan_quality` 两个字段：`stop_loss` 不参与判定，因此 `plan_quality = complete` 并不保证信号带有止损位，「可以动手」档内完全可能出现没有止损的计划；`needs_review` 与 `watch` 都不是可执行档，未知取值落入哪一档都不会把「不该动手」误报成「可以动手」。

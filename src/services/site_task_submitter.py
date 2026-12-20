@@ -255,13 +255,29 @@ def submit_backtest(
     *,
     force: bool = False,
     limit: int = 200,
+    eval_window_days: Optional[int] = None,
+    min_age_days: Optional[int] = None,
+    analysis_date_from: Optional[date] = None,
+    analysis_date_to: Optional[date] = None,
 ):
     from src.services.backtest_service import BacktestService
 
+    run_kwargs: Dict[str, Any] = {
+        "code": code,
+        "force": bool(force),
+        "limit": int(limit),
+    }
+    if eval_window_days is not None:
+        run_kwargs["eval_window_days"] = int(eval_window_days)
+    if min_age_days is not None:
+        run_kwargs["min_age_days"] = int(min_age_days)
+    if analysis_date_from is not None:
+        run_kwargs["analysis_date_from"] = analysis_date_from
+    if analysis_date_to is not None:
+        run_kwargs["analysis_date_to"] = analysis_date_to
+
     return _queue().submit_background_task(
-        lambda: BacktestService().run_backtest(
-            code=code, force=bool(force), limit=int(limit)
-        ),
+        lambda: BacktestService().run_backtest(**run_kwargs),
         stock_code=code or "backtest",
         stock_name="回测" if not code else f"{code} 回测",
         report_type="backtest_run",

@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { Activity, BarChart3, Bell, BriefcaseBusiness, CalendarClock, Home, Inbox, LogOut, MessageSquareQuote, Settings2, TrendingUp } from 'lucide-react';
 import { NavLink } from 'react-router-dom';
-import { INBOX_OPEN_ALL_EVENT } from '../../api/inbox';
 import { useInboxUnreadCount } from '../../hooks/useInboxUnreadCount';
 import { useAuth } from '../../contexts/AuthContext';
 import { useAgentChatStore } from '../../stores/agentChatStore';
@@ -24,8 +23,6 @@ type NavItem = {
   icon: React.ComponentType<{ className?: string }>;
   exact?: boolean;
   badge?: 'completion' | 'unread';
-  /** Non-route entry: triggers an app-level action instead of navigation. */
-  action?: 'inbox';
 };
 
 type NavGroup = {
@@ -66,7 +63,7 @@ const NAV_GROUPS: NavGroup[] = [
     key: 'automation',
     labelKey: 'layout.navGroup.automation',
     items: [
-      { key: 'inbox', labelKey: 'layout.nav.inbox', to: '', icon: Inbox, action: 'inbox' },
+      { key: 'inbox', labelKey: 'layout.nav.inbox', to: '/inbox', icon: Inbox, badge: 'unread' },
       { key: 'alerts', labelKey: 'layout.nav.alerts', to: '/alerts', icon: Bell },
       { key: 'scheduled-tasks', labelKey: 'layout.nav.scheduledTasks', to: '/scheduled-tasks', icon: CalendarClock },
     ],
@@ -144,33 +141,8 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
                 {t(group.labelKey)}
               </p>
             ) : null}
-            {group.items.map(({ key, labelKey, to, icon: Icon, exact, badge, action }) => {
+            {group.items.map(({ key, labelKey, to, icon: Icon, exact, badge }) => {
               const label = t(labelKey);
-              if (action === 'inbox') {
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    aria-label={label}
-                    onClick={() => {
-                      window.dispatchEvent(new Event(INBOX_OPEN_ALL_EVENT));
-                      onNavigate?.();
-                    }}
-                    className={cn(itemInteractiveClass, 'bg-transparent text-left')}
-                  >
-                    <Icon className={itemIconClass} />
-                    {!collapsed ? <span className={itemLabelClass}>{label}</span> : null}
-                    {!collapsed && inboxUnread > 0 ? (
-                      <span
-                        aria-hidden="true"
-                        className="ml-auto rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-primary"
-                      >
-                        {inboxUnread > 99 ? '99+' : inboxUnread}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              }
               return (
                 <NavLink
                   key={key}
@@ -189,6 +161,17 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
                     <>
                       <Icon className={cn(itemIconClass, isActive ? 'text-[var(--nav-icon-active)]' : 'text-current')} />
                       {!collapsed ? <span className={itemLabelClass}>{label}</span> : null}
+                      {badge === 'unread' && inboxUnread > 0 ? (
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            'ml-auto rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-primary',
+                            collapsed ? 'absolute right-1.5 top-1.5 px-1' : '',
+                          )}
+                        >
+                          {inboxUnread > 99 ? '99+' : inboxUnread}
+                        </span>
+                      ) : null}
                       {badge === 'completion' && completionBadge ? (
                         <StatusDot
                           tone="info"

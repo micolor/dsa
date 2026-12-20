@@ -11,20 +11,32 @@ configured notification channels:
 | Weekly review | `weekly` | Every Friday 15:30 (configurable) | [risk-profile-and-weekly-review_EN.md](risk-profile-and-weekly-review_EN.md) |
 | Opportunity scan | `opportunity` | Default 08:45/15:45 | [opportunity-scan_EN.md](opportunity-scan_EN.md) |
 
-## Proactive inbox
+## Messages
 
-The bell in the top-right header aggregates all four proactive message types
-into a dropdown (no separate page, no chat session):
+Proactive alerts, periodic reviews, opportunity scans and scheduled task results
+are unified in the Messages module (sidebar "Messages" / top-right bell), without
+using chat sessions:
 
-- The dropdown shows only unread messages (up to 8); "View all messages" opens a full-screen list;
-- The full-screen inbox uses the full page width: each row shows type, title, a one-line summary and time, with type filters, load more, mark all read and mark unread; selecting a message still opens the half-width detail drawer and marks it read;
-- Opening an item shows the full Markdown, marks it read automatically and removes it from the new-message list;
-- Event messages can be added to the watchlist in one click;
-- Read state is stored server-side in the `proactive_inbox_reads` table, so it
-  is consistent across browsers and devices;
-- The bell badge refreshes every 60 seconds;
+- The bell dropdown shows only unread messages (up to 8); selecting a message or
+  "View all messages" navigates to the dedicated `/inbox` page instead of opening
+  a full-screen drawer or detail dialog;
+- `/inbox` starts with an overview showing total/unread counts and per-type
+  (events / opportunities / scheduled / weekly / daily brief) cards that act as
+  filters;
+- The list is ordered by time with type, title, preview, time and unread state,
+  with all/unread toggle, type filters and pagination;
+- The list uses the full page width; selecting a message opens a right-side
+  detail drawer with the full Markdown, marks it read automatically and allows
+  marking it unread; event messages with a stock code offer one-click "Add to
+  watchlist". The full list is no longer a full-screen modal; only the message
+  detail uses a side drawer;
+- Read state is stored server-side in `proactive_inbox_reads`; the bell and list
+  share one 60-second unread polling loop;
 - Notification deep links (`AGENT_PROACTIVE_NOTIFY_BASE_URL`) carry
-  `?inbox=<id>` and open the matching message automatically.
+  `?inbox=<id>`, which redirects to `/inbox?message=<id>` and opens the matching
+  message; `/inbox?message=<id>` is also supported directly;
+- Rule-based alert triggers remain on the Alerts page, while proactive reminders
+  and task results live in Messages.
 
 Proactive messages are no longer written into chat sessions; chat history only
 contains conversations between the user and the assistant.
@@ -32,7 +44,7 @@ contains conversations between the user and the assistant.
 API:
 
 ```text
-GET  /api/v1/inbox/messages?type=&unread_only=&page=&page_size=&id=
+GET  /api/v1/inbox/messages?type=&unread_only=&page=&page_size=&id=  # returns items / total / unread_count / counts (total, unread, per-type)
 GET  /api/v1/inbox/unread-count
 POST /api/v1/inbox/read
 POST /api/v1/inbox/unread
