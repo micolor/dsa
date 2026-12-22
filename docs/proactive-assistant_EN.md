@@ -28,8 +28,10 @@ using chat sessions:
 - The list uses the full page width; selecting a message opens a right-side
   detail drawer with the full Markdown, marks it read automatically and allows
   marking it unread; event messages with a stock code offer one-click "Add to
-  watchlist". The full list is no longer a full-screen modal; only the message
-  detail uses a side drawer;
+  watchlist"; OTC fund messages are recognized as `fund:<6-digit code>` and
+  added to the watchlist under that marker, while unrelated parenthetical terms
+  in the body are not mistaken for symbols. The full list is no longer a
+  full-screen modal; only the message detail uses a side drawer;
 - Read state is stored server-side in `proactive_inbox_reads`; the bell and list
   share one 60-second unread polling loop;
 - Notification deep links (`AGENT_PROACTIVE_NOTIFY_BASE_URL`) carry
@@ -82,7 +84,7 @@ POST /api/v1/inbox/read-all
   threads read quotes and daily bars for the brief/event scans;
 - **Event news**: with `AGENT_EVENT_ANALYSIS_NEWS_ENABLED=true`, event analysis
   includes up to 3 real news items;
-- **Inbox actions**: event details can add the stock to the watchlist;
+- **Inbox actions**: event details can add the stock to the watchlist; OTC funds are added as `fund:<6-digit code>`, and failures surface an error while keeping the action retryable;
 - **Dedup**: daily brief and opportunity scan use date + time slot; weekly
   review uses ISO week; events use the event key;
 - **Audit**: daily brief and opportunity scan runs are recorded in

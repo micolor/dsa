@@ -11,6 +11,10 @@ class _FakeDb:
         self.rows = list(rows)
         self.read_ids = set()
         self.all_read = 0
+        self.known_fund_codes = set()
+
+    def get_known_fund_codes(self):
+        return set(self.known_fund_codes)
 
     def list_proactive_messages(
         self,
@@ -222,3 +226,103 @@ def test_list_returns_summary_counts_and_filtered_total():
     assert result["counts"]["by_type"]["event"] == {"total": 1, "unread": 1}
     assert result["counts"]["by_type"]["opportunity"] == {"total": 1, "unread": 1}
     assert result["counts"]["by_type"]["weekly"] == {"total": 0, "unread": 0}
+
+
+def _row(message_id, message_type, title, content):
+    return {
+        "id": message_id,
+        "message_type": message_type,
+        "title": title,
+        "content": content,
+        "created_at": "2026-12-21T15:30:00+08:00",
+        "read_at": None,
+    }
+
+
+def test_serialize_maps_explicit_fund_message_to_fund_code():
+    rows = [
+        _row(
+            1,
+            "event",
+            "FUND:003096（FUND:003096）浮亏 -21.39%",
+            "## FUND:003096（FUND:003096）浮亏 -21.39%",
+        ),
+    ]
+    service = ProactiveInboxService(db=_FakeDb(rows))
+
+    item = service.list()["items"][0]
+
+    assert item["stock_code"] == "fund:003096"
+
+
+def test_serialize_prefers_fund_in_content_over_industry_parens():
+    rows = [
+        _row(
+            1,
+            "scheduled",
+            "每日持仓复盘与建议",
+            "持仓中欧医疗健康混合C（FUND:003096）；同日昭衍新药（CXO）出现买入信号。",
+        ),
+    ]
+    service = ProactiveInboxService(db=_FakeDb(rows))
+
+    item = service.list()["items"][0]
+
+    assert item["stock_code"] == "fund:003096"
+
+
+def test_serialize_ignores_unrelated_paren_codes_in_generic_content():
+    rows = [
+        _row(
+            1,
+            "scheduled",
+            "每日持仓复盘与建议",
+            "同日昭衍新药（CXO）出现买入信号。",
+        ),
+    ]
+    service = ProactiveInboxService(db=_FakeDb(rows))
+
+    item = service.list()["items"][0]
+
+    assert item["stock_code"] is None
+
+
+def test_serialize_normalizes_exchange_prefixed_stock_title():
+    rows = [
+        _row(1, "event", "兴业银行（SH601166）跌破 MA20", "现价低于 MA20。"),
+    ]
+    service = ProactiveInboxService(db=_FakeDb(rows))
+
+    item = service.list()["items"][0]
+
+    assert item["stock_code"] == "601166"
+
+
+def test_serialize_resolves_legacy_duplicate_code_fund_only_when_known():
+    rows = [
+        _row(1, "event", "003096（003096）浮亏 -21.56%", "持仓浮亏 -21.56%。"),
+        _row(2, "event", "123456（123456）浮亏 -10.00%", "持仓浮亏 -10.00%。"),
+    ]
+    db = _FakeDb(rows)
+    db.known_fund_codes = {"003096"}
+    service = ProactiveInboxService(db=db)
+
+    items = service.list()["items"]
+
+    assert [item["stock_code"] for item in items] == ["fund:003096", None]
+
+
+def test_serialize_still_extracts_first_candidate_from_opportunity_content():
+    rows = [
+        _row(
+            1,
+            "opportunity",
+            "机会扫描 · 2026-12-21",
+            "### 1. 美利云（000815） · 评分 70.4\n### 2. 拓邦股份（002139）",
+        ),
+    ]
+    service = ProactiveInboxService(db=_FakeDb(rows))
+
+    item = service.list()["items"][0]
+
+    assert item["stock_code"] == "000815"

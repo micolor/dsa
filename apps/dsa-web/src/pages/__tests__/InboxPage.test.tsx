@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { Toast } from '../../components/common';
 import InboxPage from '../InboxPage';
 
 const { listInbox, markRead, markUnread, markAllRead, addToWatchlist } = vi.hoisted(() => ({
@@ -154,6 +155,51 @@ describe('InboxPage', () => {
 
     await waitFor(() => expect(addToWatchlist).toHaveBeenCalledWith('001324'));
     expect(await screen.findByRole('button', { name: '已加入自选' })).toBeDisabled();
+  });
+
+  it('adds a fund message using the fund marker', async () => {
+    listInbox.mockResolvedValue(inboxResult([
+      item({
+        id: 3,
+        title: 'FUND:003096（FUND:003096）浮亏 -21.39%',
+        content: '## FUND:003096（FUND:003096）浮亏 -21.39%',
+        stockCode: 'fund:003096',
+      }),
+    ]));
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId('inbox-item-3'));
+    fireEvent.click(await screen.findByRole('button', { name: '加入自选' }));
+
+    await waitFor(() => expect(addToWatchlist).toHaveBeenCalledWith('fund:003096'));
+    expect(await screen.findByRole('button', { name: '已加入自选' })).toBeDisabled();
+  });
+
+  it('shows an error toast and keeps the button retryable when adding fails', async () => {
+    addToWatchlist.mockRejectedValueOnce(new Error('invalid stock code'));
+    const toastSpy = vi.spyOn(Toast, 'error').mockImplementation(() => 'toast-id');
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByTestId('inbox-item-1'));
+    const addButton = await screen.findByRole('button', { name: '加入自选' });
+    fireEvent.click(addButton);
+
+    await waitFor(() => expect(toastSpy).toHaveBeenCalledTimes(1));
+    expect(toastSpy.mock.calls[0][0]).toMatchObject({
+      error: { title: '加入自选失败' },
+    });
+    expect(screen.getByRole('button', { name: '加入自选' })).not.toBeDisabled();
+    toastSpy.mockRestore();
   });
 
   it('filters by unread status and marks all messages read', async () => {

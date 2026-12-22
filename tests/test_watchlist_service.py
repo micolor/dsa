@@ -113,6 +113,13 @@ def test_validate_and_normalize_stock_code_accepts_supported_formats():
     assert validate_and_normalize_stock_code("hk00700").upper() == "HK00700"
 
 
+def test_validate_and_normalize_stock_code_accepts_explicit_fund():
+    assert validate_and_normalize_stock_code("fund:003096") == "fund:003096"
+    assert validate_and_normalize_stock_code(" FUND:003096 ") == "fund:003096"
+    with pytest.raises(ValueError, match="不是合法的股票代码格式"):
+        validate_and_normalize_stock_code("fund:12345")
+
+
 def test_validate_and_normalize_stock_code_raises_on_empty():
     with pytest.raises(ValueError, match="不能为空"):
         validate_and_normalize_stock_code("   ")

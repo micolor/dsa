@@ -4786,6 +4786,31 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             ).on_conflict_do_nothing(index_elements=['event_key'])
             session.execute(stmt)
 
+    def get_known_fund_codes(self) -> set[str]:
+        """Return known 6-digit OTC fund codes from positions and NAV reviews."""
+        codes: set[str] = set()
+        with self.session_scope() as session:
+            position_symbols = session.execute(
+                select(PortfolioPosition.symbol).where(PortfolioPosition.quantity > 0)
+            ).scalars().all()
+            review_codes = session.execute(
+                select(FundNavReviewRecord.fund_code).distinct()
+            ).scalars().all()
+        for symbol in position_symbols:
+            raw = str(symbol or "").strip()
+            if not raw.lower().startswith("fund:"):
+                continue
+            digits = raw.split(":", 1)[1].strip()
+            if len(digits) == 6 and digits.isdigit():
+                codes.add(digits)
+        for code in review_codes:
+            raw = str(code or "").strip()
+            if raw.lower().startswith("fund:"):
+                raw = raw.split(":", 1)[1].strip()
+            if len(raw) == 6 and raw.isdigit():
+                codes.add(raw)
+        return codes
+
     def save_proactive_message(self, message_type: str, title: str, content: str) -> int:
         with self.session_scope() as session:
             message = ProactiveMessage(

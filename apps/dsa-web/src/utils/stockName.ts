@@ -63,5 +63,10 @@ export function isStockCodeRedundantWithName(
   const trimmedName = (name ?? '').trim();
   const trimmedCode = (code ?? '').trim();
   if (!trimmedName || !trimmedCode) return false;
-  return stockCodeKey(trimmedName) === stockCodeKey(trimmedCode);
+  if (stockCodeKey(trimmedName) === stockCodeKey(trimmedCode)) {
+    return true;
+  }
+  // 场外基金名称可能只回裸 6 位数字，而代码带规范 `fund:` 前缀。
+  const fundMatch = /^fund:(\d{6})$/i.exec(trimmedCode);
+  return Boolean(fundMatch && /^\d{6}$/.test(trimmedName) && fundMatch[1] === trimmedName);
 }

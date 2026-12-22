@@ -141,7 +141,8 @@ def _handle_manage_watchlist(
 
     if norm_action == "add":
         if target_key not in keys:
-            codes.append(str(symbol).strip())
+            stored = norm_code if norm_code.lower().startswith("fund:") else str(symbol).strip()
+            codes.append(stored)
             changed = True
     else:
         if target_key in keys:

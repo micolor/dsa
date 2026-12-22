@@ -12,6 +12,7 @@
  *   hk1810      → HK01810    1810.HK     → HK01810
  *   7203.T      → 7203.T     005930.KS   → 005930.KS
  *   AAPL        → AAPL       TSLA        → TSLA
+ *   fund:003096 → fund:003096（场外基金标识保持原样）
  */
 export function normalizeStockCode(stockCode: string): string {
   const code = stockCode.trim();
@@ -104,6 +105,35 @@ export function normalizeStockCode(stockCode: string): string {
 export function stockCodeKey(stockCode?: string | null): string {
   const trimmed = (stockCode ?? '').trim();
   return trimmed ? normalizeStockCode(trimmed).toUpperCase() : '';
+}
+
+/**
+ * 是否为场外基金规范标识（`fund:` + 6 位数字，大小写不敏感）。
+ */
+export function isFundStockCode(stockCode?: string | null): boolean {
+  return /^fund:\d{6}$/i.test((stockCode ?? '').trim());
+}
+
+/**
+ * 按报告类型归一用于展示/自选/历史查询的标的代码。
+ *
+ * 场外基金历史记录的 `stock_code` 可能是裸 6 位数字，但自选、分析任务和
+ * 基金相关接口都要求 `fund:` 前缀；统一在这里补齐，避免各处重复判断。
+ */
+export function normalizeReportStockCode(
+  stockCode?: string | null,
+  reportType?: string | null,
+): string {
+  const trimmed = (stockCode ?? '').trim();
+  if (!trimmed) return '';
+  const fundMatch = /^fund:(\d{6})$/i.exec(trimmed);
+  if (fundMatch) {
+    return `fund:${fundMatch[1]}`;
+  }
+  if (reportType === 'fund' && /^\d{6}$/.test(trimmed)) {
+    return `fund:${trimmed}`;
+  }
+  return trimmed;
 }
 
 export function areStockCodesEquivalent(left: string, right: string): boolean {

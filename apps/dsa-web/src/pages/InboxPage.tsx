@@ -15,7 +15,7 @@ import {
 import { getParsedApiError, type ParsedApiError } from '../api/error';
 import { inboxApi, type InboxCounts, type InboxItem, type InboxType } from '../api/inbox';
 import { systemConfigApi } from '../api/systemConfig';
-import { ApiErrorAlert, AppPage, Button, Drawer, EmptyState, Loading, Pagination } from '../components/common';
+import { ApiErrorAlert, AppPage, Button, Drawer, EmptyState, Loading, Pagination, Toast } from '../components/common';
 import {
   INBOX_TYPE_ACCENT,
   INBOX_TYPE_ORDER,
@@ -257,12 +257,15 @@ const InboxPage: React.FC = () => {
     try {
       await systemConfigApi.addToWatchlist(selected.stockCode);
       setAdded(true);
-    } catch {
-      // leave the button available for retry
+    } catch (addError) {
+      const parsed = getParsedApiError(addError);
+      Toast.error({
+        error: { ...parsed, title: t('inbox.addFailed') },
+      });
     } finally {
       setAdding(false);
     }
-  }, [added, selected]);
+  }, [added, selected, t]);
 
   const typeOptions = useMemo(() => (
     INBOX_TYPE_ORDER.map((type) => ({

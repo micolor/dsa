@@ -377,7 +377,8 @@ def add_to_watchlist(
         codes = _read_watchlist_codes(service, request.list_name)
         existing_keys = [_watchlist_match_key(c) for c in codes]
         if _watchlist_match_key(validated) not in existing_keys:
-            codes.append(request.stock_code.strip())
+            stored = validated if validated.lower().startswith("fund:") else request.stock_code.strip()
+            codes.append(stored)
             _write_watchlist_codes(service, codes, request.list_name)
         return WatchlistResponse(
             stock_codes=codes,

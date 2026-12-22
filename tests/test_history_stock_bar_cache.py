@@ -26,12 +26,12 @@ class _FakeDb:
         return {}
 
 
-def _record(record_id: int = 1, code: str = "600519", name: str = "贵州茅台"):
+def _record(record_id: int = 1, code: str = "600519", name: str = "贵州茅台", report_type: str = "detailed"):
     return SimpleNamespace(
         id=record_id,
         code=code,
         name=name,
-        report_type="detailed",
+        report_type=report_type,
         raw_result=json.dumps({"model_used": "deepseek-chat", "operation_advice": "buy"}),
         context_snapshot=None,
         sentiment_score=60,
@@ -74,3 +74,19 @@ def test_stock_bar_reuses_cached_response_until_history_version_changes() -> Non
     )
     assert db.distinct_calls == 2
     assert third.total == 2
+
+
+def test_stock_bar_excludes_fund_records() -> None:
+    db = _FakeDb([
+        _record(1, code="600519", name="贵州茅台"),
+        _record(2, code="003096", name="中欧医疗健康混合C", report_type="fund"),
+    ])
+
+    response = history_endpoints.get_stock_bar(
+        start_date=None,
+        end_date=None,
+        limit=200,
+        db_manager=db,
+    )
+
+    assert [item.stock_code for item in response.items] == ["600519"]

@@ -1351,4 +1351,34 @@ describe('stockPoolStore', () => {
     expect(finalState.stockBarItems).toEqual(latestItems);
     expect(finalState.stockBarRefreshFailed).toBe(false);
   });
+  it('normalizes fund report codes and queries fund history with reportType', async () => {
+    vi.mocked(historyApi.getDetail).mockResolvedValue({
+      ...historyReport,
+      meta: {
+        ...historyReport.meta,
+        id: 240,
+        queryId: 'q-fund',
+        stockCode: '003096',
+        stockName: '中欧医疗健康混合C',
+        reportType: 'fund',
+      },
+    });
+    vi.mocked(historyApi.getList).mockResolvedValue({
+      total: 0,
+      page: 1,
+      limit: 20,
+      items: [],
+    });
+
+    await useStockPoolStore.getState().selectHistoryItem(240);
+    expect(useStockPoolStore.getState().selectedReport?.meta.stockCode).toBe('fund:003096');
+
+    await useStockPoolStore.getState().openHistoryTrend();
+    expect(historyApi.getList).toHaveBeenCalledWith({
+      stockCode: 'fund:003096',
+      reportType: 'fund',
+      page: 1,
+      limit: 20,
+    });
+  });
 });

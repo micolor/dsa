@@ -148,6 +148,57 @@ class AnalysisHistoryTestCase(unittest.TestCase):
         DatabaseManager.reset_instance()
         self.db = DatabaseManager.get_instance()
 
+    def test_history_list_matches_fund_prefixed_query(self) -> None:
+        """场外基金按 fund:<6位> 查询时，应能匹配历史表中裸 6 位基金记录且不混入同码股票记录。"""
+        fund_result = AnalysisResult(
+            code="003096",
+            name="中欧医疗健康混合C",
+            sentiment_score=66,
+            trend_prediction="震荡",
+            operation_advice="持有",
+            analysis_summary="基金净值体检",
+        )
+        stock_result = AnalysisResult(
+            code="003096",
+            name="同码股票",
+            sentiment_score=50,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            analysis_summary="股票分析",
+        )
+        self.assertGreater(
+            self.db.save_analysis_history(
+                result=fund_result,
+                query_id="query_fund_003096",
+                report_type="fund",
+                news_content=None,
+                context_snapshot=None,
+                save_snapshot=False,
+            ),
+            0,
+        )
+        self.assertGreater(
+            self.db.save_analysis_history(
+                result=stock_result,
+                query_id="query_stock_003096",
+                report_type="detailed",
+                news_content=None,
+                context_snapshot=None,
+                save_snapshot=False,
+            ),
+            0,
+        )
+
+        candidates = HistoryService._history_code_filter_candidates("fund:003096")
+        self.assertIn("FUND:003096", candidates)
+        self.assertIn("003096", candidates)
+
+        service = HistoryService(self.db)
+        payload = service.get_history_list(stock_code="fund:003096", page=1, limit=10)
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["stock_code"], "003096")
+        self.assertEqual(payload["items"][0]["report_type"], "fund")
+
     def tearDown(self) -> None:
         """清理资源"""
         Config._instance = None

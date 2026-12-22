@@ -93,6 +93,13 @@ def _record(navs):
     return FundNavReviewService().record_anchor(_profile(navs))
 
 
+def test_known_fund_codes_include_recorded_review_codes(isolated_db):
+    navs = _navs()
+    _record(navs)
+
+    assert "003095" in isolated_db.get_known_fund_codes()
+
+
 def test_evaluates_all_horizons_at_exact_record_offsets(isolated_db):
     navs = _navs()
     _record(navs)

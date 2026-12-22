@@ -39,6 +39,10 @@ STOCK_CODE_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
+# OTC fund code marker, aligned with frontend `FUND_CODE_PATTERN` and
+# `data_provider.fund_fetcher.is_fund_code`: only explicit `fund:<6 digits>`
+# is treated as a fund; bare 6-digit codes stay A-share stocks.
+FUND_CODE_RE = re.compile(r"^fund:(\d{6})$", re.IGNORECASE)
 
 
 def resolve_watchlist_key(list_name: Optional[str]) -> str:
@@ -105,13 +109,18 @@ def list_named_watchlists(service: "SystemConfigService") -> List[Dict[str, Any]
 
 
 def validate_and_normalize_stock_code(code: str) -> str:
-    """Validate stock code format and return canonical form.
+    """Validate stock/fund code format and return canonical form.
 
-    Raises ``ValueError`` if the code does not match supported formats.
+    OTC funds keep the explicit ``fund:<6 digits>`` marker (normalized to
+    lowercase, matching the analysis routing contract). Raises ``ValueError``
+    if the code does not match supported formats.
     """
     stripped = code.strip()
     if not stripped:
         raise ValueError("股票代码不能为空")
+    fund_match = FUND_CODE_RE.match(stripped)
+    if fund_match:
+        return f"fund:{fund_match.group(1)}"
     if not STOCK_CODE_RE.match(stripped):
         raise ValueError(f"'{stripped}' 不是合法的股票代码格式")
     return normalize_stock_code(stripped)

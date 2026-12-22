@@ -27,7 +27,28 @@ INBOX_TYPE_ALIASES = {
 _MARKDOWN_PREFIX_RE = re.compile(r"^[#>*\-\s]+")
 _MARKDOWN_NOISE_RE = re.compile(r"[*_`>|#]+")
 _WHITESPACE_RE = re.compile(r"\s+")
-_STOCK_CODE_RE = re.compile(r"[（(]([0-9]{5,6}|[A-Z]{2,5}(?:\.[A-Z]{1,2})?)[）)]")
+_FUND_CODE_RE = re.compile(r"(?<![A-Za-z])fund:\s*(\d{6})(?!\d)", re.IGNORECASE)
+_STOCK_CODE_RE = re.compile(
+    r"[（(]\s*("
+    r"(?:SH|SZ|BJ)\d{6}"
+    r"|\d{6}\.(?:SH|SZ|SS|BJ)"
+    r"|HK\d{1,5}"
+    r"|\d{1,5}\.HK"
+    r"|\d{6}"
+    r"|[A-Z]{1,5}(?:\.[A-Z]{1,3})?"
+    r")\s*[）)]",
+    re.IGNORECASE,
+)
+_DUPLICATE_NUMERIC_CODE_RE = re.compile(r"^\s*(\d{6})\s*[（(]\s*\1\s*[）)]")
+
+
+def _normalize_extracted_stock_code(raw: str) -> Optional[str]:
+    from src.services.watchlist_service import validate_and_normalize_stock_code
+
+    try:
+        return validate_and_normalize_stock_code(raw)
+    except ValueError:
+        return None
 
 
 def _clean_text(value: str) -> str:
@@ -46,6 +67,7 @@ def _first_line(content: str) -> str:
 class ProactiveInboxService:
     def __init__(self, db: Optional[DatabaseManager] = None) -> None:
         self.db = db or DatabaseManager.get_instance()
+        self._known_fund_codes_cache: Optional[set[str]] = None
 
     def list(
         self,
@@ -154,8 +176,48 @@ class ProactiveInboxService:
             return None
         return INBOX_TYPE_ALIASES.get(str(value).strip().lower())
 
-    @staticmethod
-    def _serialize(row: Dict[str, Any]) -> Dict[str, Any]:
+    def _known_fund_codes(self) -> set[str]:
+        if self._known_fund_codes_cache is not None:
+            return self._known_fund_codes_cache
+        getter = getattr(self.db, "get_known_fund_codes", None)
+        if not callable(getter):
+            self._known_fund_codes_cache = set()
+            return self._known_fund_codes_cache
+        try:
+            raw_codes = getter() or []
+            self._known_fund_codes_cache = {
+                str(code).strip()
+                for code in raw_codes
+                if str(code).strip().isdigit()
+            }
+        except Exception:
+            self._known_fund_codes_cache = set()
+        return self._known_fund_codes_cache
+
+    def _extract_symbol(self, row: Dict[str, Any], title: str, content: str) -> Optional[str]:
+        fund_match = _FUND_CODE_RE.search(title)
+        if fund_match:
+            return f"fund:{fund_match.group(1)}"
+        duplicate_match = _DUPLICATE_NUMERIC_CODE_RE.match(title)
+        if duplicate_match:
+            # Legacy fund event titles lacked the FUND: prefix and used the
+            # code as the display name; only resolve them when the code is a
+            # known fund, otherwise leave the action out instead of guessing.
+            digits = duplicate_match.group(1)
+            return f"fund:{digits}" if digits in self._known_fund_codes() else None
+        stock_match = _STOCK_CODE_RE.search(title)
+        if stock_match:
+            return _normalize_extracted_stock_code(stock_match.group(1))
+        fund_match = _FUND_CODE_RE.search(content)
+        if fund_match:
+            return f"fund:{fund_match.group(1)}"
+        if str(row.get("message_type") or "") == "opportunity":
+            stock_match = _STOCK_CODE_RE.search(content)
+            if stock_match:
+                return _normalize_extracted_stock_code(stock_match.group(1))
+        return None
+
+    def _serialize(self, row: Dict[str, Any]) -> Dict[str, Any]:
         message_type = str(row.get("message_type") or "unknown")
         label = INBOX_MESSAGE_TYPES.get(message_type, "提醒")
         content = str(row.get("content") or "")
@@ -163,7 +225,6 @@ class ProactiveInboxService:
         preview = _clean_text(content)
         if len(preview) > 140:
             preview = f"{preview[:137]}..."
-        code_match = _STOCK_CODE_RE.search(title) or _STOCK_CODE_RE.search(content)
         return {
             "id": int(row.get("id") or 0),
             "session_id": "",
@@ -172,7 +233,7 @@ class ProactiveInboxService:
             "title": title[:120],
             "preview": preview,
             "content": content,
-            "stock_code": code_match.group(1) if code_match else None,
+            "stock_code": self._extract_symbol(row, title, content),
             "created_at": row.get("created_at"),
             "read": bool(row.get("read_at")),
             "read_at": row.get("read_at"),

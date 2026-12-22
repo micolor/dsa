@@ -9,6 +9,7 @@ import { formatDateTime } from '../../utils/format';
 import { getMarketPhaseSummaryLabel, getPartialBarLabel } from '../../utils/marketPhase';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 import { isStockCodeRedundantWithName } from '../../utils/stockName';
+import { normalizeReportStockCode } from '../../utils/stockCode';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { ShareImageButton } from './ShareImageButton';
 
@@ -218,13 +219,15 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
   const { t } = useUiLanguage();
   const reportLanguage = normalizeReportLanguage(meta.reportLanguage);
   const text = getReportText(reportLanguage);
+  // 场外基金历史记录的 stock_code 可能是裸 6 位；自选/展示都使用规范 fund: 标识。
+  const displayStockCode = normalizeReportStockCode(meta.stockCode, meta.reportType);
   const marketPhaseLabel = getMarketPhaseSummaryLabel(meta.marketPhaseSummary, reportLanguage);
   const partialBarLabel = meta.marketPhaseSummary?.isPartialBar === true
     ? getPartialBarLabel(reportLanguage)
     : null;
   // 名称与代码指向同一标的时（场外基金只回代码做名称、大盘复盘为 MARKET），
   // 标题下方再挂一枚同名 chip、分享标题里再拼一次代码都是纯重复。
-  const hasDistinctName = !isStockCodeRedundantWithName(meta.stockName, meta.stockCode);
+  const hasDistinctName = !isStockCodeRedundantWithName(meta.stockName, displayStockCode);
   const relatedBoards = (Array.isArray(details?.belongBoards) ? details.belongBoards : [])
     .filter((board) => normalizeBoardName(board?.name).length > 0);
   const boardSignals = buildBoardSignalMaps(details);
@@ -305,7 +308,7 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-3">
                   <h2 className="text-[28px] font-bold leading-tight text-foreground">
-                    {meta.stockName || meta.stockCode}
+                    {meta.stockName || displayStockCode}
                   </h2>
                   {/* 价格和涨跌幅 */}
                   {meta.currentPrice != null && (
@@ -322,7 +325,7 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
                 <div className="flex flex-wrap items-center gap-2 mt-1.5">
                   {hasDistinctName ? (
                     <span className="home-accent-chip px-2 py-0.5 font-mono text-xs">
-                      {meta.stockCode}
+                      {displayStockCode}
                     </span>
                   ) : null}
                   {marketPhaseLabel ? (
@@ -346,8 +349,8 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
               <ShareImageButton
                 recordId={meta.id}
                 reportTitle={hasDistinctName
-                  ? `${meta.stockName || meta.stockCode}-${meta.stockCode}`
-                  : meta.stockCode}
+                  ? `${meta.stockName || displayStockCode}-${displayStockCode}`
+                  : displayStockCode}
                 reportLanguage={reportLanguage}
                 size="sm"
                 iconOnly
@@ -439,15 +442,15 @@ export const ReportOverview: React.FC<ReportOverviewProps> = ({
             <Card variant="bordered" padding="sm" className="home-panel-card">
               <div className="text-center space-y-3">
                 <span className="label-uppercase">{t('report.watchlist')}</span>
-                <div className="text-xs text-muted-text font-mono">{meta.stockCode}</div>
+                <div className="text-xs text-muted-text font-mono">{displayStockCode}</div>
                 <Button
-                  variant={watchlist.isInWatchlist(meta.stockCode) ? 'danger-subtle' : 'secondary'}
+                  variant={watchlist.isInWatchlist(displayStockCode) ? 'danger-subtle' : 'secondary'}
                   size="sm"
                   isLoading={watchlist.isActioning}
-                  onClick={() => watchlist.onToggle(meta.stockCode)}
+                  onClick={() => watchlist.onToggle(displayStockCode)}
                   className="w-full text-xs"
                 >
-                  {watchlist.isInWatchlist(meta.stockCode) ? t('report.removeFromWatchlist') : t('report.addToWatchlist')}
+                  {watchlist.isInWatchlist(displayStockCode) ? t('report.removeFromWatchlist') : t('report.addToWatchlist')}
                 </Button>
                 {watchlist.actionMessage && (
                   <p className="text-[11px] text-secondary-text animate-in fade-in">{watchlist.actionMessage}</p>

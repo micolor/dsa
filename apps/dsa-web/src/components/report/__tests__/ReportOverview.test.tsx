@@ -1,5 +1,5 @@
-import { render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import { ReportOverview } from '../ReportOverview';
 
 const baseMeta = {
@@ -357,5 +357,33 @@ describe('ReportOverview', () => {
     expect(screen.getByText('继续观察买点')).toBeInTheDocument();
     expect(screen.getByText('短线震荡，先观望')).toBeInTheDocument();
     expect(screen.queryByText(/现价/)).not.toBeInTheDocument();
+  });
+
+  it('uses normalized fund: code for report watchlist toggle', () => {
+    const onToggle = vi.fn();
+    const isInWatchlist = vi.fn(() => false);
+
+    render(
+      <ReportOverview
+        meta={{
+          ...baseMeta,
+          stockCode: '003096',
+          stockName: '中欧医疗健康混合C',
+          reportType: 'fund',
+        }}
+        summary={baseSummary}
+        watchlist={{
+          isInWatchlist,
+          onToggle,
+          isActioning: false,
+          actionMessage: null,
+        }}
+      />,
+    );
+
+    expect(screen.getAllByText('fund:003096').length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: '加入自选' }));
+    expect(onToggle).toHaveBeenCalledWith('fund:003096');
+    expect(isInWatchlist).toHaveBeenCalledWith('fund:003096');
   });
 });

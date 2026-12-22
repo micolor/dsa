@@ -1049,6 +1049,50 @@ describe('HomePage', () => {
     );
   });
 
+  it('supplements fund watchlist items from fund history outside the stock-bar batch', async () => {
+    const todayInShanghai = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
+    vi.mocked(systemConfigApi.getWatchlist).mockResolvedValue(['fund:003096']);
+    vi.mocked(historyApi.getStockBarList).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getLatestPerStock).mockResolvedValue({ total: 0, items: [] });
+    vi.mocked(historyApi.getDetail).mockResolvedValue(historyReport);
+    vi.mocked(historyApi.getList).mockImplementation((params: { stockCode?: string; reportType?: string; startDate?: string } = {}) => {
+      if (params.stockCode === 'fund:003096' && params.reportType === 'fund') {
+        return Promise.resolve({
+          total: 1,
+          page: 1,
+          limit: 1,
+          items: [{
+            id: 240,
+            queryId: 'q-fund',
+            stockCode: '003096',
+            stockName: '中欧医疗健康混合C',
+            reportType: 'fund' as const,
+            sentimentScore: 66,
+            operationAdvice: '持有',
+            createdAt: `${todayInShanghai}T09:30:00`,
+          }],
+        });
+      }
+
+      return Promise.resolve({ total: 0, page: 1, limit: 20, items: [] });
+    });
+
+    render(
+      <MemoryRouter>
+        <HomePage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '自选' }));
+
+    expect(await screen.findByRole('button', { name: '打开 fund:003096 最新分析详情' })).toBeInTheDocument();
+    expect(screen.getByText('中欧医疗健康混合C')).toBeInTheDocument();
+    expect(historyApi.getList).toHaveBeenCalledWith(
+      { stockCode: 'fund:003096', reportType: 'fund', limit: 1 },
+      expect.anything(),
+    );
+  });
+
   it('limits concurrent fallback history lookups for large watchlists', async () => {    const codes = Array.from({ length: 10 }, (_, index) => `T${String(index + 1).padStart(3, '0')}`);
     type HistoryListResponse = Awaited<ReturnType<typeof historyApi.getList>>;
     const pending = new Map<string, (response: HistoryListResponse) => void>();

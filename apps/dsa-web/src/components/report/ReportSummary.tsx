@@ -11,6 +11,7 @@ import { StockPriceChart } from './StockPriceChart';
 import { FundMetricsCard } from './FundMetricsCard';
 import { FundNavReviewSummary } from './FundNavReviewSummary';
 import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
+import { normalizeReportStockCode } from '../../utils/stockCode';
 
 interface ReportSummaryProps {
   data: AnalysisResult | AnalysisReport;
@@ -63,8 +64,7 @@ export const ReportSummary: React.FC<ReportSummaryProps> = ({
   // 场外基金净值体检：无 K 线与买卖点，用净值指标卡替代 StockPriceChart + ReportStrategy。
   if (meta.reportType === 'fund') {
     // 基金报告历史记录的 stock_code 可能已去掉 `fund:` 前缀；复盘接口要求带前缀。
-    const rawCode = (meta.stockCode || '').trim();
-    const fundReviewCode = /^\d{6}$/.test(rawCode) ? `fund:${rawCode}` : rawCode;
+    const fundReviewCode = normalizeReportStockCode(meta.stockCode, 'fund');
     return (
       <div className="space-y-5 pb-8 animate-fade-in">
         {/* 概览区（首屏） */}

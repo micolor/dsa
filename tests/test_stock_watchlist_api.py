@@ -185,6 +185,28 @@ def test_get_watchlist_lists_endpoint_returns_summary() -> None:
     assert response.lists[0].key == "WATCHLIST_SHORT"
 
 
+def test_watchlist_add_and_remove_support_fund_codes() -> None:
+    service = FakeSystemConfigService("600519")
+
+    add_response = add_to_watchlist(
+        WatchlistRequest(stock_code="FUND:003096"),
+        service=service,
+    )
+    dedupe_response = add_to_watchlist(
+        WatchlistRequest(stock_code="fund:003096"),
+        service=service,
+    )
+    remove_response = remove_from_watchlist(
+        WatchlistRequest(stock_code="fund:003096"),
+        service=service,
+    )
+
+    assert add_response.stock_codes == ["600519", "fund:003096"]
+    assert dedupe_response.stock_codes == ["600519", "fund:003096"]
+    assert remove_response.stock_codes == ["600519"]
+    assert service.update_calls == ["600519,fund:003096", "600519"]
+
+
 def test_validate_and_normalize_stock_code_maps_empty_to_400() -> None:
     with pytest.raises(HTTPException) as excinfo:
         _validate_and_normalize_stock_code("   ")

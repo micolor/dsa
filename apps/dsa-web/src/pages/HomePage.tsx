@@ -40,7 +40,7 @@ import type {
   TaskInfo,
 } from '../types/analysis';
 import type { RunFlowSnapshotSource } from '../types/runFlow';
-import { stockCodeKey } from '../utils/stockCode';
+import { isFundStockCode, normalizeReportStockCode, stockCodeKey } from '../utils/stockCode';
 import { isMarketReviewTask } from '../utils/taskKind';
 import { isStockCodeRedundantWithName } from '../utils/stockName';
 
@@ -92,14 +92,22 @@ type WatchlistHistoryLookupResult = {
  * 逐只查询 `/history?stockCode=` 时，50 只自选就是 50 个请求；这里先试一次批量，
  * 失败再由调用方退回逐只，保证单个接口异常不会把整列状态打没。
  */
+type WatchlistLatestLookupResult = {
+  items: Map<string, StockBarItem>;
+  failedKeys: Set<string>;
+};
+
 async function lookupLatestWatchlistItems(
   codes: string[],
   isCanceled: () => boolean,
-): Promise<Map<string, StockBarItem>> {
+  signal: AbortSignal,
+): Promise<WatchlistLatestLookupResult> {
   const response = await historyApi.getLatestPerStock(500);
   const latestByKey = new Map<string, StockBarItem>();
+  const result = new Map<string, StockBarItem>();
+  const failedKeys = new Set<string>();
   if (isCanceled()) {
-    return latestByKey;
+    return { items: result, failedKeys };
   }
   for (const item of response.items) {
     if (item.stockCode === 'MARKET') continue;
@@ -108,15 +116,34 @@ async function lookupLatestWatchlistItems(
       latestByKey.set(key, item);
     }
   }
-  const result = new Map<string, StockBarItem>();
+  const unresolvedFundCodes: string[] = [];
   for (const code of codes) {
     const key = stockCodeKey(code);
     const item = key ? latestByKey.get(key) : undefined;
     if (key && item) {
       result.set(key, item);
+    } else if (isFundStockCode(code)) {
+      unresolvedFundCodes.push(code);
     }
   }
-  return result;
+  if (unresolvedFundCodes.length > 0 && !isCanceled()) {
+    // 场外基金净值体检报告不进个股栏批量接口，按基金代码逐只补查最近一条。
+    const fundResults = await lookupWatchlistHistory(unresolvedFundCodes, isCanceled, signal);
+    for (const entry of fundResults) {
+      const key = stockCodeKey(entry.code);
+      if (!key) {
+        continue;
+      }
+      if (entry.failed) {
+        failedKeys.add(key);
+        continue;
+      }
+      if (entry.item) {
+        result.set(key, toStockBarItemFromHistoryItem(entry.item));
+      }
+    }
+  }
+  return { items: result, failedKeys };
 }
 
 async function lookupWatchlistHistory(
@@ -137,7 +164,9 @@ async function lookupWatchlistHistory(
       const code = codes[index];
       try {
         const response = await historyApi.getList(
-          { stockCode: code, limit: 1 },
+          isFundStockCode(code)
+            ? { stockCode: code, reportType: 'fund', limit: 1 }
+            : { stockCode: code, limit: 1 },
           { signal },
         );
         results[index] = { code, item: response.items[0] ?? null, failed: false };
@@ -204,7 +233,7 @@ function countBatchAccepted(result: AnalyzeAsyncResponse): { accepted: number; d
 function toStockBarItemFromHistoryItem(item: HistoryItem): StockBarItem {
   return {
     id: item.id,
-    stockCode: item.stockCode,
+    stockCode: normalizeReportStockCode(item.stockCode, item.reportType),
     stockName: item.stockName,
     reportType: item.reportType,
     sentimentScore: item.sentimentScore,
@@ -814,8 +843,16 @@ const HomePage: React.FC = () => {
         const failedKeys = new Set<string>();
         let next: Map<string, StockBarItem> | null = null;
         try {
-          // 先试一次批量：N 只自选从 N 个请求降到 1 个。
-          next = await lookupLatestWatchlistItems(missingCodes, () => isCanceled);
+          // 先试一次批量：N 只自选从 N 个请求降到 1 个（场外基金另行补查）。
+          const latest = await lookupLatestWatchlistItems(
+            missingCodes,
+            () => isCanceled,
+            abortController.signal,
+          );
+          next = latest.items;
+          for (const key of latest.failedKeys) {
+            failedKeys.add(key);
+          }
         } catch {
           next = null;
         }
@@ -1008,7 +1045,7 @@ const HomePage: React.FC = () => {
       return;
     }
 
-    const code = selectedReport.meta.stockCode;
+    const code = normalizeReportStockCode(selectedReport.meta.stockCode, selectedReport.meta.reportType);
     const name = selectedReport.meta.stockName;
     const rid = selectedReport.meta.id;
     navigate(`/chat?stock=${encodeURIComponent(code)}&name=${encodeURIComponent(name)}&recordId=${rid}`);
@@ -1019,10 +1056,11 @@ const HomePage: React.FC = () => {
       return;
     }
 
+    const stockCode = normalizeReportStockCode(selectedReport.meta.stockCode, selectedReport.meta.reportType);
     void submitAnalysis({
-      stockCode: selectedReport.meta.stockCode,
+      stockCode,
       stockName: selectedReport.meta.stockName,
-      originalQuery: selectedReport.meta.stockCode,
+      originalQuery: stockCode,
       selectionSource: 'manual',
       forceRefresh: true,
       skills: selectedAnalysisSkills,

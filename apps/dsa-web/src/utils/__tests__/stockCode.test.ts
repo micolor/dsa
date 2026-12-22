@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { areStockCodesEquivalent, findMatchingStockCode, includesStockCode, normalizeStockCode } from '../stockCode';
+import {
+  areStockCodesEquivalent,
+  findMatchingStockCode,
+  includesStockCode,
+  isFundStockCode,
+  normalizeReportStockCode,
+  normalizeStockCode,
+} from '../stockCode';
 
 describe('normalizeStockCode', () => {
   it('keeps clean A-share codes as-is', () => {
@@ -108,5 +115,15 @@ describe('normalizeStockCode', () => {
     expect(includesStockCode(codes, 'HK01810')).toBe(false);
     expect(findMatchingStockCode(codes, 'HK00700')).toBe('00700');
     expect(findMatchingStockCode(codes, 'AAPL')).toBe('aapl');
+  });
+
+  it('normalizes fund report codes with explicit prefix', () => {
+    expect(isFundStockCode('fund:003096')).toBe(true);
+    expect(isFundStockCode('FUND:003096')).toBe(true);
+    expect(isFundStockCode('003096')).toBe(false);
+    expect(normalizeReportStockCode('003096', 'fund')).toBe('fund:003096');
+    expect(normalizeReportStockCode('FUND:003096', 'fund')).toBe('fund:003096');
+    expect(normalizeReportStockCode('600519', 'detailed')).toBe('600519');
+    expect(normalizeReportStockCode('', 'fund')).toBe('');
   });
 });

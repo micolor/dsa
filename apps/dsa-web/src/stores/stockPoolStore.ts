@@ -5,7 +5,7 @@ import { getParsedApiError } from '../api/error';
 import { historyApi } from '../api/history';
 import type { AnalysisReport, HistoryItem, HistoryListResponse, ReportLanguage, StockBarItem, StockHistoryFilters, StockHistoryRange, TaskInfo } from '../types/analysis';
 import { getRecentStartDate, getTodayInShanghai } from '../utils/format';
-import { stockCodeKey } from '../utils/stockCode';
+import { isFundStockCode, normalizeReportStockCode, stockCodeKey } from '../utils/stockCode';
 import { isMarketReviewTask } from '../utils/taskKind';
 import { isObviouslyInvalidStockQuery, looksLikeStockCode, validateStockCode } from '../utils/validation';
 
@@ -205,7 +205,7 @@ function buildMarketReviewHistoryParams(page: number) {
 function buildStockHistoryParams(stockCode: string, page: number, filters: StockHistoryFilters) {
   const params: {
     stockCode: string;
-    reportType?: 'market_review';
+    reportType?: 'market_review' | 'fund';
     startDate?: string;
     endDate?: string;
     page: number;
@@ -218,6 +218,8 @@ function buildStockHistoryParams(stockCode: string, page: number, filters: Stock
 
   if (stockCode === MARKET_REVIEW_HISTORY_CODE) {
     params.reportType = 'market_review';
+  } else if (isFundStockCode(stockCode)) {
+    params.reportType = 'fund';
   }
 
   if (filters.range === '30d') {
@@ -256,16 +258,30 @@ function reportToHistoryItem(report: AnalysisReport): HistoryItem | null {
 }
 
 function normalizeSelectedReport(report: AnalysisReport): AnalysisReport {
-  if (report.meta.reportType !== 'market_review' || report.meta.stockCode) {
-    return report;
+  if (report.meta.reportType === 'market_review' && !report.meta.stockCode) {
+    return {
+      ...report,
+      meta: {
+        ...report.meta,
+        stockCode: MARKET_REVIEW_HISTORY_CODE,
+      },
+    };
   }
-  return {
-    ...report,
-    meta: {
-      ...report.meta,
-      stockCode: MARKET_REVIEW_HISTORY_CODE,
-    },
-  };
+  if (report.meta.reportType === 'fund') {
+    // 场外基金历史记录可能只存裸 6 位基金码；详情页的自选/重新分析/历史趋势
+    // 都要求规范 `fund:` 前缀。
+    const stockCode = normalizeReportStockCode(report.meta.stockCode, 'fund');
+    if (stockCode !== report.meta.stockCode) {
+      return {
+        ...report,
+        meta: {
+          ...report.meta,
+          stockCode,
+        },
+      };
+    }
+  }
+  return report;
 }
 
 function queueCompletedTaskSelection(
@@ -296,7 +312,9 @@ function consumeCompletedTaskSelection(items: HistoryItem[], selectedReport: Ana
   }
 
   if (selectedReport) {
-    const selectedStockCode = stockCodeKey(selectedReport.meta.stockCode);
+    const selectedStockCode = stockCodeKey(
+      normalizeReportStockCode(selectedReport.meta.stockCode, selectedReport.meta.reportType),
+    );
     const pendingSelectionIntent = selectedStockCode
       ? pendingCompletedTaskSelectionKeys.get(selectedStockCode)
       : undefined;
@@ -322,7 +340,7 @@ function consumeCompletedTaskSelection(items: HistoryItem[], selectedReport: Ana
     const latestItem = items.find(
       (item) =>
         item.reportType !== 'market_review' &&
-        stockCodeKey(item.stockCode) === selectedStockCode,
+        stockCodeKey(normalizeReportStockCode(item.stockCode, item.reportType)) === selectedStockCode,
     );
     if (latestItem) {
       pendingCompletedTaskSelectionKeys.delete(selectedStockCode);
@@ -334,7 +352,7 @@ function consumeCompletedTaskSelection(items: HistoryItem[], selectedReport: Ana
     if (item.reportType === 'market_review') {
       return false;
     }
-    const stockCode = stockCodeKey(item.stockCode);
+    const stockCode = stockCodeKey(normalizeReportStockCode(item.stockCode, item.reportType));
     const pendingSelectionIntent = pendingCompletedTaskSelectionKeys.get(stockCode);
     return stockCode.length > 0 && pendingSelectionIntent?.manualSelectionSeq === manualSelectionRequestSeq;
   });

@@ -12,6 +12,7 @@ Responsibilities:
 from __future__ import annotations
 import json
 import logging
+import re
 from datetime import date, datetime, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING
 
@@ -108,6 +109,14 @@ class HistoryService:
             if candidate and candidate not in candidates:
                 candidates.append(candidate)
 
+        # 场外基金用 `fund:<6位数字>` 作为规范标识，但历史记录里 code 存的是裸 6 位；
+        # 查询时同时匹配带前缀与裸代码，避免自选/详情页按基金标识查不到历史。
+        fund_match = re.match(r"^fund:(\d{6})$", raw_code, re.IGNORECASE)
+        if fund_match:
+            add(raw_code)
+            add(fund_match.group(1))
+            return candidates
+
         try:
             from data_provider.base import (
                 canonical_stock_code,
@@ -196,7 +205,10 @@ class HistoryService:
         """
         try:
             if stock_code:
+                is_fund_query = str(stock_code).strip().lower().startswith("fund:")
                 stock_code = self._history_code_filter_candidates(stock_code)
+                if is_fund_query:
+                    report_type = "fund"
 
             # Parse date parameters
             start_dt = None

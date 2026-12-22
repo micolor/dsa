@@ -46,6 +46,28 @@ def test_manage_watchlist_add_executes_against_service(monkeypatch):
     assert result["result"]["stock_codes"] == ["600519", "000001"]
 
 
+def test_manage_watchlist_add_supports_fund_codes(monkeypatch):
+    written = {}
+
+    class FakeConfig:
+        def get_config(self, include_schema=False):
+            return {"items": [{"key": "STOCK_LIST", "value": "600519"}]}
+
+        def update(self, **kwargs):
+            written.update(kwargs)
+
+    monkeypatch.setattr(
+        "src.agent.tools.site_action_tools._system_config_service",
+        lambda: FakeConfig(),
+    )
+    result = json.loads(_registry().execute(
+        "manage_watchlist", **{"action": "add", "symbol": "FUND:003096"}
+    ))
+    assert result["kind"] == "watchlist_change"
+    assert written["items"][0]["value"] == "600519,fund:003096"
+    assert result["result"]["stock_codes"] == ["600519", "fund:003096"]
+
+
 def test_manage_watchlist_remove_is_idempotent(monkeypatch):
     written = {}
 
