@@ -78,6 +78,7 @@ _ACTION_KEYWORDS = (
 _SCHEDULE_KEYWORDS = (
     "定时任务", "定时执行", "计划任务", "创建任务", "新建任务",
     "每天", "每周", "每日", "工作日", "日程", "提醒我",
+    "监控", "盯盘", "盯着", "监控计划",
 )
 
 # Market-wide questions use market tools rather than a single stock pipeline.

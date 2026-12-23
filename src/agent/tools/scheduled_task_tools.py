@@ -211,7 +211,10 @@ def _handle_propose_scheduled_task_delete(task_id: int) -> str:
 
 get_scheduled_tasks_view = ToolDefinition(
     name="get_scheduled_tasks_view",
-    description="读取用户创建的定时任务列表、循环周期、下次执行时间与最近状态。",
+    description=(
+        "读取用户创建的定时任务与自然语言监控计划列表（含 payload 条件）、循环周期、"
+        "下次执行时间与最近状态。"
+    ),
     parameters=[],
     handler=_handle_get_scheduled_tasks_view,
     category="site_read",
@@ -221,10 +224,27 @@ get_scheduled_tasks_view = ToolDefinition(
 create_scheduled_task = ToolDefinition(
     name="create_scheduled_task",
     description=(
-        "创建一个周期性定时任务。task_type: stock_analysis / market_review / screening / data_refresh / "
-        "paper_auto_trade / backtest / agent_prompt / agent_task。"
+        "创建一个周期性定时任务或自然语言监控计划。task_type: stock_analysis / market_review / screening / "
+        "data_refresh / paper_auto_trade / backtest / agent_prompt / agent_task / monitor_plan。"
         "schedule_mode='interval' 时用 interval_minutes 配置循环周期；schedule_mode='fixed' 时用 "
         "weekdays（0=周一 ... 6=周日）和 time_of_day（HH:MM，Asia/Shanghai）。"
+        "用户用自然语言说“监控/盯盘/盯住某只股票或持仓/自选，满足条件时提醒我”时，创建 task_type='monitor_plan'，"
+        "默认使用 schedule_mode='interval'，用户未说频率时可先询问或建议 15 分钟并征得同意。"
+        "monitor_plan 的 payload：{description, target_scope:'single_symbol|watchlist|portfolio_holdings', "
+        "target（单股填代码而非名称；自选留空或 default；持仓填 all 或账户 ID）, "
+        "conditions:[{alert_type, parameters, severity:'info|warning|critical'}], "
+        "match_mode:'any|all', cooldown_minutes（默认 240）, inbox:true, notify:true}。"
+        "conditions 的 alert_type/parameters 与告警规则相同：price_cross={direction:'above|below',price}"
+        "（当前价达到或高于/跌至或低于阈值即触发，不是必须穿越）、"
+        "price_change_percent={direction:'up|down',change_pct}、volume_spike={multiplier}、"
+        "ma_price_cross={direction:'above|below',window}、rsi_threshold={direction,period,threshold}、"
+        "macd_cross={direction:'bullish_cross|bearish_cross'}、kdj_cross={direction:'bullish_cross|bearish_cross'}、"
+        "cci_threshold={direction,period,threshold}、event_dragon_tiger={min_recent_count}、"
+        "event_capital_flow={min_abs_inflow}、event_announcement={min_count}。"
+        "技术指标默认 trigger_mode='cross'：只在最新K线穿越阈值/均线/零轴的那一刻触发；"
+        "用户说“当前 RSI 低于 30”“股价一直在 MA20 下方”等持续状态时，必须在对应 parameters 中加 "
+        "trigger_mode:'state'，否则应明确告知用户该条件默认按穿越触发。"
+        "monitor_plan 命中后写入站内消息（类型“监控计划”），notify=true 时同步推送。"
         "agent_task 的 payload：{template:'custom|paper_review|reminder_digest', prompt, "
         "autonomy:'advisory|auto_paper', lookback_days, notify, inbox}，由通用单 Agent 按周期分析并写入提醒收件箱；"
         "paper_review 的 autonomy='auto_paper' 允许 Agent 在判断条件满足时触发模拟盘自动交易。"
@@ -248,13 +268,14 @@ create_scheduled_task = ToolDefinition(
                 "backtest",
                 "agent_prompt",
                 "agent_task",
+                "monitor_plan",
             ],
         ),
         ToolParameter(name="schedule_mode", type="string", description="fixed 固定时间或 interval 循环周期，默认 fixed", required=False),
         ToolParameter(name="interval_minutes", type="integer", description="循环间隔（分钟），schedule_mode=interval 时必填", required=False),
         ToolParameter(name="time_of_day", type="string", description="固定时间执行时刻 HH:MM", required=False),
         ToolParameter(name="weekdays", type="array", description="固定时间重复日，0=周一 ... 6=周日，默认每天", required=False),
-        ToolParameter(name="payload", type="object", description="任务类型对应的参数", required=False),
+        ToolParameter(name="payload", type="object", description="任务类型对应的参数；monitor_plan 见工具说明中的 conditions 结构", required=False),
         ToolParameter(name="trading_day_only", type="boolean", description="仅交易日执行，默认 true", required=False),
     ],
     handler=_handle_create_scheduled_task,

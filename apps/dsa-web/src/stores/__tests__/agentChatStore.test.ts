@@ -1912,6 +1912,43 @@ describe('agentChatStore evidence and feedback', () => {
     });
   });
 
+  it('restores proactive inbox metadata and evidence on seeded assistant messages', () => {
+    const message = mapChatSessionMessageToMessage({
+      id: '88',
+      role: 'assistant',
+      content: '> 主动提醒 · 事件\n\n跌破 MA20',
+      created_at: null,
+      metadata: {
+        proactive: {
+          message_id: 12,
+          type: 'event',
+          type_label: '事件',
+          title: '长青科技跌破 MA20',
+          created_at: '2026-12-23T10:00:00+08:00',
+        },
+        evidence: {
+          generated_at: '2026-12-23T10:00:00+08:00',
+          tools: [
+            { tool: 'proactive_event', display_name: '主动提醒 · 事件', success: true, duration: 0 },
+          ],
+          data_gaps: [],
+        },
+      },
+    });
+
+    expect(message.proactive).toEqual({
+      messageId: 12,
+      type: 'event',
+      typeLabel: '事件',
+      title: '长青科技跌破 MA20',
+      createdAt: '2026-12-23T10:00:00+08:00',
+    });
+    expect(message.evidence?.tools[0]).toMatchObject({
+      tool: 'proactive_event',
+      displayName: '主动提醒 · 事件',
+    });
+  });
+
   it('attaches evidence from the stream done event', async () => {
     useAgentChatStore.setState({
       sessionId: 'session-evidence',

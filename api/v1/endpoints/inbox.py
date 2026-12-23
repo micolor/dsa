@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from api.v1.errors import api_error
 from src.services.proactive_inbox_service import ProactiveInboxService
 
 router = APIRouter()
@@ -59,3 +60,12 @@ def mark_inbox_unread(request: InboxReadRequest) -> Dict[str, Any]:
 def mark_all_inbox_read() -> Dict[str, Any]:
     count = ProactiveInboxService().mark_all_read()
     return {"status": "ok", "marked": count}
+
+
+@router.post("/messages/{message_id}/chat")
+def continue_inbox_message_in_chat(message_id: int) -> Dict[str, Any]:
+    """Create or reuse an Ask-stock conversation seeded with this proactive message."""
+    try:
+        return ProactiveInboxService().open_chat(message_id)
+    except KeyError:
+        raise api_error(404, "inbox_message_not_found", "站内消息不存在")

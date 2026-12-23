@@ -6,13 +6,15 @@ export type ScheduledTaskType =
   | 'paper_auto_trade'
   | 'backtest'
   | 'agent_prompt'
-  | 'agent_task';
+  | 'agent_task'
+  | 'monitor_plan';
 
 export type ScheduledTaskScheduleMode = 'fixed' | 'interval';
 
 export type ScheduledTaskRunStatus =
   | 'submitted'
   | 'success'
+  | 'degraded'
   | 'failed'
   | 'skipped'
   | 'missed'
@@ -52,6 +54,39 @@ export interface ScheduledTaskCalendar {
   occurrences: ScheduledTaskOccurrence[];
 }
 
+export interface MonitorPlanRunItem {
+  target?: string;
+  displayTarget?: string;
+  severity?: string;
+  summary?: string;
+  conditions?: Array<{
+    alertType?: string;
+    summary?: string;
+    observedValue?: number | null;
+    threshold?: number | null;
+    message?: string;
+  }>;
+}
+
+export interface MonitorPlanRunSummary {
+  conditions?: number;
+  evaluated?: number;
+  usable?: number;
+  skipped?: number;
+  degraded?: number;
+  failed?: number;
+  timeouts?: number;
+  skippedConditions?: number;
+  degradedConditions?: number;
+  failedConditions?: number;
+  triggered?: number;
+  suppressed?: number;
+  inboxMessageId?: number | null;
+  notified?: boolean;
+  statusReason?: string;
+  items?: MonitorPlanRunItem[];
+}
+
 export interface ScheduledTaskRunSummary {
   taskType?: string;
   timeoutSeconds?: number;
@@ -69,6 +104,7 @@ export interface ScheduledTaskRunSummary {
   toolCalls?: number;
   tools?: string[];
   inboxMessageId?: number;
+  monitorPlan?: MonitorPlanRunSummary;
   durationMs?: number;
   error?: string;
   [key: string]: unknown;

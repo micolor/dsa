@@ -189,4 +189,114 @@ describe('ScheduledTasksPage', () => {
     expect(await screen.findByLabelText('执行权限')).toBeInTheDocument();
     expect(screen.getByText(/自动交易仅限模拟盘/)).toBeInTheDocument();
   });
+
+  it('renders a monitor plan summary and creates a natural-language monitor plan', async () => {
+    listTasks.mockResolvedValue([
+      {
+        ...agentTask,
+        id: 3,
+        name: '宁德时代监控',
+        taskType: 'monitor_plan',
+        payload: {
+          description: '跌破 180 提醒',
+          target_scope: 'single_symbol',
+          target: '300750',
+          conditions: [{ alert_type: 'price_cross', parameters: { direction: 'below', price: 180 } }],
+          match_mode: 'any',
+          cooldown_minutes: 60,
+          inbox: true,
+          notify: true,
+        },
+      },
+    ]);
+    render(<ScheduledTasksPage />);
+
+    expect(await screen.findByText('自然语言监控计划')).toBeInTheDocument();
+    expect(screen.getByText(/单只股票 300750 · 1 个条件/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '新建任务' }));
+    fireEvent.change(await screen.findByLabelText('任务名称'), { target: { value: '持仓异动监控' } });
+    fireEvent.click(screen.getByLabelText('任务类型'));
+    fireEvent.click(await screen.findByRole('option', { name: '自然语言监控计划' }));
+    fireEvent.change(screen.getByLabelText(/目标股票代码/), { target: { value: '600519' } });
+    fireEvent.change(screen.getByLabelText(/监控条件（JSON）/), {
+      target: { value: '[{"alert_type":"price_change_percent","parameters":{"direction":"down","change_pct":5}}]' },
+    });
+    fireEvent.change(screen.getByLabelText(/冷却时间（分钟）/), { target: { value: '120' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+
+    await waitFor(() => expect(createTask).toHaveBeenCalled());
+    expect(createTask).toHaveBeenCalledWith(expect.objectContaining({
+      name: '持仓异动监控',
+      taskType: 'monitor_plan',
+      scheduleMode: 'interval',
+      payload: expect.objectContaining({
+        target_scope: 'single_symbol',
+        target: '600519',
+        conditions: [{ alert_type: 'price_change_percent', parameters: { direction: 'down', change_pct: 5 } }],
+        cooldown_minutes: 120,
+        inbox: true,
+        notify: true,
+      }),
+    }));
+  });
+
+  it('shows monitor plan counts in run history', async () => {
+    runs.mockResolvedValueOnce([
+      {
+        id: 10,
+        taskId: 1,
+        triggerSource: 'schedule',
+        status: 'success',
+        message: '监控计划命中 1 项：300750',
+        scheduledFor: null,
+        createdAt: '2026-12-23T10:00:00',
+        finishedAt: '2026-12-23T10:00:01',
+        summary: {
+          monitorPlan: { conditions: 1, evaluated: 3, triggered: 1, suppressed: 0 },
+        },
+      },
+    ]);
+    render(<ScheduledTasksPage />);
+
+    const card = await screen.findByTestId('scheduled-task-1');
+    fireEvent.click(within(card).getByRole('button', { name: /运行历史/ }));
+
+    expect(await screen.findByText('监控：检查 3 次 · 命中 1 · 冷却抑制 0')).toBeInTheDocument();
+  });
+
+  it('shows degraded monitor outcomes and issue counts in run history', async () => {
+    runs.mockResolvedValueOnce([
+      {
+        id: 11,
+        taskId: 1,
+        triggerSource: 'schedule',
+        status: 'degraded',
+        message: '监控部分完成：已检查 1 个可用目标，未触发；另有 价格跌至或低于 180（穿越触发）：评估超时',
+        scheduledFor: null,
+        createdAt: '2026-12-23T10:00:00',
+        finishedAt: '2026-12-23T10:00:05',
+        summary: {
+          monitorPlan: {
+            conditions: 1,
+            evaluated: 2,
+            usable: 1,
+            skipped: 1,
+            degraded: 1,
+            failed: 0,
+            timeouts: 1,
+            triggered: 0,
+            suppressed: 0,
+          },
+        },
+      },
+    ]);
+    render(<ScheduledTasksPage />);
+
+    const card = await screen.findByTestId('scheduled-task-1');
+    fireEvent.click(within(card).getByRole('button', { name: /运行历史/ }));
+
+    expect(await screen.findByText('部分完成')).toBeInTheDocument();
+    expect(screen.getByText('跳过 1 · 降级 1 · 失败 0 · 超时 1')).toBeInTheDocument();
+  });
 });

@@ -25,6 +25,7 @@ TASK_TYPES = (
     "backtest",
     "agent_prompt",
     "agent_task",
+    "monitor_plan",
 )
 AGENT_TASK_TEMPLATES = ("custom", "paper_review", "reminder_digest")
 AGENT_TASK_AUTONOMY_MODES = ("advisory", "auto_paper")
@@ -34,6 +35,7 @@ RUN_STATUS_LABELS = {
     "running": "执行中",
     "submitted": "已提交",
     "success": "成功",
+    "degraded": "部分完成",
     "failed": "失败",
     "skipped": "已跳过",
     "missed": "未执行",
@@ -131,6 +133,20 @@ def _market_for_task(task_type: str, payload: Dict[str, Any]) -> str:
         return region or "cn"
     if task_type in ("screening", "data_refresh"):
         return str(payload.get("market") or "cn").strip().lower()
+    if task_type == "monitor_plan":
+        target_scope = str(payload.get("target_scope") or "").strip().lower()
+        target = str(payload.get("target") or "").strip()
+        if target_scope == "single_symbol" and target:
+            try:
+                from data_provider.base import normalize_stock_code
+                from src.core.trading_calendar import get_market_for_stock
+
+                market = get_market_for_stock(normalize_stock_code(target))
+                if market:
+                    return market
+            except Exception as exc:
+                logger.debug("[ScheduledTask] infer monitor plan market failed: %s", exc)
+        return "cn"
     return "cn"
 
 
@@ -210,6 +226,17 @@ def normalize_payload(task_type: str, payload: Optional[Dict[str, Any]]) -> Dict
         if not 1 <= limit <= 1000:
             raise ScheduledTaskValidationError("limit 必须在 1-1000 之间")
         return {"code": code, "force": bool(data.get("force", False)), "limit": limit}
+
+    if task_type == "monitor_plan":
+        from src.services.monitor_plan_service import (
+            MonitorPlanValidationError,
+            normalize_monitor_plan_payload,
+        )
+
+        try:
+            return normalize_monitor_plan_payload(data)
+        except MonitorPlanValidationError as exc:
+            raise ScheduledTaskValidationError(str(exc)) from exc
 
     if task_type == "agent_task":
         template = str(data.get("template") or "custom").strip().lower()
@@ -414,6 +441,13 @@ class ScheduledTaskService:
         updated = self.db.update_scheduled_task(int(task_id), fields)
         if updated is None:
             raise KeyError(task_id)
+        if (
+            ("payload" in data or task_type != existing.get("task_type"))
+            and (existing.get("task_type") == "monitor_plan" or task_type == "monitor_plan")
+        ):
+            # Condition keys include normalized parameters, but clearing on any
+            # edit keeps cooldown state strictly aligned with the edited plan.
+            self.db.delete_monitor_plan_states(int(task_id))
         return self._with_schedule_view(updated)
 
     def delete_task(self, task_id: int) -> bool:
@@ -545,9 +579,10 @@ class ScheduledTaskService:
         )
         payload = task.get("payload") or {}
         background_agent = task.get("task_type") in AGENT_TASK_TYPES
+        background_monitor = task.get("task_type") == "monitor_plan"
         queue_task_id = (
             f"scheduled-task-{task_id}-run-{uuid.uuid4().hex[:8]}"
-            if background_agent
+            if background_agent or background_monitor
             else None
         )
         initial_summary: Dict[str, Any] = {"task_type": task.get("task_type")}
@@ -597,16 +632,47 @@ class ScheduledTaskService:
                 "message": message,
             }
 
+        if background_monitor:
+            try:
+                message = self._submit_monitor_plan_background(
+                    task,
+                    run_id=run_id,
+                    queue_task_id=str(queue_task_id),
+                )
+            except Exception as exc:
+                status = "failed"
+                message = str(exc)
+                logger.warning(
+                    "[ScheduledTask] monitor plan %s submit failed: %s",
+                    task_id,
+                    exc,
+                    exc_info=True,
+                )
+                self.db.finish_scheduled_task_run(run_id, status=status, message=message)
+                self.db.update_scheduled_task_state(task_id, status=status, message=message)
+                return {"task_id": task_id, "run_id": run_id, "status": status, "message": message}
+            return {
+                "task_id": task_id,
+                "run_id": run_id,
+                "task_queue_id": queue_task_id,
+                "status": "submitted",
+                "message": message,
+            }
+
         status = "success"
         message = ""
+        summary: Optional[Dict[str, Any]] = None
         try:
-            status, message = self._dispatch(task)
+            if task.get("task_type") == "monitor_plan":
+                status, message, summary = self._evaluate_monitor_plan(task)
+            else:
+                status, message = self._dispatch(task)
         except Exception as exc:  # pragma: no cover - defensive branch
             status = "failed"
             message = str(exc)
             logger.warning("[ScheduledTask] task %s failed: %s", task_id, exc, exc_info=True)
 
-        self.db.finish_scheduled_task_run(run_id, status=status, message=message)
+        self.db.finish_scheduled_task_run(run_id, status=status, message=message, summary=summary)
         self.db.update_scheduled_task_state(task_id, status=status, message=message)
         return {"task_id": task_id, "run_id": run_id, "status": status, "message": message}
 
@@ -665,6 +731,77 @@ class ScheduledTaskService:
             stock_code=f"scheduled_agent:{task_id}",
             stock_name=task_name[:120],
             report_type=f"scheduled_{task.get('task_type')}",
+            message=submitted_message,
+            task_id=queue_task_id,
+        )
+        return f"{submitted_message}（{queued.task_id}）"
+
+    def _submit_monitor_plan_background(
+        self,
+        task: Dict[str, Any],
+        *,
+        run_id: int,
+        queue_task_id: str,
+    ) -> str:
+        """Submit a monitor plan to the shared queue to isolate slow data sources."""
+        from src.services.task_queue import get_task_queue
+
+        task_id = int(task["id"])
+        task_name = str(task.get("name") or f"#{task_id}")
+        submitted_message = f"监控计划「{task_name}」已提交后台执行"
+        self.db.update_scheduled_task_state(task_id, status="submitted", message=submitted_message)
+
+        def run_monitor_plan() -> Dict[str, Any]:
+            started = time_module.monotonic()
+            try:
+                status, message, summary = self._evaluate_monitor_plan(task)
+            except Exception as exc:
+                status, message = "failed", str(exc)
+                summary = {
+                    "monitor_plan": {
+                        "conditions": 0,
+                        "evaluated": 0,
+                        "usable": 0,
+                        "skipped": 0,
+                        "degraded": 0,
+                        "failed": 0,
+                        "timeouts": 0,
+                        "failed_conditions": 0,
+                        "triggered": 0,
+                        "suppressed": 0,
+                        "status_reason": str(exc)[:300],
+                    }
+                }
+                logger.warning(
+                    "[ScheduledTask] monitor plan %s failed in background: %s",
+                    task_id,
+                    exc,
+                    exc_info=True,
+                )
+            merged_summary = {
+                "task_type": task.get("task_type"),
+                **summary,
+                "duration_ms": int((time_module.monotonic() - started) * 1000),
+            }
+            self.db.finish_scheduled_task_run(
+                run_id,
+                status=status,
+                message=message,
+                summary=merged_summary,
+            )
+            self.db.update_scheduled_task_state(task_id, status=status, message=message)
+            return {
+                "task_id": task_id,
+                "run_id": run_id,
+                "status": status,
+                "message": message,
+            }
+
+        queued = get_task_queue().submit_background_task(
+            run_monitor_plan,
+            stock_code=f"scheduled_monitor:{task_id}",
+            stock_name=task_name[:120],
+            report_type="scheduled_monitor_plan",
             message=submitted_message,
             task_id=queue_task_id,
         )
@@ -784,7 +921,19 @@ class ScheduledTaskService:
             return "submitted", "回测任务已提交"
         if task_type == "agent_task":
             return self._dispatch_agent_task(task)
+        if task_type == "monitor_plan":
+            status, message, _ = self._evaluate_monitor_plan(task)
+            return status, message
         return self._dispatch_agent_prompt(task)
+
+    def _evaluate_monitor_plan(self, task: Dict[str, Any]) -> tuple[str, str, Dict[str, Any]]:
+        from src.services.monitor_plan_service import MonitorPlanService
+
+        return MonitorPlanService(
+            config=self.config,
+            db=self.db,
+            notifier=self.notifier,
+        ).evaluate_task(task)
 
     @staticmethod
     def _apply_agent_budget(executor: Any, payload: Dict[str, Any]) -> Dict[str, int]:

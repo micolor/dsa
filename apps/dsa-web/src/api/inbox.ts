@@ -1,7 +1,7 @@
 import apiClient from './index';
 import { toCamelCase } from './utils';
 
-export type InboxType = 'daily_brief' | 'event' | 'weekly' | 'opportunity' | 'scheduled';
+export type InboxType = 'daily_brief' | 'event' | 'weekly' | 'opportunity' | 'scheduled' | 'monitor';
 
 export interface InboxItem {
   id: number;
@@ -36,6 +36,14 @@ export interface InboxResult {
   page: number;
   pageSize: number;
   hasMore: boolean;
+}
+
+export interface InboxChatContinuation {
+  status: string;
+  sessionId: string;
+  messageId: number;
+  created: boolean;
+  conversationMessageId?: number;
 }
 
 export interface InboxQuery {
@@ -99,5 +107,13 @@ export const inboxApi = {
     const response = await apiClient.post<Record<string, unknown>>('/api/v1/inbox/read-all');
     notifyInboxUpdated();
     return Number(response.data?.marked ?? 0);
+  },
+
+  /** Seed or reuse an Ask-stock conversation for one proactive inbox message. */
+  async continueInChat(messageId: number): Promise<InboxChatContinuation> {
+    const response = await apiClient.post<Record<string, unknown>>(
+      `/api/v1/inbox/messages/${messageId}/chat`,
+    );
+    return toCamelCase<InboxChatContinuation>(response.data);
   },
 };

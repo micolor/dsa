@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from src.storage import DatabaseManager
@@ -14,6 +15,7 @@ INBOX_MESSAGE_TYPES = {
     "weekly": "周复盘",
     "opportunity": "机会",
     "scheduled": "定时任务",
+    "monitor": "监控计划",
 }
 INBOX_TYPE_KEYS = tuple(INBOX_MESSAGE_TYPES)
 INBOX_TYPE_ALIASES = {
@@ -23,6 +25,8 @@ INBOX_TYPE_ALIASES = {
     "weekly": "weekly",
     "opportunity": "opportunity",
     "scheduled": "scheduled",
+    "monitor": "monitor",
+    "monitor_plan": "monitor",
 }
 _MARKDOWN_PREFIX_RE = re.compile(r"^[#>*\-\s]+")
 _MARKDOWN_NOISE_RE = re.compile(r"[*_`>|#]+")
@@ -40,6 +44,9 @@ _STOCK_CODE_RE = re.compile(
     re.IGNORECASE,
 )
 _DUPLICATE_NUMERIC_CODE_RE = re.compile(r"^\s*(\d{6})\s*[（(]\s*\1\s*[）)]")
+_MONITOR_TARGET_RE = re.compile(
+    r"代码\s*[:：]?\s*((?:SH|SZ|BJ)?\d{6}|HK\d{1,5}|[A-Za-z]{1,5}(?:\.[A-Za-z]{1,3})?)"
+)
 
 
 def _normalize_extracted_stock_code(raw: str) -> Optional[str]:
@@ -176,6 +183,93 @@ class ProactiveInboxService:
             return None
         return INBOX_TYPE_ALIASES.get(str(value).strip().lower())
 
+    def open_chat(self, message_id: int) -> Dict[str, Any]:
+        """Create or reuse an Ask-stock conversation seeded with one proactive message.
+
+        Inbox messages stay in ``proactive_messages`` as the source of truth; opening a
+        conversation copies the message once into normal conversation history so the
+        user can keep asking questions with the full proactive context in scope.
+        """
+        try:
+            normalized_id = int(message_id)
+        except (TypeError, ValueError) as exc:
+            raise KeyError(message_id) from exc
+        if normalized_id <= 0:
+            raise KeyError(message_id)
+        rows = self.db.list_proactive_messages(
+            list(INBOX_TYPE_KEYS),
+            limit=1,
+            offset=0,
+            message_id=normalized_id,
+        )
+        if not rows:
+            raise KeyError(message_id)
+
+        row = rows[0]
+        message_type = str(row.get("message_type") or "unknown")
+        label = INBOX_MESSAGE_TYPES.get(message_type, "提醒")
+        content = str(row.get("content") or "")
+        title = str(row.get("title") or "").strip() or _clean_text(_first_line(content)) or label
+        created_at = str(row.get("created_at") or "").strip()
+        session_id = f"proactive_chat:{normalized_id}"
+
+        existing_messages = self.db.get_conversation_messages(session_id, limit=1)
+        if existing_messages:
+            return {
+                "status": "ok",
+                "session_id": session_id,
+                "message_id": normalized_id,
+                "created": False,
+            }
+
+        conversation_message_id = self.db.save_conversation_message(
+            session_id,
+            "assistant",
+            f"> 主动提醒 · {label}\n\n{content}",
+        )
+        generated_at = created_at or datetime.now().isoformat()
+        metadata = {
+            "proactive": {
+                "message_id": normalized_id,
+                "type": message_type,
+                "type_label": label,
+                "title": title[:120],
+                "created_at": created_at or None,
+            },
+            "evidence": {
+                "generated_at": generated_at,
+                "tools": [
+                    {
+                        "step": 1,
+                        "tool": f"proactive_{message_type}",
+                        "display_name": f"主动提醒 · {label}",
+                        "arguments": f"message_id={normalized_id}",
+                        "success": True,
+                        "duration": 0,
+                        "cached": False,
+                        "timestamp": generated_at,
+                    }
+                ],
+                "data_gaps": [],
+            },
+        }
+        self.db.save_conversation_message_metadata(
+            session_id,
+            conversation_message_id,
+            metadata,
+        )
+        self.db.update_conversation_session_title(session_id, f"主动提醒 · {title}"[:120])
+        symbol = self._extract_symbol(row, title, content)
+        if symbol:
+            self.db.set_conversation_session_active_stock(session_id, symbol)
+        return {
+            "status": "ok",
+            "session_id": session_id,
+            "message_id": normalized_id,
+            "created": True,
+            "conversation_message_id": conversation_message_id,
+        }
+
     def _known_fund_codes(self) -> set[str]:
         if self._known_fund_codes_cache is not None:
             return self._known_fund_codes_cache
@@ -215,6 +309,10 @@ class ProactiveInboxService:
             stock_match = _STOCK_CODE_RE.search(content)
             if stock_match:
                 return _normalize_extracted_stock_code(stock_match.group(1))
+        if str(row.get("message_type") or "") == "monitor":
+            monitor_match = _MONITOR_TARGET_RE.search(content)
+            if monitor_match:
+                return _normalize_extracted_stock_code(monitor_match.group(1))
         return None
 
     def _serialize(self, row: Dict[str, Any]) -> Dict[str, Any]:

@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,6 +31,7 @@ from src.services.alert_indicators import (
 from src.services.portfolio_alerts import (
     DRY_RUN_TARGET_TIMEOUT_SECONDS,
     DRY_RUN_TOTAL_TIMEOUT_SECONDS,
+    EXPANDED_TARGET_SOFT_CAP,
     PORTFOLIO_ALERT_TYPES,
     SYMBOL_BATCH_TARGET_SCOPES,
     PortfolioRiskAlert,
@@ -90,6 +92,24 @@ SUPPORTED_SEVERITIES = frozenset({"info", "warning", "critical"})
 NULLABLE_RULE_UPDATE_FIELDS = frozenset({"cooldown_policy", "notification_policy"})
 
 logger = logging.getLogger(__name__)
+
+class _AlertEvaluationExecutor(ThreadPoolExecutor):
+    """Process-lifetime executor that survives per-evaluation loop closes."""
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        # ``BaseEventLoop.close()`` calls ``shutdown(wait=False)`` on its
+        # default executor. This executor is shared across evaluations, so
+        # closing one temporary loop must not retire it for later calls.
+        return None
+
+
+# Keep alert dry-runs / monitor plans off the event loop's default executor so
+# a timed-out data source cannot make ``asyncio.run`` wait for worker threads
+# at loop shutdown. The executor is shared and bounded to cap leaked calls.
+_ALERT_EVALUATION_EXECUTOR = _AlertEvaluationExecutor(
+    max_workers=8,
+    thread_name_prefix="alert-eval",
+)
 
 
 def _resolve_stock_trading_day_flags(
@@ -274,9 +294,11 @@ class AlertService:
         monitor = EventMonitor()
         try:
             if len(payloads) == 1 and row.target_scope == "single_symbol":
-                result = asyncio.run(self._evaluate_rule(payloads[0].rule, monitor, daily_cache=None))
+                result = self._run_coroutine(
+                    self._evaluate_rule(payloads[0].rule, monitor, daily_cache=None)
+                )
                 return self._dry_run_response_for_single(payloads[0], result, target_scope=row.target_scope)
-            results = asyncio.run(self._evaluate_runtime_payloads(payloads, monitor))
+            results = self._run_coroutine(self._evaluate_runtime_payloads(payloads, monitor))
             return aggregate_dry_run_results(rule_id, row.target_scope, results)
         except Exception as exc:
             sanitized_message = self._sanitize_text(str(exc) or "Alert evaluation failed")
@@ -296,6 +318,108 @@ class AlertService:
                 "triggered_count": 0,
                 "degraded_count": 0,
                 "skipped_count": 0,
+                "target_results": [],
+            }
+
+    @staticmethod
+    def _run_coroutine(coro: Any) -> Any:
+        """Run an alert coroutine without waiting on timed-out worker threads.
+
+        ``asyncio.run`` shuts down the default executor with ``wait=True``; a
+        cancelled ``asyncio.to_thread`` call keeps running in that thread, so a
+        flaky data source can block the caller far beyond the configured
+        timeout. Using a fresh loop with the bounded shared executor and closing
+        the loop directly keeps the timeout honest.
+        """
+        loop = asyncio.new_event_loop()
+        loop.set_default_executor(_ALERT_EVALUATION_EXECUTOR)
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            try:
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            loop.close()
+
+    def evaluate_definition(
+        self,
+        payload: Dict[str, Any],
+        *,
+        config: Optional[Any] = None,
+        shared_cache: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Validate and evaluate one alert definition without persisting a rule.
+
+        Used by natural-language monitor plans so they share the exact target
+        expansion, parameter normalization and evaluators of Alert Center rules
+        without creating/updating rows in ``alert_rules``. Passing
+        ``shared_cache`` lets multiple conditions in one monitor plan reuse
+        realtime quotes, daily bars and portfolio snapshots.
+        """
+        try:
+            fields = self._normalize_rule_payload(payload, source="monitor_plan")
+            row = AlertRuleRecord(
+                name=fields["name"],
+                target_scope=fields["target_scope"],
+                target=fields["target"],
+                alert_type=fields["alert_type"],
+                parameters=fields["parameters"],
+                severity=fields["severity"],
+                enabled=True,
+                source=fields["source"],
+                cooldown_policy=fields["cooldown_policy"],
+                notification_policy=fields["notification_policy"],
+            )
+            payloads = self.build_runtime_payloads(
+                row,
+                config=config,
+                include_overflow_payload=False,
+            )
+            monitor = EventMonitor()
+            if shared_cache is not None:
+                cached_monitor = shared_cache.get("monitor")
+                if isinstance(cached_monitor, EventMonitor):
+                    monitor = cached_monitor
+                else:
+                    shared_cache["monitor"] = monitor
+                daily_cache = shared_cache.setdefault("daily_cache", {})
+                report_cache = shared_cache.setdefault("report_cache", {})
+                coro = self._evaluate_runtime_payloads(
+                    payloads,
+                    monitor,
+                    daily_cache=daily_cache,
+                    report_cache=report_cache,
+                )
+            else:
+                coro = self._evaluate_runtime_payloads(payloads, monitor)
+            results = self._run_coroutine(coro)
+            return aggregate_dry_run_results(
+                0,
+                fields["target_scope"],
+                results,
+                target_limit=EXPANDED_TARGET_SOFT_CAP,
+            )
+        except Exception as exc:
+            sanitized_message = self._sanitize_text(str(exc) or "Alert evaluation failed")
+            target_scope = str(payload.get("target_scope") or "single_symbol")
+            return {
+                "rule_id": 0,
+                "target_scope": target_scope,
+                "status": "evaluation_error",
+                "record_status": "failed",
+                "triggered": False,
+                "observed_value": None,
+                "threshold": None,
+                "data_source": None,
+                "data_timestamp": None,
+                "reason": sanitized_message,
+                "message": sanitized_message,
+                "evaluated_count": 0,
+                "triggered_count": 0,
+                "degraded_count": 0,
+                "skipped_count": 0,
+                "failed_count": 1,
                 "target_results": [],
             }
 
@@ -328,10 +452,15 @@ class AlertService:
         self,
         payloads: List[RuntimeAlertPayload],
         monitor: EventMonitor,
+        *,
+        daily_cache: Optional[Dict[Any, Any]] = None,
+        report_cache: Optional[Dict[Tuple[Optional[int], str], Any]] = None,
     ) -> List[Dict[str, Any]]:
         semaphore = asyncio.Semaphore(8)
-        daily_cache: Dict[Any, Any] = {}
-        report_cache: Dict[Tuple[Optional[int], str], Any] = {}
+        if daily_cache is None:
+            daily_cache = {}
+        if report_cache is None:
+            report_cache = {}
 
         async def _evaluate_one(payload: RuntimeAlertPayload) -> Dict[str, Any]:
             async with semaphore:
@@ -373,6 +502,8 @@ class AlertService:
         done, pending = await asyncio.wait(tasks, timeout=DRY_RUN_TOTAL_TIMEOUT_SECONDS)
         for task in pending:
             task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         output: List[Dict[str, Any]] = []
         for task in done:
             output.append(task.result())

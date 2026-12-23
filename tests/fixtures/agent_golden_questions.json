@@ -72,6 +72,13 @@
     "must_have_tools": ["create_scheduled_task", "get_scheduled_tasks_view"]
   },
   {
+    "id": "monitor_plan_natural_language",
+    "question": "每 15 分钟监控宁德时代，跌破 180 提醒我",
+    "intent": "site",
+    "route": "single",
+    "must_have_tools": ["create_scheduled_task", "get_scheduled_tasks_view"]
+  },
+  {
     "id": "paper_account",
     "question": "模拟盘最近怎么样",
     "intent": "site",

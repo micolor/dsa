@@ -1578,6 +1578,51 @@
         }
       }
     },
+    "/api/v1/inbox/messages/{message_id}/chat": {
+      "post": {
+        "tags": [
+          "Inbox"
+        ],
+        "summary": "Continue Inbox Message In Chat",
+        "description": "Create or reuse an Ask-stock conversation seeded with this proactive message.",
+        "operationId": "continue_inbox_message_in_chat_api_v1_inbox_messages__message_id__chat_post",
+        "parameters": [
+          {
+            "name": "message_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Message Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Continue Inbox Message In Chat Api V1 Inbox Messages  Message Id  Chat Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/scheduled-tasks": {
       "get": {
         "tags": [

@@ -29,6 +29,8 @@ from src.agent.chat_intent_router import (
         ("每天8点帮我分析600519", None, "site"),
         ("创建一个每周一分析自选股的定时任务", None, "site"),
         ("每周五提醒我复盘持仓", None, "site"),
+        ("每 15 分钟监控宁德时代，跌破 180 提醒我", None, "site"),
+        ("盯着我的持仓，任何股票放量 3 倍时提醒", None, "site"),
         ("修改一下我的自选分组", None, "site"),
         ("新建一个持仓账户", None, "site"),
         ("帮我刷新汇率", {"stock_code": "600519", "stock_name": "贵州茅台"}, "site"),

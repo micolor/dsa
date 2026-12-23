@@ -118,7 +118,7 @@ _THINKING_TOOL_LABELS: Dict[str, str] = {
     "get_data_quality_view": "读取数据质量异常",
     "get_notification_delivery_view": "读取通知投递记录",
     "get_inbox_view": "读取提醒收件箱",
-    "get_scheduled_tasks_view": "读取定时任务",
+    "get_scheduled_tasks_view": "读取定时任务与监控计划",
     "manage_watchlist": "管理自选",
     "set_alert_rule_enabled": "启停告警规则",
     "dry_run_alert_rule": "预览告警规则",

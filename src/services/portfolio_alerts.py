@@ -293,7 +293,13 @@ def result_to_target_result(payload: RuntimeAlertPayload, result: Dict[str, Any]
     }
 
 
-def aggregate_dry_run_results(rule_id: int, target_scope: str, results: List[Dict[str, Any]]) -> Dict[str, Any]:
+def aggregate_dry_run_results(
+    rule_id: int,
+    target_scope: str,
+    results: List[Dict[str, Any]],
+    *,
+    target_limit: int = TARGET_RESULTS_LIMIT,
+) -> Dict[str, Any]:
     target_results = sorted(
         results,
         key=lambda item: (
@@ -302,7 +308,8 @@ def aggregate_dry_run_results(rule_id: int, target_scope: str, results: List[Dic
             str(item.get("target") or ""),
         ),
     )
-    visible_results = target_results[:TARGET_RESULTS_LIMIT]
+    safe_limit = max(1, int(target_limit))
+    visible_results = target_results[:safe_limit]
     triggered_count = sum(1 for item in target_results if item.get("triggered"))
     degraded_count = sum(1 for item in target_results if item.get("record_status") == "degraded")
     skipped_count = sum(1 for item in target_results if item.get("record_status") == "skipped")

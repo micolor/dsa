@@ -86,6 +86,14 @@ export interface ProgressStep {
   session_id?: string;
 }
 
+export interface ProactiveMessageRef {
+  messageId: number;
+  type: string;
+  typeLabel: string;
+  title: string;
+  createdAt?: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant';
@@ -121,6 +129,8 @@ export interface Message {
   /** 原图 base64/mime：只留在当前页面内存里，用于失败重试/重新生成时原样重发。 */
   imageBase64?: string;
   imageMime?: string;
+  /** 由站内主动提醒转入会话时的来源标记。 */
+  proactive?: ProactiveMessageRef;
   /** Deep Research 持久化回合标记与子问题来源。 */
   research?: boolean;
   researchSources?: string[];
@@ -188,6 +198,24 @@ export function normalizeStockContext(value: unknown): ChatSessionStockContext |
   return { stock_code: stockCode };
 }
 
+function parseProactiveMessageRef(value: unknown): ProactiveMessageRef | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const rawMessageId = record.message_id ?? record.messageId;
+  const messageId = typeof rawMessageId === 'number'
+    ? rawMessageId
+    : Number.parseInt(String(rawMessageId ?? ''), 10);
+  if (!Number.isFinite(messageId) || messageId <= 0) return undefined;
+  const createdAt = asNonEmptyString(record.created_at ?? record.createdAt);
+  return {
+    messageId,
+    type: asNonEmptyString(record.type) ?? '',
+    typeLabel: asNonEmptyString(record.type_label ?? record.typeLabel) ?? '',
+    title: asNonEmptyString(record.title) ?? '',
+    ...(createdAt ? { createdAt } : {}),
+  };
+}
+
 /**
  * 把会话历史里的消息还原成页面使用的 Message：补齐技能、运行元数据、
  * 思考步骤与动作卡片，并标记 restored。缺失/非法字段一律忽略，兼容旧后端响应。
@@ -244,6 +272,9 @@ export function mapChatSessionMessageToMessage(message: ChatSessionMessage): Mes
 
   const actionTasks = parseActionEvents(metadata.action_tasks, parseActionTaskEvent);
   if (actionTasks !== undefined) mapped.actionTasks = actionTasks;
+
+  const proactive = parseProactiveMessageRef(metadata.proactive);
+  if (proactive !== undefined) mapped.proactive = proactive;
 
   if (metadata.research === true) mapped.research = true;
   const researchSources = asStringArray(metadata.research_sources);

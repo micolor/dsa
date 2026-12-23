@@ -105,7 +105,7 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
     "run_proactive_weekly": "生成每周复盘",
     "run_proactive_opportunity": "执行机会扫描",
     "run_proactive_data_refresh": "刷新主动数据",
-    "get_scheduled_tasks_view": "读取定时任务",
+    "get_scheduled_tasks_view": "读取定时任务与监控计划",
     "create_scheduled_task": "创建定时任务",
     "update_scheduled_task": "修改定时任务",
     "set_scheduled_task_enabled": "启停定时任务",

@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Bell,
@@ -9,6 +9,7 @@ import {
   Inbox as InboxIcon,
   MailOpen,
   Newspaper,
+  Radar,
   RefreshCw,
   TrendingUp,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ const TYPE_ICONS: Record<InboxType, React.ComponentType<{ className?: string }>>
   event: AlertTriangle,
   opportunity: TrendingUp,
   scheduled: CalendarClock,
+  monitor: Radar,
   weekly: CheckCheck,
   daily_brief: Newspaper,
 };
@@ -57,6 +59,7 @@ function deriveCounts(items: InboxItem[], unreadCount: number): InboxCounts {
 
 const InboxPage: React.FC = () => {
   const { language, t } = useUiLanguage();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [unreadCount, setUnreadCount] = useInboxUnreadCount();
   const [items, setItems] = useState<InboxItem[]>([]);
@@ -70,6 +73,7 @@ const InboxPage: React.FC = () => {
   const [selected, setSelected] = useState<InboxItem | null>(null);
   const [adding, setAdding] = useState(false);
   const [added, setAdded] = useState(false);
+  const [continuing, setContinuing] = useState(false);
   const requestIdRef = useRef(0);
   const selectedIdRef = useRef<number | null>(null);
   const messageParam = searchParams.get('message');
@@ -169,6 +173,7 @@ const InboxPage: React.FC = () => {
   const openItem = useCallback(async (item: InboxItem) => {
     setSelected(item);
     setAdded(false);
+    setContinuing(false);
     updateMessageParam(item.id);
     if (!item.read) {
       const updated = await markItemRead(item);
@@ -266,6 +271,26 @@ const InboxPage: React.FC = () => {
       setAdding(false);
     }
   }, [added, selected, t]);
+
+  const continueInChat = useCallback(async () => {
+    if (!selected || continuing) return;
+    setContinuing(true);
+    try {
+      const result = await inboxApi.continueInChat(selected.id);
+      const targetSessionId = result.sessionId?.trim();
+      if (!targetSessionId) {
+        throw new Error('missing_session_id');
+      }
+      navigate(`/chat?session=${encodeURIComponent(targetSessionId)}`);
+    } catch (continueError) {
+      const parsed = getParsedApiError(continueError);
+      Toast.error({
+        error: { ...parsed, title: t('inbox.continueInChatFailed') },
+      });
+    } finally {
+      setContinuing(false);
+    }
+  }, [continuing, navigate, selected, t]);
 
   const typeOptions = useMemo(() => (
     INBOX_TYPE_ORDER.map((type) => ({
@@ -521,6 +546,15 @@ const InboxPage: React.FC = () => {
                 </span>
               </div>
               <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  isLoading={continuing}
+                  onClick={() => void continueInChat()}
+                >
+                  {t('inbox.continueInChat')}
+                </Button>
                 {selected.stockCode ? (
                   <Button
                     type="button"

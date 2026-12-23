@@ -67,6 +67,7 @@
 - `agent_task` / `agent_prompt` 会提交到后台任务队列执行，不再阻塞调度线程；每次运行记录 `task_queue_id`、耗时与结构化 `summary`（预算、模型、工具调用数、tokens 等）。
 - 任务 payload 新增预算字段 `timeout_seconds`（10–1800，默认 180）和 `max_steps`（1–30，默认 10），会写入执行器的时间/步数预算。
 - 任务列表每张卡片提供「运行历史」，可查看每次运行的状态、触发来源、开始/结束时间、耗时、结果正文、预算、工具调用数与队列任务 ID。
+- 自然语言监控计划复用 `create_scheduled_task`（`task_type=monitor_plan`）：问股根据用户句意抽取监控范围、目标、条件、检查周期、冷却与提醒方式，命中后写入站内消息「监控计划」并按需推送；监控评估是确定性条件检查，不消耗 LLM。价格/涨跌幅按当前阈值判断，技术指标默认穿越触发，用户描述“当前低于/一直在下方”等持续状态时设置 `trigger_mode:"state"`；空目标、数据不可用或超时会明确标记为跳过/部分完成。详见 [scheduled-tasks.md](scheduled-tasks.md#自然语言监控计划)。
 - 详见 [scheduled-tasks.md](scheduled-tasks.md)。
 
 ## 黄金问题集回归
@@ -85,6 +86,15 @@ python -m pytest tests/test_agent_golden_questions.py \
 ```
 
 新增典型问题时，在 JSON 中按 `id` / `question` / `intent` / `route` 以及工具断言字段追加一条即可，无需修改测试代码。
+
+## 主动提醒转入问股
+
+站内消息详情中的「继续追问」会调用 `POST /api/v1/inbox/messages/{message_id}/chat`，按消息 ID 幂等创建或复用 `proactive_chat:<message_id>` 会话，并把该条主动提醒（日报 / 事件 / 周复盘 / 机会 / 定时任务 / 监控计划）作为助手消息写入会话：
+
+- 会话标题为 `主动提醒 · <原标题>`；若消息识别出股票或基金代码，同时写入会话的当前标的上下文；
+- 助手消息元数据包含 `proactive`（`message_id` / `type` / `type_label` / `title` / `created_at`）以及一条来源型 `evidence`，Web 端显示「主动提醒」徽标和回答依据面板；
+- 后续追问沿用普通问股历史链路，模型可读取这条主动提醒内容与用户问题，不会重复创建会话或重复写入消息；
+- 站内消息主表 `proactive_messages` 保持不变，继续作为消息列表与未读状态的源。
 
 ## 验证与回滚
 

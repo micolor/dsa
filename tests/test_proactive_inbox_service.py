@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from src.services.proactive_inbox_service import ProactiveInboxService
+from src.storage import DatabaseManager
 
 
 class _FakeDb:
@@ -326,3 +329,56 @@ def test_serialize_still_extracts_first_candidate_from_opportunity_content():
     item = service.list()["items"][0]
 
     assert item["stock_code"] == "000815"
+
+
+def _real_service(tmp_path):
+    db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'inbox-chat.db'}")
+    return db, ProactiveInboxService(db=db)
+
+
+def test_open_chat_seeds_conversation_once_with_evidence_and_stock_context(tmp_path):
+    db, service = _real_service(tmp_path)
+    message_id = db.save_proactive_message(
+        "event",
+        "长青科技（001324）跌破 MA20",
+        "## 长青科技（001324）跌破 MA20\n\n现价 18.51 < MA20 18.76。",
+    )
+
+    first = service.open_chat(message_id)
+
+    session_id = f"proactive_chat:{message_id}"
+    assert first["status"] == "ok"
+    assert first["session_id"] == session_id
+    assert first["created"] is True
+    messages = db.get_conversation_messages(session_id)
+    assert len(messages) == 1
+    message = messages[0]
+    assert message["role"] == "assistant"
+    assert "主动提醒 · 事件" in message["content"]
+    assert "长青科技（001324）跌破 MA20" in message["content"]
+    assert message["metadata"]["proactive"] == {
+        "message_id": message_id,
+        "type": "event",
+        "type_label": "事件",
+        "title": "长青科技（001324）跌破 MA20",
+        "created_at": message["metadata"]["proactive"]["created_at"],
+    }
+    assert message["metadata"]["evidence"]["tools"][0]["tool"] == "proactive_event"
+    assert message["metadata"]["evidence"]["tools"][0]["display_name"] == "主动提醒 · 事件"
+    meta = db.get_conversation_session_meta(session_id)
+    assert meta["custom_title"] == "主动提醒 · 长青科技（001324）跌破 MA20"
+    assert meta["active_stock_code"] == "001324"
+    assert any(session["session_id"] == session_id for session in db.get_chat_sessions(limit=10))
+
+    second = service.open_chat(message_id)
+
+    assert second["created"] is False
+    assert second["session_id"] == session_id
+    assert len(db.get_conversation_messages(session_id)) == 1
+
+
+def test_open_chat_rejects_unknown_inbox_message(tmp_path):
+    _, service = _real_service(tmp_path)
+
+    with pytest.raises(KeyError):
+        service.open_chat(999999)

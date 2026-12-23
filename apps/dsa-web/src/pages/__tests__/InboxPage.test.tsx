@@ -1,15 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router-dom';
 import { Toast } from '../../components/common';
 import InboxPage from '../InboxPage';
 
-const { listInbox, markRead, markUnread, markAllRead, addToWatchlist } = vi.hoisted(() => ({
+const { listInbox, markRead, markUnread, markAllRead, addToWatchlist, continueInChat } = vi.hoisted(() => ({
   listInbox: vi.fn(),
   markRead: vi.fn().mockResolvedValue(1),
   markUnread: vi.fn().mockResolvedValue(1),
   markAllRead: vi.fn().mockResolvedValue(1),
   addToWatchlist: vi.fn().mockResolvedValue([]),
+  continueInChat: vi.fn(),
 }));
 
 vi.mock('../../api/inbox', () => ({
@@ -20,6 +21,7 @@ vi.mock('../../api/inbox', () => ({
     markRead,
     markUnread,
     markAllRead,
+    continueInChat,
   },
 }));
 
@@ -68,6 +70,12 @@ describe('InboxPage', () => {
     markRead.mockResolvedValue(1);
     markUnread.mockResolvedValue(1);
     markAllRead.mockResolvedValue(1);
+    continueInChat.mockResolvedValue({
+      status: 'ok',
+      sessionId: 'proactive_chat:1',
+      messageId: 1,
+      created: true,
+    });
     listInbox.mockResolvedValue(inboxResult([item()]));
   });
 
@@ -157,6 +165,24 @@ describe('InboxPage', () => {
     expect(await screen.findByRole('button', { name: '已加入自选' })).toBeDisabled();
   });
 
+  it('continues a proactive message in the Ask-stock chat session', async () => {
+    const router = createMemoryRouter(
+      [
+        { path: '/inbox', element: <InboxPage /> },
+        { path: '/chat', element: <div data-testid="chat-route" /> },
+      ],
+      { initialEntries: ['/inbox'] },
+    );
+    render(<RouterProvider router={router} />);
+
+    fireEvent.click(await screen.findByTestId('inbox-item-1'));
+    fireEvent.click(await screen.findByRole('button', { name: '继续追问' }));
+
+    await waitFor(() => expect(continueInChat).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat'));
+    expect(router.state.location.search).toBe('?session=proactive_chat%3A1');
+  });
+
   it('adds a fund message using the fund marker', async () => {
     listInbox.mockResolvedValue(inboxResult([
       item({
@@ -226,5 +252,31 @@ describe('InboxPage', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '全部已读' }));
     await waitFor(() => expect(markAllRead).toHaveBeenCalledTimes(1));
+  });
+
+  it('renders monitor plan messages in the overview and list', async () => {
+    const monitor = item({
+      id: 4,
+      type: 'monitor',
+      typeLabel: '监控计划',
+      title: '宁德时代监控',
+      content: '## 监控计划命中\n\n- **300750** · 价格下穿 180（当前 179，阈值 180）· 代码 300750',
+      stockCode: '300750',
+    });
+    listInbox.mockResolvedValue(inboxResult([monitor], {
+      total: 1,
+      unread: 1,
+      byType: { monitor: { total: 1, unread: 1 } },
+    }));
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InboxPage />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('宁德时代监控')).toBeInTheDocument();
+    const overview = screen.getByRole('region', { name: '消息概览' });
+    expect(within(overview).getByRole('button', { name: /监控计划/ })).toBeInTheDocument();
   });
 });

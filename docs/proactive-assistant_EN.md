@@ -1,6 +1,6 @@
 # Proactive Assistant Overview
 
-The DSA proactive assistant consists of four layers. Their output goes to the
+The DSA proactive assistant consists of the following capabilities. Their output goes to the
 proactive inbox in the top-right bell and is optionally pushed through the
 configured notification channels:
 
@@ -10,10 +10,11 @@ configured notification channels:
 | Event alerts | `event` | Alerts / floating loss / large moves / volume spikes / MA20 breakdown | [event-driven-agent_EN.md](event-driven-agent_EN.md) |
 | Weekly review | `weekly` | Every Friday 15:30 (configurable) | [risk-profile-and-weekly-review_EN.md](risk-profile-and-weekly-review_EN.md) |
 | Opportunity scan | `opportunity` | Default 08:45/15:45 | [opportunity-scan_EN.md](opportunity-scan_EN.md) |
+| Monitor plan | `monitor` | Natural-language condition monitoring on a schedule | [scheduled-tasks.md](scheduled-tasks.md#自然语言监控计划) |
 
 ## Messages
 
-Proactive alerts, periodic reviews, opportunity scans and scheduled task results
+Proactive alerts, periodic reviews, opportunity scans, scheduled task and monitor plan results
 are unified in the Messages module (sidebar "Messages" / top-right bell), without
 using chat sessions:
 
@@ -21,14 +22,17 @@ using chat sessions:
   "View all messages" navigates to the dedicated `/inbox` page instead of opening
   a full-screen drawer or detail dialog;
 - `/inbox` starts with an overview showing total/unread counts and per-type
-  (events / opportunities / scheduled / weekly / daily brief) cards that act as
+  (events / monitor plans / opportunities / scheduled / weekly / daily brief) cards that act as
   filters;
 - The list is ordered by time with type, title, preview, time and unread state,
   with all/unread toggle, type filters and pagination;
 - The list uses the full page width; selecting a message opens a right-side
   detail drawer with the full Markdown, marks it read automatically and allows
-  marking it unread; event messages with a stock code offer one-click "Add to
-  watchlist"; OTC fund messages are recognized as `fund:<6-digit code>` and
+  marking it unread; the detail view offers "Continue in chat", which seeds a
+  deduplicated Ask-stock conversation (`proactive_chat:<id>`, title "Proactive
+  alert · <title>") with the message as an assistant turn plus proactive
+  metadata, evidence and stock context, then navigates to `/chat?session=...`;
+  event and monitor-plan messages with a stock code offer one-click "Add to watchlist"; OTC fund messages are recognized as `fund:<6-digit code>` and
   added to the watchlist under that marker, while unrelated parenthetical terms
   in the body are not mistaken for symbols. The full list is no longer a
   full-screen modal; only the message detail uses a side drawer;
@@ -40,8 +44,7 @@ using chat sessions:
 - Rule-based alert triggers remain on the Alerts page, while proactive reminders
   and task results live in Messages.
 
-Proactive messages are no longer written into chat sessions; chat history only
-contains conversations between the user and the assistant.
+Proactive messages stay stored in `proactive_messages` and are not written into chat sessions automatically. Clicking "Continue in chat" creates or reuses a `proactive_chat:<id>` conversation once and copies the message in as an assistant turn with `proactive` metadata, evidence and stock context for follow-up questions.
 
 API:
 
@@ -51,6 +54,7 @@ GET  /api/v1/inbox/unread-count
 POST /api/v1/inbox/read
 POST /api/v1/inbox/unread
 POST /api/v1/inbox/read-all
+POST /api/v1/inbox/messages/{id}/chat            # create/reuse an Ask-stock session seeded with this message
 ```
 
 ## Shared capabilities

@@ -907,6 +907,28 @@ class ScheduledTaskRun(Base):
     finished_at = Column(DateTime, nullable=True)
 
 
+class MonitorPlanStateRecord(Base):
+    """Per-condition/target cooldown state for natural-language monitor plans."""
+
+    __tablename__ = 'monitor_plan_states'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(Integer, index=True, nullable=False)
+    condition_key = Column(String(128), nullable=False)
+    target = Column(String(64), nullable=False, index=True)
+    last_triggered_at = Column(DateTime, nullable=True)
+    cooldown_until = Column(DateTime, nullable=True, index=True)
+    last_status = Column(String(20), nullable=True)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            'task_id', 'condition_key', 'target',
+            name='uix_monitor_plan_state_task_condition_target',
+        ),
+    )
+
+
 class ConversationSummary(Base):
     """Rolling summary for visible Agent chat history."""
 
@@ -5073,8 +5095,116 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             if task is None:
                 return False
             session.execute(delete(ScheduledTaskRun).where(ScheduledTaskRun.task_id == int(task_id)))
+            session.execute(
+                delete(MonitorPlanStateRecord).where(MonitorPlanStateRecord.task_id == int(task_id))
+            )
             session.delete(task)
             return True
+
+    def get_monitor_plan_state(
+        self,
+        task_id: int,
+        condition_key: str,
+        target: str,
+    ) -> Optional[Dict[str, Any]]:
+        with self.session_scope() as session:
+            row = session.execute(
+                select(MonitorPlanStateRecord).where(
+                    MonitorPlanStateRecord.task_id == int(task_id),
+                    MonitorPlanStateRecord.condition_key == str(condition_key),
+                    MonitorPlanStateRecord.target == str(target),
+                ).limit(1)
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            return {
+                "id": int(row.id),
+                "task_id": int(row.task_id),
+                "condition_key": row.condition_key,
+                "target": row.target,
+                "last_triggered_at": row.last_triggered_at.isoformat() if row.last_triggered_at else None,
+                "cooldown_until": row.cooldown_until.isoformat() if row.cooldown_until else None,
+                "last_status": row.last_status,
+            }
+
+    def upsert_monitor_plan_state(
+        self,
+        *,
+        task_id: int,
+        condition_key: str,
+        target: str,
+        last_triggered_at: Optional[datetime] = None,
+        cooldown_until: Optional[datetime] = None,
+        last_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        def _write(session: Session) -> Dict[str, Any]:
+            row = session.execute(
+                select(MonitorPlanStateRecord).where(
+                    MonitorPlanStateRecord.task_id == int(task_id),
+                    MonitorPlanStateRecord.condition_key == str(condition_key),
+                    MonitorPlanStateRecord.target == str(target),
+                ).limit(1)
+            ).scalar_one_or_none()
+            if row is None:
+                row = MonitorPlanStateRecord(
+                    task_id=int(task_id),
+                    condition_key=str(condition_key),
+                    target=str(target),
+                )
+                session.add(row)
+            if last_triggered_at is not None:
+                row.last_triggered_at = last_triggered_at
+            if cooldown_until is not None:
+                row.cooldown_until = cooldown_until
+            if last_status is not None:
+                row.last_status = str(last_status)
+            session.flush()
+            return {
+                "id": int(row.id),
+                "task_id": int(row.task_id),
+                "condition_key": row.condition_key,
+                "target": row.target,
+                "last_triggered_at": row.last_triggered_at.isoformat() if row.last_triggered_at else None,
+                "cooldown_until": row.cooldown_until.isoformat() if row.cooldown_until else None,
+                "last_status": row.last_status,
+            }
+
+        return self._run_write_transaction(
+            f"upsert_monitor_plan_state[{task_id}:{condition_key}:{target}]",
+            _write,
+        )
+
+    def delete_monitor_plan_states(self, task_id: int) -> int:
+        with self.session_scope() as session:
+            result = session.execute(
+                delete(MonitorPlanStateRecord).where(MonitorPlanStateRecord.task_id == int(task_id))
+            )
+            return int(result.rowcount or 0)
+
+    def prune_monitor_plan_states(
+        self,
+        task_id: int,
+        *,
+        known_condition_keys: Iterable[str],
+        valid_pairs: Iterable[Tuple[str, str]],
+    ) -> int:
+        """Remove cooldown rows for targets no longer present in known scopes."""
+        known_keys = {str(key) for key in known_condition_keys if key}
+        valid = {(str(key), str(target)) for key, target in valid_pairs if key and target}
+        if not known_keys:
+            return 0
+        with self.session_scope() as session:
+            rows = session.execute(
+                select(MonitorPlanStateRecord).where(
+                    MonitorPlanStateRecord.task_id == int(task_id),
+                )
+            ).scalars().all()
+            removed = 0
+            for row in rows:
+                if row.condition_key in known_keys and (row.condition_key, row.target) not in valid:
+                    session.delete(row)
+                    removed += 1
+            return removed
 
     def list_scheduled_tasks(self, *, enabled_only: bool = False) -> List[Dict[str, Any]]:
         with self.session_scope() as session:

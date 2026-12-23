@@ -380,6 +380,16 @@ describe('ChatPage', () => {
     expect(screen.queryByTestId('session-unread-dot-session-1')).not.toBeInTheDocument();
   });
 
+  it('opens the linked Ask-stock session requested by the inbox continue link', async () => {
+    render(
+      <MemoryRouter initialEntries={['/chat?session=proactive_chat%3A1']}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(mockSwitchSession).toHaveBeenCalledWith('proactive_chat:1'));
+  });
+
   it('lets the user stop an active Codex analysis from the existing Chat composer', async () => {
     mockGetStatus.mockResolvedValueOnce({
       backend: 'codex_app_server',

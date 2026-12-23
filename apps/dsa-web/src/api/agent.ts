@@ -90,6 +90,8 @@ export interface ChatMessageMetadata {
   action_tasks?: unknown[];
   /** 回答依据（工具调用来源、时间戳、数据缺失提示）；由 store 校验映射。 */
   evidence?: unknown;
+  /** 主动提醒转入问股会话时的来源信息。 */
+  proactive?: unknown;
   /** Deep Research 持久化消息标记。 */
   research?: boolean;
   /** Deep Research 子问题来源。 */

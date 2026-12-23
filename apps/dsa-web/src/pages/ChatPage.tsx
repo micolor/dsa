@@ -6,6 +6,7 @@ import {
   Activity,
   ArrowRight,
   ArrowUp,
+  Bell,
   Brain,
   CalendarClock,
   Check,
@@ -656,6 +657,8 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   const [copiedMessages, setCopiedMessages] = useState<Set<string>>(new Set());
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
   const [sessionMessagesLoading, setSessionMessagesLoading] = useState(false);
+  const [initialSessionLoaded, setInitialSessionLoaded] = useState(false);
+  const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
   // 置顶 / 重命名等会话级操作的错误（通过全局 toast 展示）。
   const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [pendingRenameSession, setPendingRenameSession] = useState<{ id: string; title: string } | null>(null);
@@ -1190,6 +1193,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setSessionMessagesLoading(true);
     void Promise.resolve(loadInitialSession()).finally(() => {
       setSessionMessagesLoading(false);
+      setInitialSessionLoaded(true);
     });
   }, [loadInitialSession]);
 
@@ -1456,6 +1460,13 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
     setSidebarOpen(false);
   }, [requestScrollToBottom, sessionId, switchSession, clearAllCopyTimers]);
 
+  useEffect(() => {
+    if (!pendingSessionId || !initialSessionLoaded) return;
+    handleSwitchSession(pendingSessionId);
+    void loadSessions();
+    setPendingSessionId(null);
+  }, [pendingSessionId, initialSessionLoaded, handleSwitchSession, loadSessions]);
+
   const handleSessionItemClick = useCallback((session: ChatSessionItem) => {
     const anchorMessageId = session.match_message_id ?? undefined;
     if (anchorMessageId !== undefined) {
@@ -1719,6 +1730,13 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
   // 让它跑这段会把当前页面的查询串（筛选条件、分页等）一并清掉。
   useEffect(() => {
     if (isDock) return;
+    // 站内主动提醒「继续追问」通过 ?session= 打开对应的问股会话。
+    const requestedSessionId = (searchParams.get('session') || '').trim().slice(0, 120);
+    if (requestedSessionId) {
+      setPendingSessionId(requestedSessionId);
+      setSearchParams({}, { replace: true });
+      return;
+    }
     // 设置页「问助手」等入口可以通过 ?prompt= 预填问题，但不自动发送：
     // 用户仍有编辑和确认的机会，避免 URL 参数直接触发一次模型调用。
     const prompt = (searchParams.get('prompt') || '').trim().slice(0, 2000);
@@ -3567,8 +3585,20 @@ const ChatPage: React.FC<ChatPageProps> = ({ variant = 'page' }) => {
                         : 'flex-1 chat-message-ai'
                     )}
                   >
-                    {msg.role === 'assistant' && (skillLabel || msg.backend || msg.research) && (
+                    {msg.role === 'assistant' && (skillLabel || msg.backend || msg.research || msg.proactive) && (
                       <div className="mb-2 flex flex-wrap gap-2">
+                        {msg.proactive ? (
+                          <Badge
+                            variant="warning"
+                            className="chat-skill-badge shadow-none"
+                            aria-label={t('chat.proactiveBadge')}
+                          >
+                            <Bell className="w-3 h-3" aria-hidden="true" />
+                            {msg.proactive.typeLabel
+                              ? `${t('chat.proactiveBadge')} · ${msg.proactive.typeLabel}`
+                              : t('chat.proactiveBadge')}
+                          </Badge>
+                        ) : null}
                         {msg.research ? (
                           <Badge
                             variant="info"

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 监控计划评估结果与执行稳定性：区分 `skipped` / `degraded` / `failed`，空目标、超时与数据不可用不再误报“监控正常”，运行摘要与任务页展示跳过/降级/失败/超时统计；技术指标支持 `trigger_mode="state"` 并按穿越/状态语义生成说明与提示词；监控计划改由后台任务队列执行，增加 60 秒总评估预算、硬超时隔离与同计划共享行情/日线/持仓缓存；修正价格条件文案、单股监控交易日历推断与失效冷却状态清理
+- [新功能] 自然语言监控计划：定时任务新增 `monitor_plan` 类型，问股可把“盯盘/监控某只股票、自选或持仓，满足条件时提醒我”解析为可重复执行的确定性计划；支持单股、自选、持仓范围，复用告警规则的价量/技术指标/事件条件，支持 `match_mode=any|all`、按条件与目标冷却（`monitor_plan_states`）、站内消息与主动推送；新增 `AlertService.evaluate_definition` 不落 `alert_rules` 的评估入口，定时任务运行记录写入 `summary.monitor_plan`，任务页支持查看摘要、编辑条件 JSON 与配置冷却时间
+- [改进] 站内消息新增「监控计划」类型（`monitor`）：消息概览可按监控计划筛选，详情继续追问会携带监控计划上下文，关联股票支持一键加入自选；同步更新问股意图路由（监控/盯盘/盯着）、系统提示词、工具说明、中英文文档与测试
+- [改进] 主动提醒接入问股会话：站内消息详情新增「继续追问」，`POST /api/v1/inbox/messages/{message_id}/chat` 按消息 ID 幂等创建/复用 `proactive_chat:<id>` 会话，将日报/事件/周复盘/机会/定时任务结果作为助手消息写入并附带 `proactive` 元数据、回答依据与标的上下文，前端跳转 `/chat?session=...` 后在会话中显示「主动提醒」徽标并可直接追问；同步 `docs/proactive-assistant.md`、`docs/proactive-assistant_EN.md`、`docs/full-guide.md` 与重新生成的 `docs/architecture/api_spec.json`
 - [改进] 模拟盘买入策略收紧：选股自动买入新增 `PAPER_SCREENING_MIN_LLM_SCORE`（默认 80，缺少 `llm_score` 或低于阈值不自动买入）；新增 `PAPER_MAX_POSITIONS`（默认 5，达到上限的新开仓记 `max_positions`，加仓不受限）与 `PAPER_STOP_LOSS_COOLDOWN_DAYS`（默认 7，同一股票止损后冷却期内禁止重开记 `stop_loss_cooldown`）。三项配置已注册到 Web 设置页并补中英文说明，模拟盘记录补齐两个新 disposition 的中英文标签，同步 `.env.example`、`docs/full-guide.md` 与模拟盘优化说明
 - [修复] 模拟盘并发记账丢现金：`paper_daily_valuation` 与 `paper_auto_trade` 同刻触发时，两者在等待账户写锁前读取到的账户快照可能已过期，后写入者用旧 `cash` 覆盖对方更新，导致止损卖出回款丢失并把当日净值打成约 -15%。现 `process_signal`、`run_daily_valuation`、`backfill_history` 均在拿到账户写锁后重新读取账户再计算与写回，并补充并发覆盖回归测试
 - [修复] 基金加入自选后的历史与报告联动：自选列表按 `fund:<6位>` 补查场外基金体检报告（避免基金行只显示 `fund:0... 暂无数据`），`/api/v1/history?stock_code=fund:<6位>` 可匹配历史表中裸 6 位基金记录并限定 `report_type=fund`；基金报告详情中的加入/移除自选、重新分析、追问与历史趋势统一使用规范 `fund:` 标识，修复基金报告页按裸 6 位代码误走股票路径的问题

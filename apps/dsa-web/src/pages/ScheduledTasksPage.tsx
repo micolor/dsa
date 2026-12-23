@@ -32,12 +32,14 @@ const TYPE_OPTIONS: ScheduledTaskType[] = [
   'data_refresh',
   'backtest',
   'agent_prompt',
+  'monitor_plan',
 ];
 
 const STATUS_TONE: Record<string, string> = {
   scheduled: 'text-secondary-text',
   submitted: 'text-primary',
   success: 'text-success',
+  degraded: 'text-warning',
   failed: 'text-danger',
   skipped: 'text-muted-text',
   missed: 'text-warning',
@@ -47,6 +49,9 @@ const STATUS_TONE: Record<string, string> = {
 type CycleUnit = 'minute' | 'hour' | 'day';
 type AgentTemplate = 'custom' | 'paper_review' | 'reminder_digest';
 type AgentAutonomy = 'advisory' | 'auto_paper';
+type MonitorTargetScope = 'single_symbol' | 'watchlist' | 'portfolio_holdings';
+type MonitorMatchMode = 'any' | 'all';
+const MONITOR_CONDITIONS_EXAMPLE = '[{"alert_type":"price_cross","parameters":{"direction":"below","price":180}}]';
 
 type FormState = {
   name: string;
@@ -77,6 +82,12 @@ type FormState = {
   autonomy: AgentAutonomy;
   timeoutSeconds: string;
   maxSteps: string;
+  monitorDescription: string;
+  monitorTargetScope: MonitorTargetScope;
+  monitorTarget: string;
+  monitorConditionsJson: string;
+  monitorMatchMode: MonitorMatchMode;
+  monitorCooldownMinutes: string;
 };
 
 const DEFAULT_FORM: FormState = {
@@ -108,6 +119,12 @@ const DEFAULT_FORM: FormState = {
   autonomy: 'advisory',
   timeoutSeconds: '180',
   maxSteps: '10',
+  monitorDescription: '',
+  monitorTargetScope: 'single_symbol',
+  monitorTarget: '',
+  monitorConditionsJson: MONITOR_CONDITIONS_EXAMPLE,
+  monitorMatchMode: 'any',
+  monitorCooldownMinutes: '240',
 };
 
 function cycleForTask(task: ScheduledTask): Pick<FormState, 'cycleValue' | 'cycleUnit'> {
@@ -158,10 +175,41 @@ function buildForm(task?: ScheduledTask): FormState {
     autonomy: payload.autonomy === 'auto_paper' ? 'auto_paper' : 'advisory',
     timeoutSeconds: String(payload.timeout_seconds ?? 180),
     maxSteps: String(payload.max_steps ?? 10),
+    monitorDescription: String(payload.description ?? ''),
+    monitorTargetScope: (['single_symbol', 'watchlist', 'portfolio_holdings'].includes(String(payload.target_scope))
+      ? payload.target_scope
+      : 'single_symbol') as MonitorTargetScope,
+    monitorTarget: String(payload.target ?? ''),
+    monitorConditionsJson: JSON.stringify(Array.isArray(payload.conditions) ? payload.conditions : [], null, 2),
+    monitorMatchMode: payload.match_mode === 'all' ? 'all' : 'any',
+    monitorCooldownMinutes: String(payload.cooldown_minutes ?? 240),
   };
 }
 
+function parseMonitorConditions(raw: string): { conditions: unknown[] | null; error: boolean } {
+  try {
+    const parsed: unknown = JSON.parse(raw || '[]');
+    if (!Array.isArray(parsed)) return { conditions: null, error: true };
+    return { conditions: parsed, error: false };
+  } catch {
+    return { conditions: null, error: true };
+  }
+}
+
 function buildPayload(form: FormState): Record<string, unknown> {
+  if (form.taskType === 'monitor_plan') {
+    const parsed = parseMonitorConditions(form.monitorConditionsJson);
+    return {
+      description: form.monitorDescription.trim(),
+      target_scope: form.monitorTargetScope,
+      target: form.monitorTarget.trim(),
+      conditions: parsed.conditions ?? [],
+      match_mode: form.monitorMatchMode,
+      cooldown_minutes: Number(form.monitorCooldownMinutes) || 240,
+      inbox: form.inbox,
+      notify: form.notify,
+    };
+  }
   if (form.taskType === 'agent_task') {
     return {
       template: form.template,
@@ -271,7 +319,27 @@ const ScheduledTasksPage: React.FC = () => {
     if (type === 'data_refresh') return text.typeDataRefresh;
     if (type === 'paper_auto_trade') return text.typePaperAutoTrade;
     if (type === 'backtest') return text.typeBacktest;
+    if (type === 'monitor_plan') return text.typeMonitorPlan;
     return text.typeAgentPrompt;
+  };
+
+  const monitorScopeLabel = (scope: MonitorTargetScope): string => {
+    if (scope === 'watchlist') return text.monitorScopeWatchlist;
+    if (scope === 'portfolio_holdings') return text.monitorScopePortfolio;
+    return text.monitorScopeSingle;
+  };
+
+  const monitorPlanSummary = (task: ScheduledTask): string => {
+    const payload = task.payload || {};
+    const scope = (['single_symbol', 'watchlist', 'portfolio_holdings'].includes(String(payload.target_scope))
+      ? payload.target_scope
+      : 'single_symbol') as MonitorTargetScope;
+    const target = scope === 'single_symbol' ? String(payload.target || '').trim() : '';
+    const scopeText = target ? `${monitorScopeLabel(scope)} ${target}` : monitorScopeLabel(scope);
+    const conditionCount = Array.isArray(payload.conditions) ? payload.conditions.length : 0;
+    return text.monitorPlanSummary
+      .replace('{scope}', scopeText)
+      .replace('{count}', String(conditionCount));
   };
 
   const templateLabel = (template: AgentTemplate): string => {
@@ -285,6 +353,7 @@ const ScheduledTasksPage: React.FC = () => {
       scheduled: text.statusScheduled,
       submitted: text.statusSubmitted,
       success: text.statusSuccess,
+      degraded: text.statusDegraded,
       failed: text.statusFailed,
       skipped: text.statusSkipped,
       missed: text.statusMissed,
@@ -364,6 +433,27 @@ const ScheduledTasksPage: React.FC = () => {
     ) {
       setNotice(language === 'en' ? 'Prompt must be at least 5 characters' : '助手指令至少 5 个字符');
       return;
+    }
+    if (input.taskType === 'monitor_plan') {
+      if (form.monitorTargetScope === 'single_symbol' && !form.monitorTarget.trim()) {
+        setNotice(text.monitorTargetRequired);
+        return;
+      }
+      const parsed = parseMonitorConditions(form.monitorConditionsJson);
+      if (parsed.error || !parsed.conditions || parsed.conditions.length === 0) {
+        setNotice(text.monitorConditionsInvalid);
+        return;
+      }
+      const cooldown = Number(form.monitorCooldownMinutes);
+      if (!Number.isFinite(cooldown) || cooldown < 1 || cooldown > 10080) {
+        setNotice(text.monitorCooldownHint);
+        return;
+      }
+      if (!form.inbox && !form.notify) {
+        setNotice(text.monitorRequiredHint);
+        return;
+      }
+      input.payload = buildPayload(form);
     }
     setSaving(true);
     try {
@@ -540,6 +630,12 @@ const ScheduledTasksPage: React.FC = () => {
                         </span>
                       ) : null}
                     </div>
+                    {task.taskType === 'monitor_plan' ? (
+                      <p className="mt-1.5 text-[11px] leading-relaxed text-secondary-text">
+                        {monitorPlanSummary(task)}
+                        {task.payload?.description ? ` · ${String(task.payload.description)}` : ''}
+                      </p>
+                    ) : null}
                     {task.lastMessage ? (
                       <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-muted-text">
                         {task.lastMessage}
@@ -626,7 +722,14 @@ const ScheduledTasksPage: React.FC = () => {
               label={text.type}
               value={form.taskType}
               options={TYPE_OPTIONS.map((type) => ({ value: type, label: typeLabel(type) }))}
-              onChange={(value) => updateForm('taskType', value as ScheduledTaskType)}
+              onChange={(value) => {
+                const next = value as ScheduledTaskType;
+                setForm((current) => ({
+                  ...current,
+                  taskType: next,
+                  ...(next === 'monitor_plan' ? { notify: true, inbox: true } : {}),
+                }));
+              }}
             />
             <Select
               label={text.scheduleMode}
@@ -790,6 +893,92 @@ const ScheduledTasksPage: React.FC = () => {
                 </label>
                 <p className="text-[11px] leading-relaxed text-muted-text sm:col-span-2">{text.budgetHint}</p>
               </div>
+              <div className="flex flex-wrap gap-4">
+                <label className="flex items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={form.inbox}
+                    onChange={(event) => updateForm('inbox', event.target.checked)}
+                  />
+                  {text.inbox}
+                </label>
+                <label className="flex items-center gap-2 text-sm text-foreground">
+                  <input
+                    type="checkbox"
+                    checked={form.notify}
+                    onChange={(event) => updateForm('notify', event.target.checked)}
+                  />
+                  {text.notify}
+                </label>
+              </div>
+            </div>
+          ) : null}
+
+          {form.taskType === 'monitor_plan' ? (
+            <div className="space-y-3">
+              <label className="block text-sm">
+                <span className="mb-1 block font-medium text-foreground">{text.monitorDescription}</span>
+                <input
+                  value={form.monitorDescription}
+                  onChange={(event) => updateForm('monitorDescription', event.target.value)}
+                  placeholder={text.monitorDescription}
+                  className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                />
+              </label>
+              <Select
+                label={text.monitorTargetScope}
+                value={form.monitorTargetScope}
+                options={[
+                  { value: 'single_symbol', label: text.monitorScopeSingle },
+                  { value: 'watchlist', label: text.monitorScopeWatchlist },
+                  { value: 'portfolio_holdings', label: text.monitorScopePortfolio },
+                ]}
+                onChange={(value) => updateForm('monitorTargetScope', value as MonitorTargetScope)}
+              />
+              {form.monitorTargetScope !== 'watchlist' ? (
+                <label className="block text-sm">
+                  <span className="mb-1 block font-medium text-foreground">{text.monitorTarget}</span>
+                  <input
+                    value={form.monitorTarget}
+                    onChange={(event) => updateForm('monitorTarget', event.target.value)}
+                    placeholder={form.monitorTargetScope === 'single_symbol' ? '600519 / AAPL / HK00700' : 'all'}
+                    className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                  />
+                  <span className="mt-1 block text-[11px] text-muted-text">{text.monitorTargetHint}</span>
+                </label>
+              ) : null}
+              <Select
+                label={text.monitorMatchMode}
+                value={form.monitorMatchMode}
+                options={[
+                  { value: 'any', label: text.monitorMatchAny },
+                  { value: 'all', label: text.monitorMatchAll },
+                ]}
+                onChange={(value) => updateForm('monitorMatchMode', value as MonitorMatchMode)}
+              />
+              <label className="block text-sm">
+                <span className="mb-1 block font-medium text-foreground">{text.monitorConditions}</span>
+                <textarea
+                  value={form.monitorConditionsJson}
+                  onChange={(event) => updateForm('monitorConditionsJson', event.target.value)}
+                  placeholder={text.monitorConditionsExample}
+                  rows={5}
+                  className="w-full rounded-lg border border-border/60 bg-background/50 px-3 py-2 font-mono text-xs text-foreground"
+                />
+                <span className="mt-1 block text-[11px] text-muted-text">{text.monitorConditionsHint}</span>
+              </label>
+              <label className="block text-sm">
+                <span className="mb-1 block font-medium text-foreground">{text.monitorCooldown}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={form.monitorCooldownMinutes}
+                  onChange={(event) => updateForm('monitorCooldownMinutes', event.target.value)}
+                  className="h-10 w-full rounded-lg border border-border/60 bg-background/50 px-3 text-sm text-foreground"
+                />
+                <span className="mt-1 block text-[11px] text-muted-text">{text.monitorCooldownHint}</span>
+              </label>
               <div className="flex flex-wrap gap-4">
                 <label className="flex items-center gap-2 text-sm text-foreground">
                   <input
@@ -1071,6 +1260,13 @@ const ScheduledTasksPage: React.FC = () => {
                 const budgetTimeout = run.summary?.budget?.timeoutSeconds ?? run.summary?.timeoutSeconds;
                 const budgetSteps = run.summary?.budget?.maxSteps ?? run.summary?.maxSteps;
                 const triggerLabel = run.triggerSource === 'schedule' ? text.triggerSchedule : text.triggerManual;
+                const monitorPlan = run.summary?.monitorPlan;
+                const monitorIssueCount = monitorPlan
+                  ? (monitorPlan.skipped ?? 0)
+                    + (monitorPlan.degraded ?? 0)
+                    + (monitorPlan.failed ?? 0)
+                    + (monitorPlan.timeouts ?? 0)
+                  : 0;
                 return (
                   <li
                     key={run.id}
@@ -1105,6 +1301,23 @@ const ScheduledTasksPage: React.FC = () => {
                           {text.historyBudget
                             .replace('{timeout}', String(budgetTimeout ?? '—'))
                             .replace('{steps}', String(budgetSteps ?? '—'))}
+                        </span>
+                      ) : null}
+                      {monitorPlan ? (
+                        <span>
+                          {text.historyMonitorSummary
+                            .replace('{evaluated}', String(monitorPlan.evaluated ?? 0))
+                            .replace('{triggered}', String(monitorPlan.triggered ?? 0))
+                            .replace('{suppressed}', String(monitorPlan.suppressed ?? 0))}
+                        </span>
+                      ) : null}
+                      {monitorPlan && monitorIssueCount > 0 ? (
+                        <span className="text-warning">
+                          {text.historyMonitorIssues
+                            .replace('{skipped}', String(monitorPlan.skipped ?? 0))
+                            .replace('{degraded}', String(monitorPlan.degraded ?? 0))
+                            .replace('{failed}', String(monitorPlan.failed ?? 0))
+                            .replace('{timeouts}', String(monitorPlan.timeouts ?? 0))}
                         </span>
                       ) : null}
                       {typeof run.summary?.toolCalls === 'number' ? (

@@ -21,6 +21,7 @@ TECHNICAL_ALERT_TYPES = frozenset({
 
 ABOVE_BELOW_DIRECTIONS = frozenset({"above", "below"})
 CROSS_DIRECTIONS = frozenset({"bullish_cross", "bearish_cross"})
+TRIGGER_MODES = frozenset({"cross", "state"})
 MAX_REQUESTED_DAYS = 365
 
 
@@ -45,10 +46,14 @@ def normalize_indicator_parameters(alert_type: str, parameters: Dict[str, Any]) 
     if not isinstance(parameters, dict):
         raise ValueError("parameters must be an object")
 
+    trigger_mode = _trigger_mode(parameters.get("trigger_mode"))
+    mode_fields = {"trigger_mode": trigger_mode} if trigger_mode != "cross" else {}
+
     if alert_type == "ma_price_cross":
         normalized = {
             "direction": _direction(parameters.get("direction"), ABOVE_BELOW_DIRECTIONS, default="above"),
             "window": _int_in_range(parameters.get("window"), "window", default=20),
+            **mode_fields,
         }
         return _ensure_required_bars_fetchable(alert_type, normalized)
     if alert_type == "rsi_threshold":
@@ -56,6 +61,7 @@ def normalize_indicator_parameters(alert_type: str, parameters: Dict[str, Any]) 
             "direction": _direction(parameters.get("direction"), ABOVE_BELOW_DIRECTIONS, default="above"),
             "period": _int_in_range(parameters.get("period"), "period", default=12),
             "threshold": _float_in_range(parameters.get("threshold"), "threshold", minimum=0.0, maximum=100.0),
+            **mode_fields,
         }
         return _ensure_required_bars_fetchable(alert_type, normalized)
     if alert_type == "macd_cross":
@@ -68,6 +74,7 @@ def normalize_indicator_parameters(alert_type: str, parameters: Dict[str, Any]) 
             "fast_period": fast_period,
             "slow_period": slow_period,
             "signal_period": _int_in_range(parameters.get("signal_period"), "signal_period", default=9),
+            **mode_fields,
         }
         return _ensure_required_bars_fetchable(alert_type, normalized)
     if alert_type == "kdj_cross":
@@ -76,6 +83,7 @@ def normalize_indicator_parameters(alert_type: str, parameters: Dict[str, Any]) 
             "period": _int_in_range(parameters.get("period"), "period", default=9),
             "k_period": _int_in_range(parameters.get("k_period"), "k_period", default=3),
             "d_period": _int_in_range(parameters.get("d_period"), "d_period", default=3),
+            **mode_fields,
         }
         return _ensure_required_bars_fetchable(alert_type, normalized)
     if alert_type == "cci_threshold":
@@ -83,6 +91,7 @@ def normalize_indicator_parameters(alert_type: str, parameters: Dict[str, Any]) 
             "direction": _direction(parameters.get("direction"), ABOVE_BELOW_DIRECTIONS, default="above"),
             "period": _int_in_range(parameters.get("period"), "period", default=14),
             "threshold": _finite_float(parameters.get("threshold"), "threshold"),
+            **mode_fields,
         }
         return _ensure_required_bars_fetchable(alert_type, normalized)
     raise ValueError(f"unsupported technical alert_type: {alert_type}")
@@ -213,6 +222,7 @@ def normalize_ohlcv(
 def _evaluate_ma(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> IndicatorEvaluation:
     window = int(params["window"])
     direction = str(params["direction"])
+    trigger_mode = _trigger_mode(params.get("trigger_mode"))
     series = df["close"].rolling(window=window).mean()
     latest = _latest_timestamp(df)
     prev_close, curr_close = float(df["close"].iloc[-2]), float(df["close"].iloc[-1])
@@ -222,12 +232,23 @@ def _evaluate_ma(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> I
 
     prev_delta = prev_close - prev_ma
     curr_delta = curr_close - curr_ma
-    triggered = _crossed_zero(prev_delta, curr_delta, direction)
-    message = (
-        f"{stock_code} close {curr_close:.4f} crossed {direction} MA{window} {curr_ma:.4f}"
-        if triggered
-        else f"{stock_code} close {curr_close:.4f} did not edge-cross {direction} MA{window} {curr_ma:.4f}"
-    )
+    if trigger_mode == "state":
+        triggered = (
+            (direction == "above" and curr_close >= curr_ma)
+            or (direction == "below" and curr_close <= curr_ma)
+        )
+        message = (
+            f"{stock_code} close {curr_close:.4f} is {direction} MA{window} {curr_ma:.4f}"
+            if triggered
+            else f"{stock_code} close {curr_close:.4f} is not {direction} MA{window} {curr_ma:.4f}"
+        )
+    else:
+        triggered = _crossed_zero(prev_delta, curr_delta, direction)
+        message = (
+            f"{stock_code} close {curr_close:.4f} crossed {direction} MA{window} {curr_ma:.4f}"
+            if triggered
+            else f"{stock_code} close {curr_close:.4f} did not edge-cross {direction} MA{window} {curr_ma:.4f}"
+        )
     return IndicatorEvaluation(
         status="triggered" if triggered else "not_triggered",
         observed_value=curr_close,
@@ -241,18 +262,30 @@ def _evaluate_rsi(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     period = int(params["period"])
     threshold = float(params["threshold"])
     direction = str(params["direction"])
+    trigger_mode = _trigger_mode(params.get("trigger_mode"))
     rsi = _calculate_rsi(df["close"], period)
     latest = _latest_timestamp(df)
     prev_value, curr_value = float(rsi.iloc[-2]), float(rsi.iloc[-1])
     if not all(isfinite(value) for value in (prev_value, curr_value)):
         return _indicator_unavailable("RSI", latest, threshold=threshold)
 
-    triggered = _crossed_threshold(prev_value, curr_value, threshold, direction)
-    message = (
-        f"{stock_code} RSI{period} {curr_value:.2f} crossed {direction} {threshold:.2f}"
-        if triggered
-        else f"{stock_code} RSI{period} {curr_value:.2f} did not edge-cross {direction} {threshold:.2f}"
-    )
+    if trigger_mode == "state":
+        triggered = (
+            (direction == "above" and curr_value >= threshold)
+            or (direction == "below" and curr_value <= threshold)
+        )
+        message = (
+            f"{stock_code} RSI{period} {curr_value:.2f} is {direction} {threshold:.2f}"
+            if triggered
+            else f"{stock_code} RSI{period} {curr_value:.2f} is not {direction} {threshold:.2f}"
+        )
+    else:
+        triggered = _crossed_threshold(prev_value, curr_value, threshold, direction)
+        message = (
+            f"{stock_code} RSI{period} {curr_value:.2f} crossed {direction} {threshold:.2f}"
+            if triggered
+            else f"{stock_code} RSI{period} {curr_value:.2f} did not edge-cross {direction} {threshold:.2f}"
+        )
     return IndicatorEvaluation(
         status="triggered" if triggered else "not_triggered",
         observed_value=curr_value,
@@ -267,6 +300,7 @@ def _evaluate_macd(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) ->
     slow_period = int(params["slow_period"])
     signal_period = int(params["signal_period"])
     direction = str(params["direction"])
+    trigger_mode = _trigger_mode(params.get("trigger_mode"))
     ema_fast = df["close"].ewm(span=fast_period, adjust=False).mean()
     ema_slow = df["close"].ewm(span=slow_period, adjust=False).mean()
     dif = ema_fast - ema_slow
@@ -277,12 +311,23 @@ def _evaluate_macd(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) ->
     if not all(isfinite(value) for value in (prev_delta, curr_delta)):
         return _indicator_unavailable("MACD", latest, threshold=0.0)
 
-    triggered = _crossed_cross_direction(prev_delta, curr_delta, direction)
-    message = (
-        f"{stock_code} MACD DIF/DEA {direction}: delta = {curr_delta:.4f}"
-        if triggered
-        else f"{stock_code} MACD delta {curr_delta:.4f} did not edge-cross {direction}"
-    )
+    if trigger_mode == "state":
+        triggered = (
+            (direction == "bullish_cross" and curr_delta >= 0)
+            or (direction == "bearish_cross" and curr_delta <= 0)
+        )
+        message = (
+            f"{stock_code} MACD DIF/DEA is {direction}: delta = {curr_delta:.4f}"
+            if triggered
+            else f"{stock_code} MACD DIF/DEA is not {direction}: delta = {curr_delta:.4f}"
+        )
+    else:
+        triggered = _crossed_cross_direction(prev_delta, curr_delta, direction)
+        message = (
+            f"{stock_code} MACD DIF/DEA {direction}: delta = {curr_delta:.4f}"
+            if triggered
+            else f"{stock_code} MACD delta {curr_delta:.4f} did not edge-cross {direction}"
+        )
     return IndicatorEvaluation(
         status="triggered" if triggered else "not_triggered",
         observed_value=curr_delta,
@@ -297,6 +342,7 @@ def _evaluate_kdj(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     k_period = int(params["k_period"])
     d_period = int(params["d_period"])
     direction = str(params["direction"])
+    trigger_mode = _trigger_mode(params.get("trigger_mode"))
     lowest_low = df["low"].rolling(window=period).min()
     highest_high = df["high"].rolling(window=period).max()
     denominator = highest_high - lowest_low
@@ -309,12 +355,23 @@ def _evaluate_kdj(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     if not all(isfinite(value) for value in (prev_delta, curr_delta)):
         return _indicator_unavailable("KDJ", latest, threshold=0.0)
 
-    triggered = _crossed_cross_direction(prev_delta, curr_delta, direction)
-    message = (
-        f"{stock_code} KDJ K/D {direction}: delta = {curr_delta:.4f}"
-        if triggered
-        else f"{stock_code} KDJ delta {curr_delta:.4f} did not edge-cross {direction}"
-    )
+    if trigger_mode == "state":
+        triggered = (
+            (direction == "bullish_cross" and curr_delta >= 0)
+            or (direction == "bearish_cross" and curr_delta <= 0)
+        )
+        message = (
+            f"{stock_code} KDJ K/D is {direction}: delta = {curr_delta:.4f}"
+            if triggered
+            else f"{stock_code} KDJ K/D is not {direction}: delta = {curr_delta:.4f}"
+        )
+    else:
+        triggered = _crossed_cross_direction(prev_delta, curr_delta, direction)
+        message = (
+            f"{stock_code} KDJ K/D {direction}: delta = {curr_delta:.4f}"
+            if triggered
+            else f"{stock_code} KDJ delta {curr_delta:.4f} did not edge-cross {direction}"
+        )
     return IndicatorEvaluation(
         status="triggered" if triggered else "not_triggered",
         observed_value=curr_delta,
@@ -328,6 +385,7 @@ def _evaluate_cci(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     period = int(params["period"])
     threshold = float(params["threshold"])
     direction = str(params["direction"])
+    trigger_mode = _trigger_mode(params.get("trigger_mode"))
     typical_price = (df["high"] + df["low"] + df["close"]) / 3
     tp_ma = typical_price.rolling(window=period).mean()
     mean_deviation = typical_price.rolling(window=period).apply(
@@ -340,12 +398,23 @@ def _evaluate_cci(stock_code: str, params: Dict[str, Any], df: pd.DataFrame) -> 
     if not all(isfinite(value) for value in (prev_value, curr_value)):
         return _indicator_unavailable("CCI", latest, threshold=threshold)
 
-    triggered = _crossed_threshold(prev_value, curr_value, threshold, direction)
-    message = (
-        f"{stock_code} CCI{period} {curr_value:.2f} crossed {direction} {threshold:.2f}"
-        if triggered
-        else f"{stock_code} CCI{period} {curr_value:.2f} did not edge-cross {direction} {threshold:.2f}"
-    )
+    if trigger_mode == "state":
+        triggered = (
+            (direction == "above" and curr_value >= threshold)
+            or (direction == "below" and curr_value <= threshold)
+        )
+        message = (
+            f"{stock_code} CCI{period} {curr_value:.2f} is {direction} {threshold:.2f}"
+            if triggered
+            else f"{stock_code} CCI{period} {curr_value:.2f} is not {direction} {threshold:.2f}"
+        )
+    else:
+        triggered = _crossed_threshold(prev_value, curr_value, threshold, direction)
+        message = (
+            f"{stock_code} CCI{period} {curr_value:.2f} crossed {direction} {threshold:.2f}"
+            if triggered
+            else f"{stock_code} CCI{period} {curr_value:.2f} did not edge-cross {direction} {threshold:.2f}"
+        )
     return IndicatorEvaluation(
         status="triggered" if triggered else "not_triggered",
         observed_value=curr_value,
@@ -363,6 +432,13 @@ def _ensure_required_bars_fetchable(alert_type: str, params: Dict[str, Any]) -> 
             f"but at most {MAX_REQUESTED_DAYS} days can be requested"
         )
     return params
+
+
+def _trigger_mode(value: Any) -> str:
+    mode = str(value or "cross").strip().lower()
+    if mode not in TRIGGER_MODES:
+        raise ValueError(f"invalid trigger_mode: {mode}")
+    return mode
 
 
 def _direction(value: Any, allowed: frozenset[str], *, default: str) -> str:
