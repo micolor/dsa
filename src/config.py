@@ -1353,6 +1353,8 @@ class Config:
     fundamental_cache_max_entries: int = 256
 
     # === Portfolio PR2: import/risk/fx settings ===
+    # 告警规则展开自选/持仓目标的最大数量；超过上限的部分以 degraded 标记，不静默丢弃
+    alert_expanded_target_limit: int = 300
     portfolio_risk_concentration_alert_pct: float = 35.0
     portfolio_risk_drawdown_alert_pct: float = 15.0
     portfolio_risk_stop_loss_alert_pct: float = 10.0
@@ -2646,6 +2648,13 @@ class Config:
                 256,
                 field_name='FUNDAMENTAL_CACHE_MAX_ENTRIES',
                 minimum=1,
+            ),
+            alert_expanded_target_limit=parse_env_int(
+                os.getenv('ALERT_EXPANDED_TARGET_LIMIT'),
+                300,
+                field_name='ALERT_EXPANDED_TARGET_LIMIT',
+                minimum=1,
+                maximum=1000,
             ),
             portfolio_risk_concentration_alert_pct=parse_env_float(
                 os.getenv('PORTFOLIO_RISK_CONCENTRATION_ALERT_PCT'),

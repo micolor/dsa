@@ -24,7 +24,13 @@ PORTFOLIO_ALERT_TYPES = frozenset({
     "portfolio_price_stale",
 })
 
+# Default cap kept for direct helper callers and legacy behavior.
 EXPANDED_TARGET_SOFT_CAP = 100
+# Evaluation is split into batches of this size so large watchlists/holdings
+# still make progress under a shared wall-clock budget.
+EXPANDED_TARGET_BATCH_SIZE = 100
+# Default cap used when no explicit config limit is supplied.
+EXPANDED_TARGET_DEFAULT_LIMIT = 300
 TARGET_RESULTS_LIMIT = 20
 DRY_RUN_TARGET_TIMEOUT_SECONDS = 10
 DRY_RUN_TOTAL_TIMEOUT_SECONDS = 30
@@ -131,11 +137,13 @@ def expand_symbol_targets(
     target: str,
     config: Any,
     portfolio_service: Optional[PortfolioService] = None,
+    max_targets: Optional[int] = None,
 ) -> tuple[List[ExpandedSymbolTarget], int]:
     """Expand watchlist or portfolio holdings into concrete, de-duplicated symbols.
 
-    Returns ``(targets, overflow_count)``. The returned targets are already capped
-    by ``EXPANDED_TARGET_SOFT_CAP``.
+    Returns ``(targets, overflow_count)``. When ``max_targets`` is supplied the
+    expanded list is capped to that limit (minimum 1); otherwise
+    ``EXPANDED_TARGET_SOFT_CAP`` is used for backward compatibility.
     """
 
     if target_scope == "watchlist":
@@ -148,8 +156,13 @@ def expand_symbol_targets(
         return [], 0
 
     unique = _dedupe_symbols(symbols)
-    overflow_count = max(0, len(unique) - EXPANDED_TARGET_SOFT_CAP)
-    capped = unique[:EXPANDED_TARGET_SOFT_CAP]
+    safe_limit = (
+        EXPANDED_TARGET_SOFT_CAP
+        if max_targets is None
+        else max(1, int(max_targets))
+    )
+    overflow_count = max(0, len(unique) - safe_limit)
+    capped = unique[:safe_limit]
     return [
         ExpandedSymbolTarget(symbol=symbol, display_target=f"{display_prefix} - {symbol}")
         for symbol in capped

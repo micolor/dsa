@@ -7,7 +7,9 @@ import asyncio
 import json
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,7 +33,8 @@ from src.services.alert_indicators import (
 from src.services.portfolio_alerts import (
     DRY_RUN_TARGET_TIMEOUT_SECONDS,
     DRY_RUN_TOTAL_TIMEOUT_SECONDS,
-    EXPANDED_TARGET_SOFT_CAP,
+    EXPANDED_TARGET_BATCH_SIZE,
+    EXPANDED_TARGET_DEFAULT_LIMIT,
     PORTFOLIO_ALERT_TYPES,
     SYMBOL_BATCH_TARGET_SCOPES,
     PortfolioRiskAlert,
@@ -93,8 +96,36 @@ NULLABLE_RULE_UPDATE_FIELDS = frozenset({"cooldown_policy", "notification_policy
 
 logger = logging.getLogger(__name__)
 
+
+class AlertEvaluationOverloadedError(RuntimeError):
+    """Raised when the shared alert evaluation queue is saturated."""
+
+
 class _AlertEvaluationExecutor(ThreadPoolExecutor):
-    """Process-lifetime executor that survives per-evaluation loop closes."""
+    """Bounded, observable process-lifetime executor for alert evaluations.
+
+    The executor survives per-evaluation loop closes, caps both worker threads
+    and queued work, and exposes counters so slow data sources cannot silently
+    pile up unbounded evaluations.
+    """
+
+    def __init__(
+        self,
+        max_workers: int = 8,
+        *,
+        max_queue: int = 32,
+        thread_name_prefix: str = "alert-eval",
+    ) -> None:
+        super().__init__(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
+        self._max_queue = max(1, int(max_queue))
+        self._stats_lock = threading.Lock()
+        self._queued = 0
+        self._active = 0
+        self._submitted = 0
+        self._completed = 0
+        self._failed = 0
+        self._rejected = 0
+        self._timed_out = 0
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         # ``BaseEventLoop.close()`` calls ``shutdown(wait=False)`` on its
@@ -102,14 +133,94 @@ class _AlertEvaluationExecutor(ThreadPoolExecutor):
         # closing one temporary loop must not retire it for later calls.
         return None
 
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        with self._stats_lock:
+            if self._queued >= self._max_queue:
+                self._rejected += 1
+                active = self._active
+                queued = self._queued
+                raise AlertEvaluationOverloadedError(
+                    f"alert evaluation executor overloaded "
+                    f"(active={active}, queued={queued}, max_queue={self._max_queue})"
+                )
+            self._queued += 1
+            self._submitted += 1
+
+        state = {"queued": True}
+
+        def _run_wrapped():
+            with self._stats_lock:
+                if state["queued"]:
+                    state["queued"] = False
+                    self._queued -= 1
+                self._active += 1
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException:
+                with self._stats_lock:
+                    self._failed += 1
+                raise
+            else:
+                with self._stats_lock:
+                    self._completed += 1
+                return result
+            finally:
+                with self._stats_lock:
+                    self._active -= 1
+
+        try:
+            future = super().submit(_run_wrapped)
+        except BaseException:
+            with self._stats_lock:
+                self._queued -= 1
+                self._submitted -= 1
+            raise
+
+        def _on_done(done: Future) -> None:
+            if done.cancelled():
+                with self._stats_lock:
+                    if state["queued"]:
+                        state["queued"] = False
+                        self._queued -= 1
+
+        future.add_done_callback(_on_done)
+        return future
+
+    def record_timeout(self, count: int = 1) -> None:
+        safe_count = max(0, int(count))
+        if not safe_count:
+            return
+        with self._stats_lock:
+            self._timed_out += safe_count
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            return {
+                "max_workers": self._max_workers,
+                "max_queue": self._max_queue,
+                "queued": self._queued,
+                "active": self._active,
+                "submitted": self._submitted,
+                "completed": self._completed,
+                "failed": self._failed,
+                "rejected": self._rejected,
+                "timed_out": self._timed_out,
+            }
+
 
 # Keep alert dry-runs / monitor plans off the event loop's default executor so
 # a timed-out data source cannot make ``asyncio.run`` wait for worker threads
-# at loop shutdown. The executor is shared and bounded to cap leaked calls.
+# at loop shutdown. The executor is shared, bounded and observable.
 _ALERT_EVALUATION_EXECUTOR = _AlertEvaluationExecutor(
     max_workers=8,
+    max_queue=32,
     thread_name_prefix="alert-eval",
 )
+
+
+def get_alert_evaluation_runtime_status() -> Dict[str, Any]:
+    """Return a read-only snapshot of the shared alert evaluation executor."""
+    return _ALERT_EVALUATION_EXECUTOR.snapshot()
 
 
 def _resolve_stock_trading_day_flags(
@@ -298,7 +409,7 @@ class AlertService:
                     self._evaluate_rule(payloads[0].rule, monitor, daily_cache=None)
                 )
                 return self._dry_run_response_for_single(payloads[0], result, target_scope=row.target_scope)
-            results = self._run_coroutine(self._evaluate_runtime_payloads(payloads, monitor))
+            results = self._evaluate_payloads_in_batches(payloads, monitor)
             return aggregate_dry_run_results(rule_id, row.target_scope, results)
         except Exception as exc:
             sanitized_message = self._sanitize_text(str(exc) or "Alert evaluation failed")
@@ -378,12 +489,8 @@ class AlertService:
                 include_overflow_payload=True,
             )
             monitor = EventMonitor()
-            timeout_kwargs: Dict[str, Any] = {}
-            if timeout_seconds is not None:
-                timeout_kwargs = {
-                    "total_timeout_seconds": max(0.001, float(timeout_seconds)),
-                    "target_timeout_seconds": max(0.001, float(timeout_seconds)),
-                }
+            daily_cache = None
+            report_cache = None
             if shared_cache is not None:
                 cached_monitor = shared_cache.get("monitor")
                 if isinstance(cached_monitor, EventMonitor):
@@ -392,25 +499,20 @@ class AlertService:
                     shared_cache["monitor"] = monitor
                 daily_cache = shared_cache.setdefault("daily_cache", {})
                 report_cache = shared_cache.setdefault("report_cache", {})
-                coro = self._evaluate_runtime_payloads(
-                    payloads,
-                    monitor,
-                    daily_cache=daily_cache,
-                    report_cache=report_cache,
-                    **timeout_kwargs,
-                )
-            elif timeout_kwargs:
-                coro = self._evaluate_runtime_payloads(payloads, monitor, **timeout_kwargs)
-            else:
-                coro = self._evaluate_runtime_payloads(payloads, monitor)
-            results = self._run_coroutine(coro)
+            results = self._evaluate_payloads_in_batches(
+                payloads,
+                monitor,
+                daily_cache=daily_cache,
+                report_cache=report_cache,
+                timeout_seconds=timeout_seconds,
+            )
             return aggregate_dry_run_results(
                 0,
                 fields["target_scope"],
                 results,
-                # One extra slot keeps the overflow marker visible alongside
-                # all capped targets.
-                target_limit=EXPANDED_TARGET_SOFT_CAP + 1,
+                # Keep the overflow marker and all per-target outcomes visible
+                # to the monitor plan summary.
+                target_limit=max(1, len(results)),
             )
         except Exception as exc:
             sanitized_message = self._sanitize_text(str(exc) or "Alert evaluation failed")
@@ -460,6 +562,100 @@ class AlertService:
             return await asyncio.to_thread(evaluate_event_alert, rule, cache=daily_cache)
         return self._evaluation_error(rule, f"unsupported runtime alert type: {rule.alert_type}")
 
+    @staticmethod
+    def _timeout_payload_results(
+        payloads: List[RuntimeAlertPayload],
+        message: str = "dry-run evaluation timed out",
+    ) -> List[Dict[str, Any]]:
+        return [
+            {
+                "target": payload.effective_target,
+                "display_target": payload.display_target,
+                "status": "not_triggered",
+                "record_status": "skipped",
+                "triggered": False,
+                "observed_value": None,
+                "threshold": None,
+                "message": message,
+            }
+            for payload in payloads
+        ]
+
+    def _evaluate_payloads_in_batches(
+        self,
+        payloads: List[RuntimeAlertPayload],
+        monitor: EventMonitor,
+        *,
+        daily_cache: Optional[Dict[Any, Any]] = None,
+        report_cache: Optional[Dict[Tuple[Optional[int], str], Any]] = None,
+        timeout_seconds: Optional[float] = None,
+        batch_size: int = EXPANDED_TARGET_BATCH_SIZE,
+    ) -> List[Dict[str, Any]]:
+        """Evaluate payloads in batches under one shared wall-clock budget.
+
+        Large watchlists/holdings are no longer silently truncated at the first
+        100 targets: each batch reuses the same caches, and once the overall
+        budget is exhausted the remaining payloads are returned as skipped
+        (timed out) so callers can surface an explicit degraded summary.
+        """
+        if not payloads:
+            return []
+        if daily_cache is None:
+            daily_cache = {}
+        if report_cache is None:
+            report_cache = {}
+        static_payloads = [
+            payload
+            for payload in payloads
+            if isinstance(payload.rule, StaticAlertEvaluation)
+        ]
+        runtime_payloads = [
+            payload
+            for payload in payloads
+            if not isinstance(payload.rule, StaticAlertEvaluation)
+        ]
+        total_budget = (
+            DRY_RUN_TOTAL_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else max(0.001, float(timeout_seconds))
+        )
+        deadline = time.monotonic() + total_budget
+        safe_batch_size = max(1, int(batch_size))
+        output: List[Dict[str, Any]] = []
+        for start in range(0, len(runtime_payloads), safe_batch_size):
+            batch = runtime_payloads[start:start + safe_batch_size]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                output.extend(self._timeout_payload_results(batch))
+                continue
+            batch_results = self._run_coroutine(
+                self._evaluate_runtime_payloads(
+                    batch,
+                    monitor,
+                    daily_cache=daily_cache,
+                    report_cache=report_cache,
+                    total_timeout_seconds=remaining,
+                    target_timeout_seconds=remaining,
+                )
+            )
+            output.extend(batch_results)
+        if static_payloads:
+            # Static markers (empty targets / overflow) are deterministic and
+            # must survive even when the runtime budget is exhausted.
+            output.extend(
+                self._run_coroutine(
+                    self._evaluate_runtime_payloads(
+                        static_payloads,
+                        monitor,
+                        daily_cache=daily_cache,
+                        report_cache=report_cache,
+                        total_timeout_seconds=DRY_RUN_TARGET_TIMEOUT_SECONDS,
+                        target_timeout_seconds=DRY_RUN_TARGET_TIMEOUT_SECONDS,
+                    )
+                )
+            )
+        return output
+
     async def _evaluate_runtime_payloads(
         self,
         payloads: List[RuntimeAlertPayload],
@@ -494,6 +690,7 @@ class AlertService:
                         timeout=target_timeout,
                     )
                 except asyncio.TimeoutError:
+                    _ALERT_EVALUATION_EXECUTOR.record_timeout()
                     logger.warning(
                         "[AlertService] evaluation timed out after %.2fs: type=%s target=%s",
                         target_timeout,
@@ -533,6 +730,7 @@ class AlertService:
         for task in pending:
             task.cancel()
         if pending:
+            _ALERT_EVALUATION_EXECUTOR.record_timeout(len(pending))
             await asyncio.gather(*pending, return_exceptions=True)
         output: List[Dict[str, Any]] = []
         for task in done:
@@ -1263,6 +1461,7 @@ class AlertService:
         *,
         config: Optional[Any] = None,
         include_overflow_payload: bool = True,
+        max_expanded_targets: Optional[int] = None,
     ) -> List[RuntimeAlertPayload]:
         data = self._serialize_rule_base(row)
         parent_key = self._semantic_key(
@@ -1284,10 +1483,18 @@ class AlertService:
 
                 config = get_config()
             try:
+                target_limit = max_expanded_targets
+                if target_limit is None:
+                    target_limit = getattr(
+                        config,
+                        "alert_expanded_target_limit",
+                        EXPANDED_TARGET_DEFAULT_LIMIT,
+                    )
                 targets, overflow_count = expand_symbol_targets(
                     target_scope=data["target_scope"],
                     target=data["target"],
                     config=config,
+                    max_targets=target_limit,
                 )
             except Exception as exc:
                 return [

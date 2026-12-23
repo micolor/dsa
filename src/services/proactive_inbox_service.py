@@ -239,10 +239,13 @@ class ProactiveInboxService:
                 "data_gaps": [],
             },
         }
+        symbol = self._extract_symbol(row, title, content)
         conversation_message_id, created = self.db.seed_proactive_conversation_message(
             session_id,
             content=f"> 主动提醒 · {label}\n\n{content}",
             metadata=metadata,
+            session_title=f"主动提醒 · {title}"[:120],
+            active_stock_code=symbol,
         )
         if not created:
             return {
@@ -251,10 +254,6 @@ class ProactiveInboxService:
                 "message_id": normalized_id,
                 "created": False,
             }
-        self.db.update_conversation_session_title(session_id, f"主动提醒 · {title}"[:120])
-        symbol = self._extract_symbol(row, title, content)
-        if symbol:
-            self.db.set_conversation_session_active_stock(session_id, symbol)
         return {
             "status": "ok",
             "session_id": session_id,

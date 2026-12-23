@@ -238,3 +238,18 @@ class PortfolioAlertsTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+    def test_watchlist_expansion_honors_explicit_max_targets(self) -> None:
+        class Config:
+            stock_list = [f"{600000 + i}" for i in range(5)]
+
+        targets, overflow = expand_symbol_targets(
+            target_scope="watchlist",
+            target="default",
+            config=Config(),
+            max_targets=2,
+        )
+
+        self.assertEqual([item.symbol for item in targets], ["600000", "600001"])
+        self.assertEqual(overflow, 3)

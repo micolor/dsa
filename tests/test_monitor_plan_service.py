@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -16,9 +18,15 @@ from src.services.alert_indicators import (
     evaluate_indicator_alert,
     normalize_indicator_parameters,
 )
-from src.services.alert_service import AlertService
+from src.services.alert_service import (
+    AlertEvaluationOverloadedError,
+    AlertService,
+    _AlertEvaluationExecutor,
+    get_alert_evaluation_runtime_status,
+)
 from src.services.monitor_plan_service import (
     MonitorPlanService,
+    _humanize_reason,
     MonitorPlanValidationError,
     _condition_key,
     normalize_monitor_plan_payload,
@@ -269,7 +277,7 @@ def test_alert_evaluate_definition_does_not_persist_rule(tmp_path, monkeypatch):
     service = AlertService(db)
     seen = {}
 
-    async def fake_evaluate(payloads, monitor):
+    async def fake_evaluate(payloads, monitor, **kwargs):
         seen["payloads"] = payloads
         return [
             {
@@ -714,7 +722,10 @@ def test_scheduled_task_skips_overlapping_monitor_plan_run(tmp_path, monkeypatch
 
 def test_alert_evaluate_definition_marks_overflow_targets(tmp_path, monkeypatch):
     db = _db(tmp_path)
-    config = SimpleNamespace(stock_list=[f"{600000 + i}" for i in range(103)])
+    config = SimpleNamespace(
+        stock_list=[f"{600000 + i}" for i in range(103)],
+        alert_expanded_target_limit=100,
+    )
     service = AlertService(db)
     monkeypatch.setattr(
         "src.services.alert_service._resolve_stock_trading_day_flags",
@@ -724,7 +735,7 @@ def test_alert_evaluate_definition_marks_overflow_targets(tmp_path, monkeypatch)
         },
     )
 
-    async def fake_evaluate(payloads, monitor):
+    async def fake_evaluate(payloads, monitor, **kwargs):
         results = []
         for payload in payloads:
             rule = payload.rule
@@ -903,7 +914,7 @@ def test_alert_evaluate_definition_passes_shared_cache(tmp_path, monkeypatch):
     service = AlertService(db)
     seen = {}
 
-    async def fake_evaluate(payloads, monitor, *, daily_cache=None, report_cache=None):
+    async def fake_evaluate(payloads, monitor, *, daily_cache=None, report_cache=None, **kwargs):
         seen["monitor"] = monitor
         seen["daily_cache"] = daily_cache
         seen["report_cache"] = report_cache
@@ -974,3 +985,226 @@ def test_alert_evaluate_definition_timeout_is_skipped_and_returns_promptly(tmp_p
     assert result["target_results"][0]["record_status"] == "skipped"
     assert "timed out" in result["target_results"][0]["message"]
 
+
+
+def test_alert_evaluation_executor_bounds_queue_and_tracks_stats():
+    executor = _AlertEvaluationExecutor(max_workers=1, max_queue=1)
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocker():
+        started.set()
+        release.wait(2)
+        return "done"
+
+    try:
+        first = executor.submit(blocker)
+        assert started.wait(1)
+        second = executor.submit(lambda: "queued")
+
+        with pytest.raises(AlertEvaluationOverloadedError):
+            executor.submit(lambda: "rejected")
+
+        during = executor.snapshot()
+        assert during["active"] == 1
+        assert during["queued"] == 1
+        assert during["rejected"] == 1
+        assert during["submitted"] == 2
+
+        release.set()
+        assert first.result(timeout=1) == "done"
+        assert second.result(timeout=1) == "queued"
+
+        after = executor.snapshot()
+        assert after["active"] == 0
+        assert after["queued"] == 0
+        assert after["completed"] == 2
+        assert after["failed"] == 0
+        assert after["rejected"] == 1
+    finally:
+        release.set()
+        ThreadPoolExecutor.shutdown(executor, wait=True)
+
+
+def test_alert_evaluation_executor_releases_queue_when_future_cancelled():
+    executor = _AlertEvaluationExecutor(max_workers=1, max_queue=2)
+    release = threading.Event()
+    started = threading.Event()
+
+    def blocker():
+        started.set()
+        release.wait(2)
+        return "done"
+
+    try:
+        first = executor.submit(blocker)
+        assert started.wait(1)
+        queued = executor.submit(lambda: "cancelled")
+        assert queued.cancel()
+        executor.snapshot()
+
+        # Cancellation callback runs on the worker thread that cancelled the
+        # queued future; wait briefly for the queue counter to settle.
+        deadline = time.monotonic() + 1
+        while executor.snapshot()["queued"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert executor.snapshot()["queued"] == 0
+
+        next_future = executor.submit(lambda: "next")
+        release.set()
+        assert first.result(timeout=1) == "done"
+        assert next_future.result(timeout=1) == "next"
+    finally:
+        release.set()
+        ThreadPoolExecutor.shutdown(executor, wait=True)
+
+
+def test_alert_evaluation_runtime_status_exposes_observability_fields():
+    status = get_alert_evaluation_runtime_status()
+    assert status["max_workers"] >= 1
+    assert status["max_queue"] >= 1
+    for key in (
+        "queued",
+        "active",
+        "submitted",
+        "completed",
+        "failed",
+        "rejected",
+        "timed_out",
+    ):
+        assert isinstance(status[key], int)
+
+
+def test_alert_evaluate_definition_batches_large_watchlist(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    config = SimpleNamespace(stock_list=[f"{600000 + i}" for i in range(250)])
+    service = AlertService(db)
+    batches = []
+    cache_ids = []
+
+    async def fake_evaluate(payloads, monitor, **kwargs):
+        batches.append(len(payloads))
+        cache_ids.append((id(kwargs.get("daily_cache")), id(kwargs.get("report_cache"))))
+        return [{
+            "target": payload.effective_target,
+            "display_target": payload.display_target,
+            "status": "not_triggered",
+            "record_status": None,
+            "triggered": False,
+            "observed_value": None,
+            "threshold": None,
+            "message": "ok",
+        } for payload in payloads]
+
+    monkeypatch.setattr(service, "_evaluate_runtime_payloads", fake_evaluate)
+    monkeypatch.setattr(
+        "src.services.alert_service._resolve_stock_trading_day_flags",
+        lambda *args, **kwargs: {
+            "trading_day_check_enabled": False,
+            "market_is_open": True,
+        },
+    )
+
+    result = service.evaluate_definition({
+        "name": "大自选",
+        "target_scope": "watchlist",
+        "target": "default",
+        "alert_type": "price_cross",
+        "parameters": {"direction": "below", "price": 10},
+        "severity": "warning",
+    }, config=config, timeout_seconds=5)
+
+    assert batches == [100, 100, 50]
+    assert len(set(cache_ids)) == 1
+    assert result["evaluated_count"] == 250
+    assert result["triggered_count"] == 0
+    assert result["degraded_count"] == 0
+    assert len(result["target_results"]) == 250
+
+
+def test_alert_evaluate_definition_skips_remaining_batches_after_budget_exhausted(
+    tmp_path,
+    monkeypatch,
+):
+    db = _db(tmp_path)
+    config = SimpleNamespace(stock_list=[f"{600000 + i}" for i in range(250)])
+    service = AlertService(db)
+    call_count = 0
+
+    async def slow_evaluate(payloads, monitor, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.08)
+        return [{
+            "target": payload.effective_target,
+            "display_target": payload.display_target,
+            "status": "not_triggered",
+            "record_status": None,
+            "triggered": False,
+            "observed_value": None,
+            "threshold": None,
+            "message": "ok",
+        } for payload in payloads]
+
+    monkeypatch.setattr(service, "_evaluate_runtime_payloads", slow_evaluate)
+    monkeypatch.setattr(
+        "src.services.alert_service._resolve_stock_trading_day_flags",
+        lambda *args, **kwargs: {
+            "trading_day_check_enabled": False,
+            "market_is_open": True,
+        },
+    )
+
+    result = service.evaluate_definition({
+        "name": "大自选",
+        "target_scope": "watchlist",
+        "target": "default",
+        "alert_type": "price_cross",
+        "parameters": {"direction": "below", "price": 10},
+        "severity": "warning",
+    }, config=config, timeout_seconds=0.05)
+
+    assert call_count == 1
+    assert result["evaluated_count"] == 250
+    assert result["skipped_count"] == 150
+    timeout_items = [
+        item for item in result["target_results"]
+        if item["record_status"] == "skipped"
+    ]
+    assert len(timeout_items) == 150
+    assert all("timed out" in item["message"] for item in timeout_items)
+
+
+def test_monitor_plan_humanizes_cap_and_executor_overload_reasons():
+    assert "ALERT_EXPANDED_TARGET_LIMIT" in _humanize_reason(
+        "Skipped 12 targets over soft cap"
+    )
+    assert "12 个目标未评估" in _humanize_reason(
+        "Skipped 12 targets over soft cap"
+    )
+    assert _humanize_reason(
+        "alert evaluation executor overloaded (active=8, queued=32)"
+    ) == "告警评估队列繁忙，请稍后重试"
+
+
+def test_alert_evaluate_definition_surfaces_executor_overload(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    service = AlertService(db)
+
+    def overloaded(coro):
+        coro.close()
+        raise AlertEvaluationOverloadedError("alert evaluation executor overloaded")
+
+    monkeypatch.setattr(service, "_run_coroutine", overloaded)
+
+    result = service.evaluate_definition({
+        "name": "过载测试",
+        "target_scope": "single_symbol",
+        "target": "300750",
+        "alert_type": "price_cross",
+        "parameters": {"direction": "below", "price": 180},
+        "severity": "warning",
+    })
+
+    assert result["status"] == "evaluation_error"
+    assert "overloaded" in result["message"]

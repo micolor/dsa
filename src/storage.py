@@ -4094,9 +4094,27 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         *,
         content: str,
         metadata: Dict[str, Any],
+        session_title: Optional[str] = None,
+        active_stock_code: Optional[str] = None,
+        active_stock_name: Optional[str] = None,
     ) -> Tuple[int, bool]:
-        """Atomically seed one proactive assistant message with its metadata."""
+        """Atomically seed one proactive assistant message with its metadata.
+
+        When ``session_title`` or ``active_stock_code`` is provided, the
+        matching ``conversation_session_meta`` state is written in the same
+        transaction as the message and metadata. Existing assistant messages
+        make the call idempotent: ``created=False`` is returned without
+        overwriting any message, metadata or session state.
+        """
         encoded = json.dumps(metadata, ensure_ascii=False)
+        cleaned_title = session_title.strip() if isinstance(session_title, str) else None
+        if not cleaned_title:
+            cleaned_title = None
+        has_session_meta_update = (
+            session_title is not None
+            or active_stock_code is not None
+            or active_stock_name is not None
+        )
 
         def _seed(session: Session) -> Tuple[int, bool]:
             existing_id = session.execute(
@@ -4124,6 +4142,24 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     metadata_json=encoded,
                 )
             )
+            if has_session_meta_update:
+                session_meta = session.get(ConversationSessionMeta, session_id)
+                if session_meta is None:
+                    session.add(
+                        ConversationSessionMeta(
+                            session_id=session_id,
+                            active_stock_code=active_stock_code,
+                            active_stock_name=active_stock_name,
+                            custom_title=cleaned_title,
+                            pinned=False,
+                        )
+                    )
+                else:
+                    if session_title is not None:
+                        session_meta.custom_title = cleaned_title
+                    if active_stock_code is not None or active_stock_name is not None:
+                        session_meta.active_stock_code = active_stock_code
+                        session_meta.active_stock_name = active_stock_name
             return int(msg.id), True
 
         return self._run_write_transaction(

@@ -1021,3 +1021,22 @@ class AlertApiTestCase(unittest.TestCase):
             rows = session.query(AlertCooldownRecord).all()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].reason, "contended trigger")
+
+    def test_evaluation_runtime_status_endpoint_exposes_executor_metrics(self) -> None:
+        resp = self.client.get("/api/v1/alerts/evaluation/runtime")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        payload = resp.json()
+        self.assertEqual(payload["status"], "ok")
+        executor = payload["executor"]
+        self.assertGreaterEqual(executor["max_workers"], 1)
+        self.assertGreaterEqual(executor["max_queue"], 1)
+        for key in (
+            "queued",
+            "active",
+            "submitted",
+            "completed",
+            "failed",
+            "rejected",
+            "timed_out",
+        ):
+            self.assertIsInstance(executor[key], int)

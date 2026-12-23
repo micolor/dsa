@@ -91,7 +91,7 @@ python -m pytest tests/test_agent_golden_questions.py \
 
 站内消息详情中的「继续追问」会调用 `POST /api/v1/inbox/messages/{message_id}/chat`，按消息 ID 幂等创建或复用 `proactive_chat:<message_id>` 会话，并把该条主动提醒（日报 / 事件 / 周复盘 / 机会 / 定时任务 / 监控计划）作为助手消息写入会话：
 
-- 会话标题为 `主动提醒 · <原标题>`；若消息识别出股票或基金代码，同时写入会话的当前标的上下文；
+- 助手消息、metadata、会话标题 `主动提醒 · <原标题>` 与识别出的股票/基金活跃标上下文在同一 SQLite 写事务中原子写入；重复调用不会覆盖已有会话状态；
 - 助手消息元数据包含 `proactive`（`message_id` / `type` / `type_label` / `title` / `created_at`）以及一条来源型 `evidence`，Web 端显示「主动提醒」徽标和回答依据面板；
 - 后续追问沿用普通问股历史链路，模型可读取这条主动提醒内容与用户问题，不会重复创建会话或重复写入消息；
 - 站内消息主表 `proactive_messages` 保持不变，继续作为消息列表与未读状态的源。

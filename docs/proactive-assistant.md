@@ -22,7 +22,7 @@ DSA 的主动助手由以下能力组成，结果统一写入主动提醒收件�
 - 推送里的站内深链（`AGENT_PROACTIVE_NOTIFY_BASE_URL`）会带上 `?inbox=<id>`，打开后自动跳转到 `/inbox?message=<id>` 并定位到对应消息；页面自身也支持 `/inbox?message=<id>` 深链；
 - 文案与入口上明确区分：站内消息承载主动提醒与任务结果，规则触发式「告警」仍在「告警」页管理。
 
-主动消息仍以 `proactive_messages` 为源保存，默认不直接写入问股历史；用户点击「继续追问」时按消息 ID 幂等创建/复用 `proactive_chat:<id>` 会话，并把该条提醒作为带 `proactive` 元数据的助手消息写入，从而让后续追问携带完整上下文。
+主动消息仍以 `proactive_messages` 为源保存，默认不直接写入问股历史；用户点击「继续追问」时按消息 ID 幂等创建/复用 `proactive_chat:<id>` 会话，并在同一个 SQLite 写事务中写入带 `proactive` 元数据的助手消息、metadata、会话标题与活跃股票上下文，失败时整体回滚且重复调用不覆盖已有会话状态，从而让后续追问携带完整上下文。
 
 接口：
 

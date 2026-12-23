@@ -44,7 +44,7 @@ using chat sessions:
 - Rule-based alert triggers remain on the Alerts page, while proactive reminders
   and task results live in Messages.
 
-Proactive messages stay stored in `proactive_messages` and are not written into chat sessions automatically. Clicking "Continue in chat" creates or reuses a `proactive_chat:<id>` conversation once and copies the message in as an assistant turn with `proactive` metadata, evidence and stock context for follow-up questions.
+Proactive messages stay stored in `proactive_messages` and are not written into chat sessions automatically. Clicking "Continue in chat" idempotently creates or reuses a `proactive_chat:<id>` conversation, writing the assistant turn, metadata, session title and active-stock context in a single SQLite write transaction (all-or-nothing, without overwriting existing session state on retries) so follow-up questions keep the full context.
 
 API:
 

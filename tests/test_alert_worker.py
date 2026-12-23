@@ -1833,6 +1833,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         row = self.service.repo.get_rule(rule["id"])
         config = self._config()
         config.stock_list = [f"{index:06d}" for index in range(1, 102)]
+        config.alert_expanded_target_limit = 100
 
         dry_run_payloads = self.service.build_runtime_payloads(row, config=config)
         worker_payloads = self.service.build_runtime_payloads(row, config=config, include_overflow_payload=False)

@@ -7622,6 +7622,30 @@
         }
       }
     },
+    "/api/v1/alerts/evaluation/runtime": {
+      "get": {
+        "tags": [
+          "Alerts"
+        ],
+        "summary": "Alert evaluation runtime status",
+        "description": "Read-only snapshot of the shared alert evaluation executor: active workers, queued evaluations, completions, failures, timeouts and rejected submissions.",
+        "operationId": "evaluation_runtime_status_api_v1_alerts_evaluation_runtime_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Evaluation Runtime Status Api V1 Alerts Evaluation Runtime Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/alerts/rules": {
       "post": {
         "tags": [

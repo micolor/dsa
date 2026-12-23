@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -25,6 +25,7 @@ from src.services.alert_service import (
     AlertService,
     AlertServiceError,
     UnsupportedAlertTypeError,
+    get_alert_evaluation_runtime_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,22 @@ def _not_found(exc: Exception) -> HTTPException:
 def _internal_error(message: str, exc: Exception) -> HTTPException:
     logger.error("%s: %s", message, exc, exc_info=True)
     return api_error(500, "internal_error", message)
+
+
+@router.get(
+    "/evaluation/runtime",
+    summary="Alert evaluation runtime status",
+    description=(
+        "Read-only snapshot of the shared alert evaluation executor: "
+        "active workers, queued evaluations, completions, failures, "
+        "timeouts and rejected submissions."
+    ),
+)
+def evaluation_runtime_status() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "executor": get_alert_evaluation_runtime_status(),
+    }
 
 
 @router.post(

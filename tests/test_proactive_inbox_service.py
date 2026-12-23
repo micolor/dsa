@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.services.proactive_inbox_service import ProactiveInboxService
 from src.storage import DatabaseManager
@@ -332,6 +333,7 @@ def test_serialize_still_extracts_first_candidate_from_opportunity_content():
 
 
 def _real_service(tmp_path):
+    DatabaseManager.reset_instance()
     db = DatabaseManager(db_url=f"sqlite:///{tmp_path / 'inbox-chat.db'}")
     return db, ProactiveInboxService(db=db)
 
@@ -370,11 +372,65 @@ def test_open_chat_seeds_conversation_once_with_evidence_and_stock_context(tmp_p
     assert meta["active_stock_code"] == "001324"
     assert any(session["session_id"] == session_id for session in db.get_chat_sessions(limit=10))
 
+    db.update_conversation_session_title(session_id, "用户自定义标题")
+    db.set_conversation_session_active_stock(session_id, "600519", "贵州茅台")
     second = service.open_chat(message_id)
 
     assert second["created"] is False
     assert second["session_id"] == session_id
     assert len(db.get_conversation_messages(session_id)) == 1
+    assert len(db.get_conversation_message_metadata_map(session_id)) == 1
+    meta = db.get_conversation_session_meta(session_id)
+    assert meta["custom_title"] == "用户自定义标题"
+    assert meta["active_stock_code"] == "600519"
+    assert meta["active_stock_name"] == "贵州茅台"
+
+
+def test_open_chat_leaves_active_stock_empty_when_no_symbol_is_found(tmp_path):
+    db, service = _real_service(tmp_path)
+    message_id = db.save_proactive_message(
+        "daily_brief",
+        "助手日报 · 2026-11-05 15:30",
+        "# 助手日报 · 2026-11-05 15:30\n\n**一句话：** 持仓 0 只。",
+    )
+    session_id = f"proactive_chat:{message_id}"
+
+    result = service.open_chat(message_id)
+
+    assert result["created"] is True
+    meta = db.get_conversation_session_meta(session_id)
+    assert meta["custom_title"] == "主动提醒 · 助手日报 · 2026-11-05 15:30"
+    assert meta["active_stock_code"] is None
+    assert meta["active_stock_name"] is None
+
+
+def test_open_chat_rolls_back_message_metadata_and_session_meta_on_failure(tmp_path):
+    db, service = _real_service(tmp_path)
+    message_id = db.save_proactive_message(
+        "event",
+        "长青科技（001324）跌破 MA20",
+        "## 长青科技（001324）跌破 MA20\n\n现价 18.51 < MA20 18.76。",
+    )
+    session_id = f"proactive_chat:{message_id}"
+    with db._engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TRIGGER fail_session_meta_insert "
+            "BEFORE INSERT ON conversation_session_meta "
+            "BEGIN SELECT RAISE(ABORT, 'session meta write failed'); END"
+        )
+
+    with pytest.raises(SQLAlchemyError):
+        service.open_chat(message_id)
+
+    assert db.get_conversation_messages(session_id) == []
+    assert db.get_conversation_message_metadata_map(session_id) == {}
+    assert db.get_conversation_session_meta(session_id) == {
+        "active_stock_code": None,
+        "active_stock_name": None,
+        "custom_title": None,
+        "pinned": False,
+    }
+    assert db.get_chat_sessions(limit=10) == []
 
 
 def test_open_chat_rejects_unknown_inbox_message(tmp_path):

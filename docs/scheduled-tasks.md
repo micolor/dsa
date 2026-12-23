@@ -47,7 +47,7 @@
   - 评估超时、数据降级或仅部分目标可用时返回 `degraded`，消息明确写出超时/跳过/降级数量与原因；
   - 全部条件评估失败返回 `failed`。
   - 命中提醒时若同时有部分条件异常，仍写入命中消息，但任务状态记为 `degraded` 并附异常说明。
-  - 自选/持仓超过单次评估上限（100 个目标）时，超出部分会作为降级项进入结果与摘要，不再静默截断；`summary.monitor_plan.overflow` 记录超出上限的目标数量。
+  - 自选/持仓超过配置的单次展开上限（`ALERT_EXPANDED_TARGET_LIMIT`，默认 300，最大 1000）时，超出部分会作为降级项进入结果与摘要，不再静默截断；`summary.monitor_plan.overflow` 记录超出上限的目标数量。上限内的目标会按 100 个目标分批评估，并共享 60 秒总预算，预算耗尽后剩余目标标记为超时跳过。
   - `summary.monitor_plan` 额外包含 `usable`、`skipped`、`degraded`、`failed`、`timeouts`、`overflow`、`skipped_conditions`、`degraded_conditions` 与 `status_reason`；运行历史页会以警示样式展示跳过/降级/失败/超时与目标超限统计。
 - **自然语言创建**：问股助手在用户明确同意后调用 `create_scheduled_task`（`task_type=monitor_plan`，通常 `schedule_mode=interval`），例如“每 15 分钟监控宁德时代，跌破 180 或单日跌超 5% 提醒我，2 小时内不要重复提醒”“监控我的持仓，任何股票放量 3 倍或 RSI 低于 30 时提醒”。用户描述持续状态（“当前 RSI 低于 30”“一直在 MA20 下方”）时，助手会为技术指标条件设置 `trigger_mode="state"`；也可在定时任务页编辑条件 JSON、监控范围与冷却时间。修改 payload 或删除任务会清理对应的冷却状态；每次评估后会自动清理已不在当前自选/持仓范围内的旧目标冷却记录。
 

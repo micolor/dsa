@@ -291,8 +291,16 @@ def _humanize_reason(message: str) -> str:
         return "成交量日线数据不可用"
     if "market is not a trading day" in lowered:
         return "非交易日，跳过"
+    if "alert evaluation executor overloaded" in lowered:
+        return "告警评估队列繁忙，请稍后重试"
     if "over soft cap" in lowered:
-        return "监控目标超过单次评估上限（100 个），超出部分未评估"
+        match = re.search(r"skipped\s+(\d+)\s+targets", lowered)
+        if match:
+            return (
+                f"监控目标超过单次评估上限，{match.group(1)} 个目标未评估"
+                "（可通过 ALERT_EXPANDED_TARGET_LIMIT 调整）"
+            )
+        return "监控目标超过单次评估上限，超出部分未评估"
     return text
 
 

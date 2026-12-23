@@ -138,6 +138,7 @@ P1 新增后端 Alert API 与 schema，锁定告警中心最小 API 契约，不
   - `POST /api/v1/alerts/rules/{rule_id}/test`
   - `GET /api/v1/alerts/triggers`
   - `GET /api/v1/alerts/notifications`
+  - `GET /api/v1/alerts/evaluation/runtime`
 - 首版规则仍只支持 `price_cross`、`price_change_percent`、`volume_spike`；`sentiment_shift`、`risk_flag`、`custom` 等未来类型返回结构化 unsupported 错误。
 - `test` 接口只做一次性 dry-run 评估，不发送通知，不写入真实触发记录或通知 attempt。
 - `cooldown_policy` / `notification_policy` 在 P1 中只是保留字段：API 可存储和返回这些 opaque 配置，但不执行冷却或自定义通知语义。
@@ -302,8 +303,9 @@ P6 将可展示目标与可持久化目标分离：
 ### Dry-run 聚合
 
 - `POST /api/v1/alerts/rules/{rule_id}/test` 对批量规则返回聚合字段：`evaluated_count`、`triggered_count`、`degraded_count`、`skipped_count`、`target_results`。
-- 展开目标 soft cap 为 100；dry-run 中超过 soft cap 的目标记为 `degraded` 聚合结果并写日志。worker 运行时只评估前 100 个展开目标并写 warning，不为 overflow 本身写 `alert_triggers` 历史。
-- dry-run 使用受限并发评估，单目标超时 10 秒，总评估超时 30 秒；未完成目标记为 `skipped`。
+- 展开目标 soft cap 由 `ALERT_EXPANDED_TARGET_LIMIT` 配置（默认 `300`，范围 `1-1000`）；dry-run / 监控计划评估会按 100 个目标分批执行并共享总时间预算，超过配置上限的目标记为 `degraded` 聚合结果并写日志。worker 运行时同样按该上限展开，超出部分写 warning，不为 overflow 本身写 `alert_triggers` 历史。
+- dry-run 使用受限并发评估，单目标超时 10 秒，每批总评估超时 30 秒；多批共享调用方传入的总预算（未传入时默认 30 秒），未完成目标记为 `skipped`。
+- 告警评估共用有界执行器（8 个 worker、最多 32 个排队任务）；`GET /api/v1/alerts/evaluation/runtime` 返回只读 `max_workers` / `max_queue` / `queued` / `active` / `submitted` / `completed` / `failed` / `timed_out` / `rejected` 指标。队列饱和时新提交快速失败并记为评估错误，避免慢数据源无限堆积。
 - 任一目标 triggered 时顶层 `status=triggered`；无触发但存在成功评估、skipped 或 degraded 时顶层 `status=not_triggered`；无法展开或全部失败时才返回 `evaluation_error`。
 - 空 watchlist / 空 holdings：dry-run 返回 `not_triggered` 并在 `target_results` 中给出 `record_status=skipped`；worker 会写 `skipped` 历史。
 - `degraded_count` 统计全部展开评估结果中 `record_status=degraded` 的条目；`target_results` 仅展示前 20 条，排序为 triggered 优先，其次 degraded/failed，再按 target 排序。
