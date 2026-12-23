@@ -213,20 +213,6 @@ class ProactiveInboxService:
         created_at = str(row.get("created_at") or "").strip()
         session_id = f"proactive_chat:{normalized_id}"
 
-        existing_messages = self.db.get_conversation_messages(session_id, limit=1)
-        if existing_messages:
-            return {
-                "status": "ok",
-                "session_id": session_id,
-                "message_id": normalized_id,
-                "created": False,
-            }
-
-        conversation_message_id = self.db.save_conversation_message(
-            session_id,
-            "assistant",
-            f"> 主动提醒 · {label}\n\n{content}",
-        )
         generated_at = created_at or datetime.now().isoformat()
         metadata = {
             "proactive": {
@@ -253,11 +239,18 @@ class ProactiveInboxService:
                 "data_gaps": [],
             },
         }
-        self.db.save_conversation_message_metadata(
+        conversation_message_id, created = self.db.seed_proactive_conversation_message(
             session_id,
-            conversation_message_id,
-            metadata,
+            content=f"> 主动提醒 · {label}\n\n{content}",
+            metadata=metadata,
         )
+        if not created:
+            return {
+                "status": "ok",
+                "session_id": session_id,
+                "message_id": normalized_id,
+                "created": False,
+            }
         self.db.update_conversation_session_title(session_id, f"主动提醒 · {title}"[:120])
         symbol = self._extract_symbol(row, title, content)
         if symbol:

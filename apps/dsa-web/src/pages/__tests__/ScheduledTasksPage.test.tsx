@@ -285,6 +285,7 @@ describe('ScheduledTasksPage', () => {
             degraded: 1,
             failed: 0,
             timeouts: 1,
+            overflow: 2,
             triggered: 0,
             suppressed: 0,
           },
@@ -298,5 +299,6 @@ describe('ScheduledTasksPage', () => {
 
     expect(await screen.findByText('部分完成')).toBeInTheDocument();
     expect(screen.getByText('跳过 1 · 降级 1 · 失败 0 · 超时 1')).toBeInTheDocument();
+    expect(screen.getByText('目标超限未评估 2 个')).toBeInTheDocument();
   });
 });

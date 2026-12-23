@@ -1266,6 +1266,7 @@ const ScheduledTasksPage: React.FC = () => {
                     + (monitorPlan.degraded ?? 0)
                     + (monitorPlan.failed ?? 0)
                     + (monitorPlan.timeouts ?? 0)
+                    + (monitorPlan.overflow ?? 0)
                   : 0;
                 return (
                   <li
@@ -1318,6 +1319,14 @@ const ScheduledTasksPage: React.FC = () => {
                             .replace('{degraded}', String(monitorPlan.degraded ?? 0))
                             .replace('{failed}', String(monitorPlan.failed ?? 0))
                             .replace('{timeouts}', String(monitorPlan.timeouts ?? 0))}
+                        </span>
+                      ) : null}
+                      {monitorPlan && (monitorPlan.overflow ?? 0) > 0 ? (
+                        <span className="text-warning">
+                          {text.historyMonitorOverflow.replace(
+                            '{count}',
+                            String(monitorPlan.overflow ?? 0),
+                          )}
                         </span>
                       ) : null}
                       {typeof run.summary?.toolCalls === 'number' ? (

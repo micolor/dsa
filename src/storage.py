@@ -4088,6 +4088,49 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             session.flush()
             return int(msg.id)
 
+    def seed_proactive_conversation_message(
+        self,
+        session_id: str,
+        *,
+        content: str,
+        metadata: Dict[str, Any],
+    ) -> Tuple[int, bool]:
+        """Atomically seed one proactive assistant message with its metadata."""
+        encoded = json.dumps(metadata, ensure_ascii=False)
+
+        def _seed(session: Session) -> Tuple[int, bool]:
+            existing_id = session.execute(
+                select(ConversationMessage.id)
+                .where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.role == "assistant",
+                )
+                .order_by(ConversationMessage.id.asc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if existing_id is not None:
+                return int(existing_id), False
+            msg = ConversationMessage(
+                session_id=session_id,
+                role="assistant",
+                content=content,
+            )
+            session.add(msg)
+            session.flush()
+            session.add(
+                ConversationMessageMetadata(
+                    message_id=int(msg.id),
+                    session_id=session_id,
+                    metadata_json=encoded,
+                )
+            )
+            return int(msg.id), True
+
+        return self._run_write_transaction(
+            f"seed_proactive_conversation_message[{session_id}]",
+            _seed,
+        )
+
     def save_conversation_user_turn(
         self,
         session_id: str,
@@ -5206,6 +5249,74 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     removed += 1
             return removed
 
+    def claim_monitor_plan_state(
+        self,
+        *,
+        task_id: int,
+        condition_key: str,
+        target: str,
+        now: datetime,
+        cooldown_until: datetime,
+    ) -> bool:
+        """Atomically claim cooldown for one condition/target before delivery.
+
+        Returns ``True`` only for the run that acquires the cooldown slot.
+        SQLite uses ``BEGIN IMMEDIATE`` through ``_run_write_transaction`` so
+        two overlapping runs cannot both pass the cooldown check.
+        """
+        def _claim(session: Session) -> bool:
+            row = session.execute(
+                select(MonitorPlanStateRecord).where(
+                    MonitorPlanStateRecord.task_id == int(task_id),
+                    MonitorPlanStateRecord.condition_key == str(condition_key),
+                    MonitorPlanStateRecord.target == str(target),
+                ).limit(1)
+            ).scalar_one_or_none()
+            if row is not None and row.cooldown_until is not None and row.cooldown_until > now:
+                return False
+            if row is None:
+                row = MonitorPlanStateRecord(
+                    task_id=int(task_id),
+                    condition_key=str(condition_key),
+                    target=str(target),
+                )
+                session.add(row)
+            row.cooldown_until = cooldown_until
+            row.last_status = "claimed"
+            session.flush()
+            return True
+
+        return self._run_write_transaction(
+            f"claim_monitor_plan_state[{task_id}:{condition_key}:{target}]",
+            _claim,
+        )
+
+    def release_monitor_plan_claim(
+        self,
+        *,
+        task_id: int,
+        condition_key: str,
+        target: str,
+    ) -> None:
+        """Release a claim when delivery failed so the next run can retry."""
+        def _release(session: Session) -> None:
+            row = session.execute(
+                select(MonitorPlanStateRecord).where(
+                    MonitorPlanStateRecord.task_id == int(task_id),
+                    MonitorPlanStateRecord.condition_key == str(condition_key),
+                    MonitorPlanStateRecord.target == str(target),
+                ).limit(1)
+            ).scalar_one_or_none()
+            if row is not None and row.last_status == "claimed":
+                row.cooldown_until = None
+                row.last_status = "delivery_failed"
+                session.flush()
+
+        self._run_write_transaction(
+            f"release_monitor_plan_claim[{task_id}:{condition_key}:{target}]",
+            _release,
+        )
+
     def list_scheduled_tasks(self, *, enabled_only: bool = False) -> List[Dict[str, Any]]:
         with self.session_scope() as session:
             stmt = select(ScheduledTask).order_by(ScheduledTask.time_of_day, ScheduledTask.id)
@@ -5256,6 +5367,69 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 session.rollback()
                 return None
             return int(run.id)
+
+    def claim_scheduled_task_run(
+        self,
+        *,
+        task_id: int,
+        trigger_source: str,
+        status: str = "running",
+        message: Optional[str] = None,
+        scheduled_for: Optional[datetime] = None,
+        slot_key: Optional[str] = None,
+        task_queue_id: Optional[str] = None,
+        summary: Optional[Dict[str, Any]] = None,
+        active_stale_before: Optional[datetime] = None,
+    ) -> Tuple[Optional[int], str]:
+        """Atomically insert a run unless its slot or an active run exists.
+
+        Returns ``(run_id, "created")``, ``(None, "duplicate_slot")`` or
+        ``(None, "already_running")``. Stale active runs older than
+        ``active_stale_before`` are marked failed before allowing a new run.
+        """
+        def _write(session: Session) -> Tuple[Optional[int], str]:
+            if slot_key:
+                exists = session.execute(
+                    select(ScheduledTaskRun.id).where(ScheduledTaskRun.slot_key == slot_key)
+                ).scalar_one_or_none()
+                if exists is not None:
+                    return None, "duplicate_slot"
+            if active_stale_before is not None:
+                active_rows = session.execute(
+                    select(ScheduledTaskRun).where(
+                        ScheduledTaskRun.task_id == int(task_id),
+                        ScheduledTaskRun.status.in_(("running", "submitted")),
+                    )
+                ).scalars().all()
+                for row in active_rows:
+                    if row.created_at is not None and row.created_at < active_stale_before:
+                        row.status = "failed"
+                        row.message = "执行超时，自动标记为失败"
+                        row.finished_at = datetime.now()
+                    else:
+                        return None, "already_running"
+            run = ScheduledTaskRun(
+                task_id=int(task_id),
+                slot_key=slot_key,
+                trigger_source=str(trigger_source),
+                status=str(status),
+                message=message,
+                scheduled_for=scheduled_for,
+                task_queue_id=str(task_queue_id) if task_queue_id else None,
+                summary_json=json.dumps(summary or {}, ensure_ascii=False) if summary else None,
+            )
+            session.add(run)
+            try:
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                return None, "duplicate_slot"
+            return int(run.id), "created"
+
+        return self._run_write_transaction(
+            f"claim_scheduled_task_run[{task_id}]",
+            _write,
+        )
 
     def set_scheduled_task_run_queue(
         self,

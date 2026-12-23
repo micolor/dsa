@@ -40,14 +40,15 @@
 - **条件**：`conditions` 为非空数组（最多 6 个），每项 `{alert_type, parameters, severity}`，`alert_type` 与告警规则同一套定义，支持 `price_cross`、`price_change_percent`、`volume_spike`、`ma_price_cross`、`rsi_threshold`、`macd_cross`、`kdj_cross`、`cci_threshold`、`event_dragon_tiger`、`event_capital_flow`、`event_announcement`。`parameters` 会在创建/更新时按告警规则同样的规则归一化与校验。
   - `price_cross` 与 `price_change_percent` 按当前价/当前涨跌幅是否达到阈值判断（不是必须穿越）；例如当前价已高于阈值时会立即命中。
   - 技术指标 `ma_price_cross` / `rsi_threshold` / `macd_cross` / `kdj_cross` / `cci_threshold` 默认 `trigger_mode="cross"`，仅在最新 K 线穿越阈值、均线或零轴时触发；需要判断“当前 RSI 低于 30”“当前收盘价在 MA20 下方”等持续状态时，在对应 `parameters` 中传 `trigger_mode="state"`。问股提示词与工具说明会区分这两种语义。
-- **匹配方式**：`match_mode=any`（默认，任一条件命中）或 `all`（同一目标需同时命中全部条件）。`cooldown_minutes` 默认 240 分钟（1–10080）；同一任务、条件、目标在冷却期内不会重复写入消息或推送，冷却状态保存在新表 `monitor_plan_states`。
+- **匹配方式**：`match_mode=any`（默认，任一条件命中）或 `all`（同一目标需同时命中全部条件）。`cooldown_minutes` 默认 240 分钟（1–10080）；同一任务、条件、目标在冷却期内不会重复写入消息或推送，冷却状态保存在新表 `monitor_plan_states`。发送前通过数据库写事务原子抢占冷却状态，避免并发运行重复投递；投递失败会释放占位，下一次运行可重试。
 - **评估与提醒**：评估复用 `AlertService.evaluate_definition`（不写入 `alert_rules`），命中后写入 `proactive_messages`（`message_type=monitor`，站内消息类型「监控计划」），`notify=true` 时复用主动推送的严重级别、静默时段与失败降级逻辑；`inbox` 与 `notify` 至少需开启一个。命中状态、错误与目标明细写入定时任务运行记录的 `summary.monitor_plan`。
 - **状态语义**：只有所有条件完成评估且未触发时才返回 `success`（“监控正常”）：
   - 没有可监控目标（自选/持仓为空、行情不可用导致全部跳过）返回 `skipped`，不再显示“正常”；
   - 评估超时、数据降级或仅部分目标可用时返回 `degraded`，消息明确写出超时/跳过/降级数量与原因；
   - 全部条件评估失败返回 `failed`。
   - 命中提醒时若同时有部分条件异常，仍写入命中消息，但任务状态记为 `degraded` 并附异常说明。
-  - `summary.monitor_plan` 额外包含 `usable`、`skipped`、`degraded`、`failed`、`timeouts`、`skipped_conditions`、`degraded_conditions` 与 `status_reason`；运行历史页会以警示样式展示跳过/降级/失败/超时统计。
+  - 自选/持仓超过单次评估上限（100 个目标）时，超出部分会作为降级项进入结果与摘要，不再静默截断；`summary.monitor_plan.overflow` 记录超出上限的目标数量。
+  - `summary.monitor_plan` 额外包含 `usable`、`skipped`、`degraded`、`failed`、`timeouts`、`overflow`、`skipped_conditions`、`degraded_conditions` 与 `status_reason`；运行历史页会以警示样式展示跳过/降级/失败/超时与目标超限统计。
 - **自然语言创建**：问股助手在用户明确同意后调用 `create_scheduled_task`（`task_type=monitor_plan`，通常 `schedule_mode=interval`），例如“每 15 分钟监控宁德时代，跌破 180 或单日跌超 5% 提醒我，2 小时内不要重复提醒”“监控我的持仓，任何股票放量 3 倍或 RSI 低于 30 时提醒”。用户描述持续状态（“当前 RSI 低于 30”“一直在 MA20 下方”）时，助手会为技术指标条件设置 `trigger_mode="state"`；也可在定时任务页编辑条件 JSON、监控范围与冷却时间。修改 payload 或删除任务会清理对应的冷却状态；每次评估后会自动清理已不在当前自选/持仓范围内的旧目标冷却记录。
 
 ## 调度语义
@@ -58,7 +59,7 @@
 - `trading_day_only=true` 时，非交易日到期会跳过并记录「已跳过」；`monitor_plan` 的单股任务会按股票代码推断市场（A 股/港股/美股等）选择交易日历。
 - 调度器每 60 秒检查一次到期任务；同一任务同一时间槽通过 `slot_key` 唯一键只执行一次（fixed 精确到分钟，interval 精确到秒）。
 - 服务重启不会补跑历史时间槽；手动「立即执行」不影响原有 `next_run_at` 周期。
-- 任务提交到现有后台任务队列执行（`stock_analysis` / `market_review` / `screening` / `data_refresh` / `backtest` / `agent_prompt` / `agent_task` / `monitor_plan`）；`paper_auto_trade` 仍在调度线程内同步执行。`monitor_plan` 不调用 LLM，但技术指标/事件条件可能触发外部数据源重试，因此与 Agent 任务一样进入共享后台队列并记录队列任务 ID；评估总预算 60 秒，单条件复用告警 dry-run 的目标超时，超时会明确标记为 skipped/degraded 而不是阻塞调度线程。同一计划内多个条件共享实时行情、日线与持仓快照缓存。
+- 任务提交到现有后台任务队列执行（`stock_analysis` / `market_review` / `screening` / `data_refresh` / `backtest` / `agent_prompt` / `agent_task` / `monitor_plan`）；`paper_auto_trade` 仍在调度线程内同步执行。`monitor_plan` 不调用 LLM，但技术指标/事件条件可能触发外部数据源重试，因此与 Agent 任务一样进入共享后台队列并记录队列任务 ID；评估总预算 60 秒，剩余预算会传入单个条件的评估超时，超时会明确标记为 skipped/degraded 而不是阻塞调度线程。同一计划内多个条件共享实时行情、日线与持仓快照缓存。同一监控计划有运行中记录时会跳过重叠触发（手动与定时共用保护），超过 30 分钟的陈旧运行会在下一次触发时自动标记失败；避免队列延迟或连续手动执行导致重复提醒。
 - `data_refresh` 与 `screening` 都会在选股完成后触发模拟盘自动买入（如果 `PAPER_SCREENING_AUTO_BUY_ENABLED=true` 且已有 active 模拟账户）。
 - 默认只在 `main.py --serve` / `--schedule` 启动调度器时执行；`--serve-only` 只提供页面与手动「立即执行」。
 
@@ -136,7 +137,7 @@ GET    /api/v1/scheduled-tasks/calendar?start=YYYY-MM-DD&end=YYYY-MM-DD  # 兼�
 
 任务对象新增/返回 `schedule_mode`、`interval_minutes`、`next_run_at` 字段；创建/更新请求支持对应字段。
 
-运行记录 `GET /api/v1/scheduled-tasks/{id}/runs` 的每条记录在原有字段外追加 `task_queue_id` 与 `summary`（包含 `budget.timeout_seconds` / `budget.max_steps`、`duration_ms`、`tool_calls`、`tools`、`model`、`total_tokens` 等）；`monitor_plan` 的 `summary.monitor_plan` 包含 `conditions`、`evaluated`、`usable`、`skipped`、`degraded`、`failed`、`timeouts`、`skipped_conditions`、`degraded_conditions`、`failed_conditions`、`triggered`、`suppressed`、`status_reason`、`inbox_message_id`、`notified` 与命中 `items`。
+运行记录 `GET /api/v1/scheduled-tasks/{id}/runs` 的每条记录在原有字段外追加 `task_queue_id` 与 `summary`（包含 `budget.timeout_seconds` / `budget.max_steps`、`duration_ms`、`tool_calls`、`tools`、`model`、`total_tokens` 等）；`monitor_plan` 的 `summary.monitor_plan` 包含 `conditions`、`evaluated`、`usable`、`skipped`、`degraded`、`failed`、`timeouts`、`overflow`、`skipped_conditions`、`degraded_conditions`、`failed_conditions`、`triggered`、`suppressed`、`status_reason`、`inbox_message_id`、`notified` 与命中 `items`。
 
 ## 限制与安全边界
 

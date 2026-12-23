@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -290,6 +291,8 @@ def _humanize_reason(message: str) -> str:
         return "成交量日线数据不可用"
     if "market is not a trading day" in lowered:
         return "非交易日，跳过"
+    if "over soft cap" in lowered:
+        return "监控目标超过单次评估上限（100 个），超出部分未评估"
     return text
 
 
@@ -306,6 +309,7 @@ class _ConditionRun:
     degraded: int = 0
     failed: int = 0
     timeouts: int = 0
+    overflow_targets: int = 0
     detail: str = ""
     targets: List[str] = field(default_factory=list)
     targets_known: bool = False
@@ -321,6 +325,7 @@ class _EvaluationCollection:
     degraded_targets: int = 0
     failed_targets: int = 0
     timeouts: int = 0
+    overflow_targets: int = 0
     skipped_conditions: int = 0
     degraded_conditions: int = 0
     failed_conditions: int = 0
@@ -335,6 +340,7 @@ class _EvaluationCollection:
             or self.skipped_conditions
             or self.degraded_conditions
             or self.failed_conditions
+            or self.overflow_targets
         )
 
     @property
@@ -344,6 +350,8 @@ class _EvaluationCollection:
         parts: List[str] = []
         if self.timeouts:
             parts.append(f"超时 {self.timeouts} 个")
+        if self.overflow_targets:
+            parts.append(f"目标超限未评估 {self.overflow_targets} 个")
         if self.skipped_targets:
             parts.append(f"跳过 {self.skipped_targets} 个目标")
         if self.degraded_targets:
@@ -398,6 +406,7 @@ class MonitorPlanService:
         condition: Dict[str, Any],
         *,
         shared_cache: Optional[Dict[str, Any]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> _ConditionRun:
         alert_type = str(condition["alert_type"])
         condition_summary = describe_monitor_condition(alert_type, condition["parameters"])
@@ -421,6 +430,7 @@ class MonitorPlanService:
                 rule_payload,
                 config=self.config,
                 shared_cache=shared_cache,
+                timeout_seconds=timeout_seconds,
             )
         except Exception as exc:  # pragma: no cover - AlertService usually catches
             logger.warning("[MonitorPlan] condition evaluation failed: %s", exc)
@@ -469,6 +479,11 @@ class MonitorPlanService:
                     messages.append(_humanize_reason(message))
             elif record_status == "degraded":
                 run.degraded += 1
+                lowered = message.lower()
+                if "over soft cap" in lowered:
+                    match = re.search(r"skipped\s+(\d+)\s+targets", lowered)
+                    if match:
+                        run.overflow_targets += int(match.group(1))
                 if message:
                     messages.append(_humanize_reason(message))
             elif record_status == "failed" or status == "evaluation_error":
@@ -523,6 +538,7 @@ class MonitorPlanService:
         shared_cache: Dict[str, Any] = {}
         budget = self.evaluation_budget_seconds
         started = time.monotonic()
+        deadline = started + budget if budget > 0 else None
         conditions = payload["conditions"]
         for index, condition in enumerate(conditions):
             if index > 0 and budget >= 0 and (time.monotonic() - started) >= budget:
@@ -541,6 +557,38 @@ class MonitorPlanService:
                         targets_known=False,
                     ))
                 break
+            timeout_seconds: Optional[float] = None
+            if deadline is not None:
+                remaining_budget = deadline - time.monotonic()
+                if remaining_budget <= 0:
+                    remaining = len(conditions) - index
+                    runs.append(_ConditionRun(
+                        condition_key=_condition_key(index, condition),
+                        condition=condition,
+                        condition_summary=describe_monitor_condition(
+                            str(condition["alert_type"]),
+                            condition["parameters"],
+                        ),
+                        outcome="failed",
+                        detail=f"总评估超时（{budget:g}s），剩余 {remaining} 个条件未执行",
+                        targets_known=False,
+                    ))
+                    for remaining_index in range(index + 1, len(conditions)):
+                        remaining_condition = conditions[remaining_index]
+                        remaining = len(conditions) - remaining_index
+                        runs.append(_ConditionRun(
+                            condition_key=_condition_key(remaining_index, remaining_condition),
+                            condition=remaining_condition,
+                            condition_summary=describe_monitor_condition(
+                                str(remaining_condition["alert_type"]),
+                                remaining_condition["parameters"],
+                            ),
+                            outcome="failed",
+                            detail=f"总评估超时（{budget:g}s），剩余 {remaining} 个条件未执行",
+                            targets_known=False,
+                        ))
+                    break
+                timeout_seconds = remaining_budget
             runs.append(
                 self._evaluate_condition(
                     task,
@@ -548,6 +596,7 @@ class MonitorPlanService:
                     index,
                     condition,
                     shared_cache=shared_cache,
+                    timeout_seconds=timeout_seconds,
                 )
             )
 
@@ -559,6 +608,7 @@ class MonitorPlanService:
             collection.degraded_targets += run.degraded
             collection.failed_targets += run.failed
             collection.timeouts += run.timeouts
+            collection.overflow_targets += run.overflow_targets
             if run.outcome == "skipped":
                 collection.skipped_conditions += 1
             elif run.outcome == "degraded":
@@ -758,6 +808,7 @@ class MonitorPlanService:
                 "degraded": collection.degraded_targets,
                 "failed": collection.failed_targets,
                 "timeouts": collection.timeouts,
+                "overflow": collection.overflow_targets,
                 "skipped_conditions": collection.skipped_conditions,
                 "degraded_conditions": collection.degraded_conditions,
                 "failed_conditions": collection.failed_conditions,
@@ -795,21 +846,24 @@ class MonitorPlanService:
                 status_reason=detail,
             )
 
+        cooldown_minutes = int(payload["cooldown_minutes"])
+        cooldown_until = now + timedelta(minutes=cooldown_minutes)
         suppressed = 0
         newly_triggered: List[Dict[str, Any]] = []
         for item in collection.items:
-            state = self.db.get_monitor_plan_state(
-                task_id=task_id,
-                condition_key=str(item["condition_key"]),
-                target=str(item["target"]),
-            )
-            cooldown_until = None
-            if state and state.get("cooldown_until"):
-                try:
-                    cooldown_until = datetime.fromisoformat(str(state["cooldown_until"]))
-                except ValueError:
-                    cooldown_until = None
-            if cooldown_until is not None and cooldown_until > now:
+            try:
+                claimed = self.db.claim_monitor_plan_state(
+                    task_id=task_id,
+                    condition_key=str(item["condition_key"]),
+                    target=str(item["target"]),
+                    now=now,
+                    cooldown_until=cooldown_until,
+                )
+            except Exception as exc:
+                logger.warning("[MonitorPlan] task %s cooldown claim failed: %s", task_id, exc)
+                suppressed += 1
+                continue
+            if not claimed:
                 suppressed += 1
                 continue
             newly_triggered.append(item)
@@ -833,8 +887,6 @@ class MonitorPlanService:
                 notified = self._notify(task, content, severity, inbox_message_id)
             handled = inbox_message_id is not None or notified
             if handled:
-                cooldown_minutes = int(payload["cooldown_minutes"])
-                cooldown_until = now + timedelta(minutes=cooldown_minutes)
                 for item in newly_triggered:
                     try:
                         self.db.upsert_monitor_plan_state(
@@ -847,6 +899,16 @@ class MonitorPlanService:
                         )
                     except Exception as exc:
                         logger.warning("[MonitorPlan] task %s state write failed: %s", task_id, exc)
+            else:
+                for item in newly_triggered:
+                    try:
+                        self.db.release_monitor_plan_claim(
+                            task_id=task_id,
+                            condition_key=str(item["condition_key"]),
+                            target=str(item["target"]),
+                        )
+                    except Exception as exc:
+                        logger.warning("[MonitorPlan] task %s release claim failed: %s", task_id, exc)
 
         summary_items = [
             {

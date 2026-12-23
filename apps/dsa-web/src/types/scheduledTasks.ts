@@ -76,6 +76,7 @@ export interface MonitorPlanRunSummary {
   degraded?: number;
   failed?: number;
   timeouts?: number;
+  overflow?: number;
   skippedConditions?: number;
   degradedConditions?: number;
   failedConditions?: number;

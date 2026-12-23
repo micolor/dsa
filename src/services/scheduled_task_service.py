@@ -49,6 +49,7 @@ AGENT_MAX_STEPS_DEFAULT = 10
 AGENT_MAX_STEPS_MIN = 1
 AGENT_MAX_STEPS_MAX = 30
 AGENT_TASK_TYPES = ("agent_task", "agent_prompt")
+MONITOR_PLAN_ACTIVE_RUN_STALE_MINUTES = 30
 
 
 class ScheduledTaskValidationError(ValueError):
@@ -591,17 +592,38 @@ class ScheduledTaskService:
                 "timeout_seconds": payload.get("timeout_seconds", AGENT_TIMEOUT_SECONDS_DEFAULT),
                 "max_steps": payload.get("max_steps", AGENT_MAX_STEPS_DEFAULT),
             }
-        run_id = self.db.save_scheduled_task_run(
-            task_id=task_id,
-            trigger_source=trigger_source,
-            status="running",
-            scheduled_for=scheduled_for,
-            slot_key=slot_key,
-            task_queue_id=queue_task_id,
-            summary=initial_summary,
-        )
-        if run_id is None:
-            return {"task_id": task_id, "status": "skipped", "message": "该时点已执行过"}
+        if task.get("task_type") == "monitor_plan":
+            run_id, claim_reason = self.db.claim_scheduled_task_run(
+                task_id=task_id,
+                trigger_source=trigger_source,
+                status="running",
+                scheduled_for=scheduled_for,
+                slot_key=slot_key,
+                task_queue_id=queue_task_id,
+                summary=initial_summary,
+                active_stale_before=datetime.now() - timedelta(
+                    minutes=MONITOR_PLAN_ACTIVE_RUN_STALE_MINUTES
+                ),
+            )
+            if run_id is None:
+                message = (
+                    "上一次监控仍在执行中，跳过本次"
+                    if claim_reason == "already_running"
+                    else "该时点已执行过"
+                )
+                return {"task_id": task_id, "status": "skipped", "message": message}
+        else:
+            run_id = self.db.save_scheduled_task_run(
+                task_id=task_id,
+                trigger_source=trigger_source,
+                status="running",
+                scheduled_for=scheduled_for,
+                slot_key=slot_key,
+                task_queue_id=queue_task_id,
+                summary=initial_summary,
+            )
+            if run_id is None:
+                return {"task_id": task_id, "status": "skipped", "message": "该时点已执行过"}
 
         if task["trading_day_only"] and not self._is_trading_day(task, scheduled_for.date() if scheduled_for else None):
             status, message = "skipped", "非交易日，跳过执行"

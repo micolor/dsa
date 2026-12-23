@@ -71,7 +71,7 @@ class _TriggeredAlertService:
         self.calls = []
         self.targets_by_type = targets_by_type or {}
 
-    def evaluate_definition(self, payload, *, config=None, shared_cache=None):
+    def evaluate_definition(self, payload, *, config=None, shared_cache=None, timeout_seconds=None):
         self.calls.append(payload)
         alert_type = payload["alert_type"]
         results = self.targets_by_type.get(alert_type, [
@@ -246,7 +246,7 @@ def test_evaluate_task_fails_when_all_conditions_error(tmp_path):
     db = _db(tmp_path)
 
     class _BrokenAlertService:
-        def evaluate_definition(self, payload, *, config=None, shared_cache=None):
+        def evaluate_definition(self, payload, *, config=None, shared_cache=None, timeout_seconds=None):
             return {"status": "evaluation_error", "message": "quote unavailable", "target_results": []}
 
     service = MonitorPlanService(
@@ -397,9 +397,11 @@ class _StaticAlertService:
     def __init__(self, result):
         self.result = result
         self.calls = []
+        self.timeouts = []
 
-    def evaluate_definition(self, payload, *, config=None, shared_cache=None):
+    def evaluate_definition(self, payload, *, config=None, shared_cache=None, timeout_seconds=None):
         self.calls.append((payload, shared_cache))
+        self.timeouts.append(timeout_seconds)
         return self.result
 
 
@@ -574,10 +576,191 @@ def test_evaluate_task_total_budget_stops_remaining_conditions(tmp_path):
     status, message, summary = service.evaluate_task(task)
 
     assert len(alert_service.calls) == 1
+    assert alert_service.timeouts == [None]
     assert status == "degraded"
     assert "总评估超时" in message
     assert summary["monitor_plan"]["failed_conditions"] == 1
     assert "总评估超时" in summary["monitor_plan"]["status_reason"]
+
+
+def test_monitor_plan_passes_remaining_budget_to_alert_evaluation(tmp_path):
+    db = _db(tmp_path)
+    alert_service = _StaticAlertService(_result([
+        {
+            "target": "300750",
+            "display_target": "300750",
+            "status": "not_triggered",
+            "record_status": None,
+            "triggered": False,
+            "message": "ok",
+        },
+    ]))
+    service = MonitorPlanService(
+        config=_config(),
+        db=db,
+        alert_service=alert_service,
+        now_provider=lambda: datetime(2026, 12, 23, 10, 0),
+        evaluation_budget_seconds=5,
+    )
+    task = {"id": 28, "name": "严格预算", "payload": _plan_payload()}
+
+    service.evaluate_task(task)
+
+    assert len(alert_service.timeouts) == 1
+    assert alert_service.timeouts[0] is not None
+    assert 0 < alert_service.timeouts[0] <= 5
+
+
+def test_monitor_plan_surfaces_overflow_targets_as_degraded(tmp_path):
+    db = _db(tmp_path)
+    alert_service = _StaticAlertService(_result([
+        {
+            "target": "600519",
+            "display_target": "自选股 - 600519",
+            "status": "not_triggered",
+            "record_status": None,
+            "triggered": False,
+            "message": "ok",
+        },
+        {
+            "target": "watchlist:default:overflow",
+            "display_target": "展开目标超限",
+            "status": "not_triggered",
+            "record_status": "degraded",
+            "triggered": False,
+            "message": "Skipped 5 targets over soft cap",
+        },
+    ]))
+    service = MonitorPlanService(
+        config=_config(),
+        db=db,
+        alert_service=alert_service,
+        now_provider=lambda: datetime(2026, 12, 23, 10, 0),
+    )
+    task = {
+        "id": 29,
+        "name": "大自选",
+        "payload": _plan_payload(target_scope="watchlist", target="default"),
+    }
+
+    status, message, summary = service.evaluate_task(task)
+
+    assert status == "degraded"
+    assert "超过单次评估上限" in message
+    assert summary["monitor_plan"]["overflow"] == 5
+    assert summary["monitor_plan"]["degraded"] == 1
+    assert "超过单次评估上限" in summary["monitor_plan"]["status_reason"]
+
+
+def test_monitor_plan_cooldown_claim_is_atomic_and_releasable(tmp_path):
+    db = _db(tmp_path)
+    now = datetime(2026, 12, 23, 10, 0)
+    until = now + timedelta(minutes=60)
+
+    assert db.claim_monitor_plan_state(
+        task_id=30,
+        condition_key="1:price_cross:abc",
+        target="300750",
+        now=now,
+        cooldown_until=until,
+    ) is True
+    assert db.claim_monitor_plan_state(
+        task_id=30,
+        condition_key="1:price_cross:abc",
+        target="300750",
+        now=now,
+        cooldown_until=until,
+    ) is False
+
+    db.release_monitor_plan_claim(
+        task_id=30,
+        condition_key="1:price_cross:abc",
+        target="300750",
+    )
+    assert db.claim_monitor_plan_state(
+        task_id=30,
+        condition_key="1:price_cross:abc",
+        target="300750",
+        now=now,
+        cooldown_until=until,
+    ) is True
+
+
+def test_scheduled_task_skips_overlapping_monitor_plan_run(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    service = ScheduledTaskService(config=_config(), db=db)
+    task = service.create_task({
+        "name": "每 5 分钟盯盘",
+        "task_type": "monitor_plan",
+        "schedule_mode": "interval",
+        "interval_minutes": 5,
+        "payload": _plan_payload(),
+        "trading_day_only": False,
+    })
+    active_run_id = db.save_scheduled_task_run(
+        task_id=task["id"],
+        trigger_source="schedule",
+        status="running",
+        message="正在检查",
+    )
+    assert active_run_id is not None
+
+    result = service.execute(task, trigger_source="manual")
+
+    assert result["status"] == "skipped"
+    assert "仍在执行中" in result["message"]
+    assert len(db.list_scheduled_task_runs(task_id=task["id"], limit=10)) == 1
+
+
+def test_alert_evaluate_definition_marks_overflow_targets(tmp_path, monkeypatch):
+    db = _db(tmp_path)
+    config = SimpleNamespace(stock_list=[f"{600000 + i}" for i in range(103)])
+    service = AlertService(db)
+    monkeypatch.setattr(
+        "src.services.alert_service._resolve_stock_trading_day_flags",
+        lambda *args, **kwargs: {
+            "trading_day_check_enabled": False,
+            "market_is_open": True,
+        },
+    )
+
+    async def fake_evaluate(payloads, monitor):
+        results = []
+        for payload in payloads:
+            rule = payload.rule
+            record_status = getattr(rule, "record_status", None)
+            results.append({
+                "target": payload.effective_target,
+                "display_target": payload.display_target,
+                "status": "not_triggered",
+                "record_status": record_status,
+                "triggered": False,
+                "observed_value": None,
+                "threshold": None,
+                "message": getattr(rule, "message", "ok"),
+            })
+        return results
+
+    monkeypatch.setattr(service, "_evaluate_runtime_payloads", fake_evaluate)
+
+    result = service.evaluate_definition({
+        "name": "大自选",
+        "target_scope": "watchlist",
+        "target": "default",
+        "alert_type": "price_cross",
+        "parameters": {"direction": "below", "price": 10},
+        "severity": "warning",
+    }, config=config)
+
+    overflow_items = [
+        item for item in result["target_results"]
+        if "over soft cap" in str(item.get("message") or "")
+    ]
+    assert len(overflow_items) == 1
+    assert overflow_items[0]["record_status"] == "degraded"
+    assert "Skipped 3 targets over soft cap" in overflow_items[0]["message"]
+    assert result["degraded_count"] == 1
+    assert len(result["target_results"]) == 101
 
 
 def test_monitor_plan_conditions_share_evaluation_cache(tmp_path):

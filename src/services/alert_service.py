@@ -348,6 +348,7 @@ class AlertService:
         *,
         config: Optional[Any] = None,
         shared_cache: Optional[Dict[str, Any]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Validate and evaluate one alert definition without persisting a rule.
 
@@ -374,9 +375,15 @@ class AlertService:
             payloads = self.build_runtime_payloads(
                 row,
                 config=config,
-                include_overflow_payload=False,
+                include_overflow_payload=True,
             )
             monitor = EventMonitor()
+            timeout_kwargs: Dict[str, Any] = {}
+            if timeout_seconds is not None:
+                timeout_kwargs = {
+                    "total_timeout_seconds": max(0.001, float(timeout_seconds)),
+                    "target_timeout_seconds": max(0.001, float(timeout_seconds)),
+                }
             if shared_cache is not None:
                 cached_monitor = shared_cache.get("monitor")
                 if isinstance(cached_monitor, EventMonitor):
@@ -390,7 +397,10 @@ class AlertService:
                     monitor,
                     daily_cache=daily_cache,
                     report_cache=report_cache,
+                    **timeout_kwargs,
                 )
+            elif timeout_kwargs:
+                coro = self._evaluate_runtime_payloads(payloads, monitor, **timeout_kwargs)
             else:
                 coro = self._evaluate_runtime_payloads(payloads, monitor)
             results = self._run_coroutine(coro)
@@ -398,7 +408,9 @@ class AlertService:
                 0,
                 fields["target_scope"],
                 results,
-                target_limit=EXPANDED_TARGET_SOFT_CAP,
+                # One extra slot keeps the overflow marker visible alongside
+                # all capped targets.
+                target_limit=EXPANDED_TARGET_SOFT_CAP + 1,
             )
         except Exception as exc:
             sanitized_message = self._sanitize_text(str(exc) or "Alert evaluation failed")
@@ -455,21 +467,39 @@ class AlertService:
         *,
         daily_cache: Optional[Dict[Any, Any]] = None,
         report_cache: Optional[Dict[Tuple[Optional[int], str], Any]] = None,
+        total_timeout_seconds: Optional[float] = None,
+        target_timeout_seconds: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         semaphore = asyncio.Semaphore(8)
         if daily_cache is None:
             daily_cache = {}
         if report_cache is None:
             report_cache = {}
+        target_timeout = (
+            DRY_RUN_TARGET_TIMEOUT_SECONDS
+            if target_timeout_seconds is None
+            else min(DRY_RUN_TARGET_TIMEOUT_SECONDS, max(0.001, float(target_timeout_seconds)))
+        )
+        total_timeout = (
+            DRY_RUN_TOTAL_TIMEOUT_SECONDS
+            if total_timeout_seconds is None
+            else min(DRY_RUN_TOTAL_TIMEOUT_SECONDS, max(0.001, float(total_timeout_seconds)))
+        )
 
         async def _evaluate_one(payload: RuntimeAlertPayload) -> Dict[str, Any]:
             async with semaphore:
                 try:
                     result = await asyncio.wait_for(
                         self._evaluate_rule(payload.rule, monitor, daily_cache=daily_cache, report_cache=report_cache),
-                        timeout=DRY_RUN_TARGET_TIMEOUT_SECONDS,
+                        timeout=target_timeout,
                     )
                 except asyncio.TimeoutError:
+                    logger.warning(
+                        "[AlertService] evaluation timed out after %.2fs: type=%s target=%s",
+                        target_timeout,
+                        getattr(payload.rule, "alert_type", "unknown"),
+                        payload.effective_target,
+                    )
                     result = {
                         "rule_id": self._runtime_rule_id(payload.rule),
                         "status": "not_triggered",
@@ -499,7 +529,7 @@ class AlertService:
                 return result_to_target_result(payload, result)
 
         tasks = [asyncio.create_task(_evaluate_one(payload)) for payload in payloads]
-        done, pending = await asyncio.wait(tasks, timeout=DRY_RUN_TOTAL_TIMEOUT_SECONDS)
+        done, pending = await asyncio.wait(tasks, timeout=total_timeout)
         for task in pending:
             task.cancel()
         if pending:
@@ -606,7 +636,7 @@ class AlertService:
         return self._not_triggered(
             rule,
             current_price,
-            f"{rule.stock_code} price {current_price} did not cross {rule.direction} {rule.price}",
+            f"{rule.stock_code} price {current_price} is not {rule.direction} {rule.price}",
             threshold=threshold,
             data_source="realtime_quote",
             data_timestamp=self._extract_quote_datetime(quote),
@@ -677,7 +707,7 @@ class AlertService:
         return self._not_triggered(
             rule,
             current_change_pct,
-            f"{rule.stock_code} change {current_change_pct:+.2f}% did not cross {direction} {threshold:.2f}%",
+            f"{rule.stock_code} change {current_change_pct:+.2f}% did not reach {direction} {threshold:.2f}%",
             threshold=threshold,
             data_source="realtime_quote",
             data_timestamp=self._extract_quote_datetime(quote),
