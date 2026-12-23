@@ -1049,6 +1049,9 @@ class Config:
     paper_auto_trade_lookback_days: int = 7  # Only auto-trade active signals created within this window
     paper_screening_auto_buy_enabled: bool = True  # Turn each screening run's top picks into paper buy signals
     paper_screening_top_n: int = 3  # How many screening candidates to auto-buy per run
+    paper_screening_min_llm_score: float = 80.0  # Min screening LLM score required for auto-buy (0 disables)
+    paper_max_positions: int = 5  # Max concurrent open paper positions
+    paper_stop_loss_cooldown_days: int = 7  # Days to block re-entry after a stop-loss exit (0 disables)
     paper_position_weight: float = 0.20  # Target weight of total assets allocated per opened position
     paper_initial_capital: float = 1000000.0  # Starting cash for a newly created paper account
     paper_notify_enabled: bool = False  # Push a notification for live paper fills (backfill replays stay silent)
@@ -2121,6 +2124,27 @@ class Config:
                 field_name='PAPER_SCREENING_TOP_N',
                 minimum=1,
                 maximum=20,
+            ),
+            paper_screening_min_llm_score=parse_env_float(
+                os.getenv('PAPER_SCREENING_MIN_LLM_SCORE'),
+                80.0,
+                field_name='PAPER_SCREENING_MIN_LLM_SCORE',
+                minimum=0.0,
+                maximum=100.0,
+            ),
+            paper_max_positions=parse_env_int(
+                os.getenv('PAPER_MAX_POSITIONS'),
+                5,
+                field_name='PAPER_MAX_POSITIONS',
+                minimum=1,
+                maximum=50,
+            ),
+            paper_stop_loss_cooldown_days=parse_env_int(
+                os.getenv('PAPER_STOP_LOSS_COOLDOWN_DAYS'),
+                7,
+                field_name='PAPER_STOP_LOSS_COOLDOWN_DAYS',
+                minimum=0,
+                maximum=60,
             ),
             paper_position_weight=parse_env_float(
                 os.getenv('PAPER_POSITION_WEIGHT'),

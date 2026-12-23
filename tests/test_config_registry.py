@@ -586,6 +586,26 @@ class TestIssue1512SettingsFields(unittest.TestCase):
             self.assertIn("restart_required", field.get("warning_codes", []))
 
 
+class TestPaperStrategyFieldsRegistered(unittest.TestCase):
+    """Paper strategy guards should be configurable from the settings page."""
+
+    def test_paper_strategy_fields_are_registered_base_numbers(self):
+        expected = {
+            "PAPER_SCREENING_MIN_LLM_SCORE": ("number", "80", 0, 100),
+            "PAPER_MAX_POSITIONS": ("integer", "5", 1, 50),
+            "PAPER_STOP_LOSS_COOLDOWN_DAYS": ("integer", "7", 0, 60),
+        }
+        registered = set(get_registered_field_keys())
+        for key, (data_type, default_value, minimum, maximum) in expected.items():
+            field = get_field_definition(key)
+            self.assertIn(key, registered)
+            self.assertEqual(field["category"], "base", key)
+            self.assertEqual(field["data_type"], data_type, key)
+            self.assertEqual(field["default_value"], default_value, key)
+            self.assertEqual(field["validation"], {"min": minimum, "max": maximum}, key)
+            self.assertTrue(field["help_key"], key)
+
+
 class TestEnvExampleWebSettingsCoverage(unittest.TestCase):
     """Active .env.example keys must be registered or intentionally hidden."""
 

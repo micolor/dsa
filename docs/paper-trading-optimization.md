@@ -17,7 +17,7 @@
 - ✅ **分类归位（H / I 的设置项归入「基础设置」）** 已实施：见第 14 节。
 - ✅ **方向 J（跨进程账户锁）** 已实施：`PaperService._account_write_lock` 在进程内 RLock 之外增加按账户的 `flock` 文件锁（锁文件与 SQLite 同目录）。信号消费、每日估值、回填、重置共用同一把锁；抢锁超时抛 `PaperAccountBusy`，API 返回 409，自动交易计入 `errors` 并在下一轮重试。已补充并发占锁回归用例。
 - ✅ **方向 K（多市场估值一致性）** 已实施：`resolve_valuation_date` 取所有持仓市场已完成交易日的**最小值**，等待最慢市场收盘再写快照；`_valuate` 按每个持仓自己市场的最近已完成交易日取 bar，缺 bar 时不再沿用旧 `market_value`，而是本次不写快照并返回 `data_unavailable` 供下一轮重试。`/paper/refresh` 响应新增 `status` / `missing_symbols` / `snapshot_written`。
-- ✅ **方向 L（选股结果自动买入）** 已实施：`ScreeningService.screen()` 保存运行结果后调用 `PaperService.auto_buy_screening_run`，把前 `PAPER_SCREENING_TOP_N` 名候选落成 `trace_id=screening:<run_id>` 的 `buy` 信号并立即走信号消费链路。只在已有 active 账户时执行；同一 run 重复执行按 `trace_id + 股票` 去重。默认 `-5%` 止损 / `+10%` 止盈，仓位权重、现金和跨进程锁与报告信号一致。配置项 `PAPER_SCREENING_AUTO_BUY_ENABLED` / `PAPER_SCREENING_TOP_N`。
+- ✅ **方向 L（选股结果自动买入）** 已实施：`ScreeningService.screen()` 保存运行结果后调用 `PaperService.auto_buy_screening_run`，把前 `PAPER_SCREENING_TOP_N` 名候选落成 `trace_id=screening:<run_id>` 的 `buy` 信号并立即走信号消费链路。只在已有 active 账户时执行；同一 run 重复执行按 `trace_id + 股票` 去重。默认 `-5%` 止损 / `+10%` 止盈，仓位权重、现金和跨进程锁与报告信号一致。配置项 `PAPER_SCREENING_AUTO_BUY_ENABLED` / `PAPER_SCREENING_TOP_N`（后续策略收紧见第 26 节）。
 
 ## 1. 模块现状
 
@@ -599,3 +599,21 @@
 **边界**：`plan_invalidated` 只用于买入侧；加仓/卖出不受影响。旧信号没有百分比 metadata，仍用原绝对价位，但同样经过计划有效性检查。开盘价缺失时回退到收盘价，不阻塞成交。
 
 **验证**：`tests/test_paper_service.py` 新增 5 例——盘后信号按下一 session 开盘成交、盘中信号仍按收盘成交、成交价贴近止损被拒、跳空跌破止损被拒、带百分比 metadata 的信号按成交价重算止损/止盈；`tests/test_paper_disposition_labels.py` 继续校验前后端 disposition 集合与中英文案一致。`tests/test_paper_service.py`、`test_paper_signal_reuse.py`、`test_paper_api.py`、`test_paper_disposition_labels.py`、选股/调度相关用例共 257 例通过。
+
+## 25. 并发写锁内重读账户余额（已实施）
+
+- **问题**：账户写锁只保护写入临界区，但 `process_signal`、`run_daily_valuation`、`backfill_history` 都在**拿锁之前**读取 `paper_accounts`。当 `paper_daily_valuation` 与 `paper_auto_trade` 在同一秒被调度时，后拿到锁的一侧仍持有等待前的旧 `cash`，`_apply_cash()` 用旧余额加/减后写回，直接覆盖另一侧刚提交的变化。实测账户 2 在 2026-12-23：估值止损卖出 603127 回款 11,632.06 后，自动交易买入 601360 以等待前的旧现金重新计算，把回款覆盖掉，账面净值从约 9.6 万变成 84,809.33（-15.19%）。
+- **改法**：三个写入口在 `_account_write_lock` 内重新 `get_account` 并用最新账户对象执行后续计算/快照；`process_signal` 仍保留锁内 `active` 状态复检。
+- **回归测试**：`tests/test_paper_service.py` 新增三例，模拟等待锁期间另一写入更新现金，分别验证信号消费、当日估值止损、历史回填都不会覆盖新余额。
+
+
+## 26. 买入策略收紧：质量门槛、持仓上限与止损冷却（已实施）
+
+- **问题**：选股自动买入此前只按 `screen_score` 取每轮前 3 名，且选股定时任务一天多次运行，没有组合层约束，账户 2 一度堆到 7 只持仓，多只标的买入后很快触发 `-5%` 止损；被洗出后下一次选股命中同一只又会重新买入。
+- **数据依据**：账户 2 历史已平仓 14 笔中 11 笔为止损，亏损主要来自频繁止损与手续费；候选历史样本中 `llm_score >= 80` 的后续表现明显好于低分/未评分候选。
+- **改法**：
+  1. **LLM 质量门槛**：`PaperService.auto_buy_screening_run()` 只把 `llm_score >= PAPER_SCREENING_MIN_LLM_SCORE`（默认 80）的候选转为 `buy` 信号；缺少 `llm_score`、非数值或低于阈值的候选跳过；`0` 关闭该过滤。`llm_score` 写入信号 `metadata` 便于追溯。
+  2. **最大持仓数**：`PaperService._open_or_add()` 在新建持仓前检查当前持仓数，达到 `PAPER_MAX_POSITIONS`（默认 5）时返回 `max_positions`；已有持仓加仓不受限，调低上限不会强制卖出存量持仓。
+  3. **止损冷却**：`paper_repo.latest_stop_loss_date()` 查询同一账户该股票最近一次 `sell` 且 `reason` 为 `stop_loss` / `ambiguous_stop_loss` 的成交日；冷却期内 `PAPER_STOP_LOSS_COOLDOWN_DAYS`（默认 7 自然日，0 关闭）禁止新开仓，返回 `stop_loss_cooldown`。
+- **兼容**：新增 disposition 已同步 `PaperRecordsList.tsx` 与 `featureText.ts` 中英文标签；三项配置已注册到 `config_registry.py` 并补齐设置页中英文帮助；默认值保持“不配置也可运行”，可通过环境变量或设置页调整；`docs/full-guide.md` 与 `.env.example` 已同步，`docs/full-guide_EN.md` 当前没有模拟盘章节，未新增英文段落。
+- **验证**：`tests/test_paper_service.py` 覆盖低分/缺分候选跳过、最大持仓阻断新开仓但允许加仓、止损冷却期内禁止同股重开；`tests/test_paper_disposition_labels.py` 校验前后端 disposition 集合与双语文案一致。

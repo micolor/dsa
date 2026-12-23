@@ -159,6 +159,9 @@ export const PaperRecordsList: React.FC<Props> = ({
     plan_invalidated: { label: text.dispPlanInvalidated, variant: 'warning' },
     // A 股 T+1：当日买入的股份当日不可卖，卖出信号被拒（信号已消费，不再重试）。
     t_plus_one: { label: text.dispTPlusOne, variant: 'warning' },
+    // 组合层买入约束：持仓数已达上限 / 该标的刚止损处于冷却期。
+    max_positions: { label: text.dispMaxPositions, variant: 'warning' },
+    stop_loss_cooldown: { label: text.dispStopLossCooldown, variant: 'warning' },
   };
   // 成交流水 reason：区分「主动跟单」与「被动风控退出」，用徽章+颜色一眼可辨。
   // 未知值回退为原样文本，避免丢信息。

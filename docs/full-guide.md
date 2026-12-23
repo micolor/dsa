@@ -1919,6 +1919,8 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 
 - 先处理 `sell` / `reduce` 释放现金，再按 `score` 从高到低处理 `buy` / `add`；`hold` / `watch` / `avoid` / `alert` 不产生交易。
 - 同一信号只消费一次；行情暂不可用时不记为已消费，下一次自动交易或手动回填会重试。
+- 最大同时持仓数 `PAPER_MAX_POSITIONS`（默认 5）：新开仓达到上限时记 `max_positions`，已有持仓加仓不受限。
+- 止损冷却 `PAPER_STOP_LOSS_COOLDOWN_DAYS`（默认 7 自然日）：同一股票止损后冷却期内禁止重新开仓，记 `stop_loss_cooldown`。
 - 只影响模拟账户，不涉及真实资金，也不额外调用 LLM 决定“买哪只”。
 - 手动执行：模拟盘页「自动交易」按钮，或 `POST /api/v1/paper/auto-trade?lookback_days=7`。
 - 关闭自动交易：`PAPER_AUTO_TRADE_ENABLED=false`；关闭后仍可在模拟盘页手动回填历史信号。
@@ -1929,6 +1931,8 @@ worker 会把 `triggered`、`skipped`、`degraded`、`failed` 写入 `alert_trig
 每次选股运行完成后，系统可以把本次排名前 `PAPER_SCREENING_TOP_N`（默认 3）的候选自动转成模拟盘 `buy` 信号：
 
 - 选股候选会先落成一条普通决策信号（`trace_id=screening:<run_id>`，来源 `screening`），再走和报告信号完全相同的消费链路：同信号幂等、每只 20% 目标仓位、现金/费用校验、跨进程账户锁。
+- 质量门槛 `PAPER_SCREENING_MIN_LLM_SCORE`（默认 80）：只把 `llm_score` 达到阈值的候选转为信号；缺少 `llm_score` 或评分不足的候选不自动买入，设为 0 关闭该过滤。
+- 组合约束：最大同时持仓 `PAPER_MAX_POSITIONS`（默认 5），止损后同股冷却 `PAPER_STOP_LOSS_COOLDOWN_DAYS`（默认 7 天），分别以 `max_positions` / `stop_loss_cooldown` 记入信号结果。
 - 只在已经存在 active 模拟账户时执行；选股本身不会创建账户。没有账户时响应里的 `paper_screening_auto_buy.status` 为 `no_account`。
 - 同一 `run_id` 重复执行会按 `trace_id + 股票` 去重，不会重复买入；同一天多次选股会分别评估，现金不足时记录 `no_cash`。
 - 盘后生成的信号在下一交易日按**开盘价**成交（盘中信号仍按当日收盘价）；选股信号按实际成交价重算 `-5%` 止损、`+10%` 止盈，只用于模拟退出。

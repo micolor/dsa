@@ -428,10 +428,11 @@ def test_auto_buy_screening_run_buys_top_candidates_and_is_idempotent(isolated_d
         "market": "cn",
         "candidates": [
             {"rank": 1, "code": "600519", "name": "贵州茅台", "score": 88, "price": 100.0,
-             "llm_confidence": 0.8, "reason": "量价同步", "risk_flags": ["高估值"]},
+             "llm_score": 88.0, "llm_confidence": 0.8, "reason": "量价同步", "risk_flags": ["高估值"]},
             {"rank": 2, "code": "000001", "name": "平安银行", "score": 80, "price": 10.0,
-             "llm_confidence": 0.7},
-            {"rank": 3, "code": "000002", "name": "万科A", "score": 70, "price": 8.0},
+             "llm_score": 82.0, "llm_confidence": 0.7},
+            {"rank": 3, "code": "000002", "name": "万科A", "score": 70, "price": 8.0,
+             "llm_score": 70.0},
         ],
     }
 
@@ -454,6 +455,7 @@ def test_auto_buy_screening_run_buys_top_candidates_and_is_idempotent(isolated_d
         metadata = json.loads(row.metadata_json)
         assert metadata["stop_loss_pct"] == 0.05
         assert metadata["take_profit_pct"] == 0.10
+        assert metadata["llm_score"] >= 80.0
 
     # Re-running the same screening run must not create new signals or trades.
     again = service.auto_buy_screening_run(run, top_n=2, now=datetime(2026, 1, 5, 17, 30))
@@ -461,6 +463,85 @@ def test_auto_buy_screening_run_buys_top_candidates_and_is_idempotent(isolated_d
     assert again["signals_created"] == 0
     assert again["skipped"] == 2
     assert len(service.get_trades(account_id)["items"]) == 2
+
+
+def test_auto_buy_screening_run_skips_low_or_missing_llm_scores(isolated_db, service):
+    d = date(2026, 1, 6)
+    for code, price in (("600519", 100.0), ("000001", 10.0), ("000002", 8.0)):
+        _seed_daily(isolated_db, code, d, price, price, price, price)
+    account_id = service.get_or_create_account()["account_id"]
+    run = {
+        "run_id": "screen-run-quality",
+        "strategy": "capital_heat",
+        "market": "cn",
+        "candidates": [
+            {"rank": 1, "code": "600519", "name": "贵州茅台", "score": 70, "price": 100.0,
+             "llm_score": 79.9},
+            {"rank": 2, "code": "000001", "name": "平安银行", "score": 75, "price": 10.0,
+             "llm_score": 80.0},
+            {"rank": 3, "code": "000002", "name": "万科A", "score": 72, "price": 8.0},
+        ],
+    }
+
+    result = service.auto_buy_screening_run(run, top_n=3, now=datetime(2026, 1, 5, 17, 0))
+
+    assert result["candidates"] == 1
+    assert result["signals_created"] == 1
+    assert result["processed"] == 1
+    positions = service.get_positions(account_id)
+    assert [p["stock_code"] for p in positions if p["status"] == "open"] == ["000001"]
+
+
+def test_max_positions_blocks_new_open_but_not_add(isolated_db, service):
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _seed_daily(isolated_db, "000001", d1, 10, 10, 10, 10)
+    service.max_positions = 1
+    account_id = service.get_or_create_account()["account_id"]
+
+    first = _make_signal(isolated_db, action="buy", code="600519", entry_high=100.0,
+                         created_at=datetime(2026, 1, 5))
+    assert service.process_signal(first.id)["disposition"] == "opened"
+
+    second = _make_signal(isolated_db, action="buy", code="000001", entry_high=10.0,
+                          created_at=datetime(2026, 1, 5))
+    result = service.process_signal(second.id)
+    assert result["disposition"] == "max_positions"
+    open_codes = [p["stock_code"] for p in service.get_positions(account_id) if p["status"] == "open"]
+    assert open_codes == ["600519"]
+
+    add = _make_signal(isolated_db, action="add", code="600519", entry_high=100.0,
+                       created_at=datetime(2026, 1, 5))
+    assert service.process_signal(add.id)["disposition"] in {"hold", "added"}
+
+
+def test_stop_loss_cooldown_blocks_reentry_for_same_stock(isolated_db, service):
+    d1 = date(2026, 1, 5)
+    d2 = date(2026, 1, 6)
+    d3 = date(2026, 1, 7)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _seed_daily(isolated_db, "600519", d2, 90, 90, 90, 90)
+    _seed_daily(isolated_db, "600519", d3, 100, 100, 100, 100)
+    account_id = service.get_or_create_account()["account_id"]
+
+    buy = _make_signal(isolated_db, action="buy", entry_high=100.0, stop_loss=95.0,
+                       target_price=115.0, created_at=datetime(2026, 1, 5))
+    assert service.process_signal(buy.id)["disposition"] == "opened"
+    service.run_daily_valuation(account_id, as_of_date=d2)
+    assert service.paper_repo.latest_stop_loss_date(account_id, "600519") == d2
+    assert service.paper_repo.get_open_position(account_id, "600519") is None
+
+    reentry = _make_signal(isolated_db, action="buy", entry_high=100.0,
+                           created_at=datetime(2026, 1, 7, 1, 0))
+    result = service.process_signal(reentry.id)
+    assert result["disposition"] == "stop_loss_cooldown"
+    assert service.paper_repo.get_open_position(account_id, "600519") is None
+
+    # 冷却期关闭后（或过期后）允许再次买入。
+    service.stop_loss_cooldown_days = 0
+    reentry_after = _make_signal(isolated_db, action="buy", entry_high=100.0,
+                                 created_at=datetime(2026, 1, 7, 1, 0))
+    assert service.process_signal(reentry_after.id)["disposition"] == "opened"
 
 
 def test_auto_buy_screening_run_skips_stale_or_fallback_snapshot(isolated_db, service):
@@ -791,6 +872,37 @@ def test_backfill_replays_signals(isolated_db, service):
     assert service.get_equity_curve(account_id)  # curve non-empty
 
 
+def test_concurrent_cash_update_survives_backfill(isolated_db, service):
+    """回填等待锁期间写入的现金不能被回填操作覆盖。"""
+    from contextlib import contextmanager
+
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    account_id = service.get_or_create_account()["account_id"]
+
+    original_lock = service._account_write_lock
+    updated = False
+
+    @contextmanager
+    def racing_lock(account_id_arg):
+        nonlocal updated
+        with original_lock(account_id_arg):
+            if not updated:
+                updated = True
+                service.paper_repo.update_account(account_id, {"cash": 500000.0})
+            yield
+
+    service._account_write_lock = racing_lock
+    result = service.backfill_history(account_id, from_date=date(2026, 1, 1), to_date=date(2026, 1, 31))
+
+    assert result["signals_replayed"] == 1
+    trade = next(t for t in service.get_trades(account_id)["items"] if t["side"] == "buy")
+    # 新现金 50 万 → 目标仓位 10 万（20%），而不是旧内存 100 万的 20 万。
+    assert trade["amount"] == pytest.approx(100000.0)
+    assert service.get_snapshot(account_id)["cash"] == pytest.approx(500000.0 - trade["amount"] - trade["fee"])
+
+
 def test_backfill_paginates_past_repo_cap(isolated_db, service):
     # The repo's list() caps page_size at 100; backfill must replay every signal
     # in the range, not silently drop the tail.
@@ -1057,6 +1169,73 @@ def test_process_signal_reports_busy_when_another_process_holds_account_lock(iso
 
     assert result["status"] == "busy"
     assert service.get_signals(account_id)["total"] == 0
+
+
+def test_concurrent_cash_update_survives_signal_consumption(isolated_db, service):
+    """等待账户锁期间写入的现金不能被信号消费的旧内存快照覆盖。"""
+    from contextlib import contextmanager
+
+    d1 = date(2026, 1, 5)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    sig = _make_signal(isolated_db, action="buy", entry_high=100.0, created_at=datetime(2026, 1, 5))
+    account_id = service.get_or_create_account()["account_id"]
+
+    original_lock = service._account_write_lock
+    updated = False
+
+    @contextmanager
+    def racing_lock(account_id_arg):
+        nonlocal updated
+        with original_lock(account_id_arg):
+            # 模拟另一个已拿到锁的写入（例如当天止损卖出回款）在我们等待后提交。
+            if not updated:
+                updated = True
+                service.paper_repo.update_account(account_id, {"cash": 1234567.0})
+            yield
+
+    service._account_write_lock = racing_lock
+    result = service.process_signal(sig.id)
+
+    assert result["disposition"] == "opened"
+    trade = next(t for t in service.get_trades(account_id)["items"] if t["side"] == "buy")
+    expected_cash = 1234567.0 - trade["amount"] - trade["fee"]
+    assert service.get_snapshot(account_id)["cash"] == pytest.approx(expected_cash)
+
+
+def test_concurrent_cash_update_survives_daily_valuation(isolated_db, service):
+    """估值等待锁期间写入的现金不能被止损回款和当日快照用旧余额覆盖。"""
+    from contextlib import contextmanager
+
+    d1 = date(2026, 1, 5)
+    d2 = date(2026, 1, 6)
+    _seed_daily(isolated_db, "600519", d1, 100, 100, 100, 100)
+    _seed_daily(isolated_db, "600519", d2, 90, 90, 90, 90)
+    buy_sig = _make_signal(
+        isolated_db, action="buy", entry_high=100.0,
+        stop_loss=95.0, target_price=115.0, created_at=datetime(2026, 1, 5),
+    )
+    account_id = service.get_or_create_account()["account_id"]
+    assert service.process_signal(buy_sig.id)["disposition"] == "opened"
+
+    original_lock = service._account_write_lock
+    updated = False
+
+    @contextmanager
+    def racing_lock(account_id_arg):
+        nonlocal updated
+        with original_lock(account_id_arg):
+            if not updated:
+                updated = True
+                service.paper_repo.update_account(account_id, {"cash": 50000.0})
+            yield
+
+    service._account_write_lock = racing_lock
+    snapshot = service.run_daily_valuation(account_id, as_of_date=d2)
+
+    sell = next(t for t in service.get_trades(account_id)["items"] if t["side"] == "sell")
+    expected_cash = 50000.0 + sell["amount"] - sell["fee"]
+    assert snapshot["cash"] == pytest.approx(expected_cash)
+    assert service.get_snapshot(account_id)["cash"] == pytest.approx(expected_cash)
 
 
 def test_bar_cache_reloads_when_the_latest_session_bar_lands_later(isolated_db, service):

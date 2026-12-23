@@ -56,6 +56,13 @@ MIN_COMMISSION = 5.0
 # own; 5%/10% keeps the simulated trade from becoming a buy-and-forget position.
 _SCREENING_STOP_LOSS_PCT = 0.05
 _SCREENING_TAKE_PROFIT_PCT = 0.10
+# Portfolio-level buying discipline for screening-driven entries. Without these
+# caps every screening run/name competes for whatever cash is left: the account
+# ends up with fragmented positions and repeatedly re-enters names that just
+# stopped out.
+MAX_POSITIONS = 5
+STOP_LOSS_COOLDOWN_DAYS = 7
+SCREENING_MIN_LLM_SCORE = 80.0
 # Minimum room between the fill and the declared stop before a buy is rejected.
 # A fill already inside 1% of the stop means the session invalidated the plan:
 # booking the position would stop it out on the next tick instead of expressing
@@ -144,6 +151,9 @@ _NO_POSITION = "no_position"  # 收到 sell/reduce 信号，但没有可减的�
 # 成交价已经打到/贴近计划止损：入场时点已错过计划的 5% 风险空间，买入只会
 # 在下一轮被止损洗出。信号已消费（不重试），但不开仓。
 _PLAN_INVALIDATED = "plan_invalidated"
+# 账户已持有最大数量持仓（或同一标的处于止损冷却期），本次不新开仓。
+_MAX_POSITIONS = "max_positions"
+_STOP_LOSS_COOLDOWN = "stop_loss_cooldown"
 
 # Per-account serialization locks. Paper writes (signal consumption, daily
 # valuation, backfill, manual refresh) mutate cash/positions/trades across
@@ -248,6 +258,9 @@ class PaperService:
         self.decision_repo = decision_repo or DecisionSignalRepository(self.db)
         # Position weight as a fraction of total assets (e.g. 0.20 == 20%).
         self.position_weight = position_weight if position_weight is not None else self._default_position_weight()
+        self.max_positions = self._default_max_positions()
+        self.stop_loss_cooldown_days = self._default_stop_loss_cooldown_days()
+        self.min_screening_llm_score = self._default_screening_min_llm_score()
         # Cost model: charging nothing books every fill at an unreachable price.
         fee_enabled, commission_rate, slippage_bps, min_commission = self._fee_settings()
         self.fee_enabled = fee_enabled
@@ -268,6 +281,42 @@ class PaperService:
             return weight if 0 < weight <= 1.0 else POSITION_WEIGHT
         except Exception:  # pragma: no cover - defensive fallback
             return POSITION_WEIGHT
+
+    @staticmethod
+    def _default_max_positions() -> int:
+        try:
+            from src.config import Config
+
+            cfg = Config.get_instance()
+            value = int(getattr(cfg, "paper_max_positions", MAX_POSITIONS) or MAX_POSITIONS)
+            return value if value > 0 else MAX_POSITIONS
+        except Exception:  # pragma: no cover - defensive fallback
+            return MAX_POSITIONS
+
+    @staticmethod
+    def _default_stop_loss_cooldown_days() -> int:
+        try:
+            from src.config import Config
+
+            cfg = Config.get_instance()
+            value = getattr(cfg, "paper_stop_loss_cooldown_days", STOP_LOSS_COOLDOWN_DAYS)
+            return max(0, int(STOP_LOSS_COOLDOWN_DAYS if value is None else value))
+        except Exception:  # pragma: no cover - defensive fallback
+            return STOP_LOSS_COOLDOWN_DAYS
+
+    @staticmethod
+    def _default_screening_min_llm_score() -> float:
+        try:
+            from src.config import Config
+
+            cfg = Config.get_instance()
+            raw = getattr(cfg, "paper_screening_min_llm_score", None)
+            if raw is None:
+                return SCREENING_MIN_LLM_SCORE
+            value = float(raw)
+            return value if 0 <= value <= 100 else SCREENING_MIN_LLM_SCORE
+        except Exception:  # pragma: no cover - defensive fallback
+            return SCREENING_MIN_LLM_SCORE
 
     @staticmethod
     def _default_initial_capital() -> float:
@@ -483,11 +532,14 @@ class PaperService:
     def _process_signal_locked(self, account, signal: DecisionSignalRecord) -> Dict[str, Any]:
         with self._account_write_lock(account.id):
             # The account row was read before the lock. A concurrent reset may
-            # have archived it while we waited, so re-check the status before
-            # booking a trade into a retired account.
+            # have archived it, or another writer (daily valuation / auto trade)
+            # may have changed cash while we waited. Always re-read inside the
+            # lock: writing cash from a stale in-memory snapshot would overwrite
+            # the other writer's update (e.g. lose stop-loss sale proceeds).
             fresh = self.paper_repo.get_account(account.id)
             if fresh is None or fresh.status != "active":
                 return {"status": "account_not_found", "account_id": account.id}
+            account = fresh
             if self._signal_already_consumed(account.id, signal):
                 return {"status": "skipped", "signal_id": signal.id}
 
@@ -534,6 +586,12 @@ class PaperService:
         # Serialize valuation against signal consumption / backfill on the same
         # account so a stop-loss exit and a concurrent signal cannot interleave.
         with self._account_write_lock(account.id):
+            # Re-read inside the lock: the row loaded above may predate another
+            # writer's cash/position update, and this valuation writes both the
+            # post-exit cash and the daily equity snapshot.
+            fresh = self.paper_repo.get_account(account.id)
+            if fresh is not None:
+                account = fresh
             as_of = as_of_date or self.resolve_valuation_date(account)
             if not force and self.paper_repo.has_snapshot(account.id, as_of):
                 # 已有当日快照时复用其数据，但补齐 trade_date 以满足 PaperValuationResponse。
@@ -603,6 +661,11 @@ class PaperService:
         # Serialize the whole replay per account so it never interleaves with live
         # signal consumption or the valuation task on the same account.
         with self._account_write_lock(account.id):
+            # Reload inside the lock; waiting for the lock may have spanned other
+            # trades, and replaying against stale cash would overwrite them.
+            fresh = self.paper_repo.get_account(account.id)
+            if fresh is not None:
+                account = fresh
             for signal in signals:
                 if self._signal_already_consumed(account.id, signal):
                     continue
@@ -838,11 +901,23 @@ class PaperService:
 
         limit = max(1, min(int(top_n or 3), 20))
         run_market = str(run.get("market") or "").strip().lower() or None
-        selected = [
-            item
-            for item in candidates
-            if isinstance(item, dict) and str(item.get("code") or "").strip()
-        ][:limit]
+        min_llm_score = self.min_screening_llm_score
+        qualified: List[Dict[str, Any]] = []
+        for item in candidates:
+            if not isinstance(item, dict) or not str(item.get("code") or "").strip():
+                continue
+            if min_llm_score > 0:
+                raw_llm_score = item.get("llm_score")
+                if raw_llm_score is None:
+                    continue
+                try:
+                    llm_score = float(raw_llm_score)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(llm_score) or llm_score < min_llm_score:
+                    continue
+            qualified.append(item)
+        selected = qualified[:limit]
 
         from src.services.decision_signal_service import DecisionSignalService
 
@@ -856,6 +931,7 @@ class PaperService:
             market = get_market_for_stock(code) or run_market
             price = self._optional_positive_float(item.get("price"))
             score = self._clamp_score(item.get("score") or item.get("screen_score"))
+            llm_score = self._optional_positive_float(item.get("llm_score"))
             confidence = self._optional_unit_float(item.get("llm_confidence"))
             if confidence is None:
                 confidence = round(score / 100.0, 4)
@@ -893,6 +969,7 @@ class PaperService:
                     "screening_strategy": run.get("strategy"),
                     "screening_rank": item.get("rank"),
                     "screen_score": item.get("screen_score"),
+                    "llm_score": llm_score,
                     "screening_price": price,
                     # Exit bracket as percentages. The fill happens on a later
                     # session and can gap away from `screening_price`, so the
@@ -1220,6 +1297,15 @@ class PaperService:
         self, account, signal: DecisionSignalRecord, as_of: date, notify: bool = True
     ) -> str:
         code = signal.stock_code
+        position = self.paper_repo.get_open_position(account.id, code)
+        if position is None:
+            if (
+                self.stop_loss_cooldown_days > 0
+                and self._in_stop_loss_cooldown(account.id, code, as_of)
+            ):
+                return _STOP_LOSS_COOLDOWN
+            if len(self.paper_repo.list_open_positions(account.id)) >= self.max_positions:
+                return _MAX_POSITIONS
         bar = self._bar_for(code, as_of)
         if bar is None:
             # 拿不到当日行情 bar（数据源尚未落库）属瞬时不可用，区别于真正的观望：
@@ -1241,7 +1327,6 @@ class PaperService:
             # 信号生成后价格已经走到计划止损附近/之下，计划失效；不要再买入。
             return _PLAN_INVALIDATED
 
-        position = self.paper_repo.get_open_position(account.id, code)
         total = self._net_value(account)
         target_value = total * self.position_weight
         available_cash = max(float(account.cash or 0), 0.0)
@@ -1707,6 +1792,13 @@ class PaperService:
         positions = self.paper_repo.list_open_positions(account.id)
         market_value = sum(float(p.market_value or 0) for p in positions)
         return float(account.cash or 0) + market_value
+
+    def _in_stop_loss_cooldown(self, account_id: int, stock_code: str, as_of: date) -> bool:
+        last_stop_date = self.paper_repo.latest_stop_loss_date(account_id, stock_code)
+        if last_stop_date is None:
+            return False
+        days_since = (as_of - last_stop_date).days
+        return 0 <= days_since < self.stop_loss_cooldown_days
 
     def _apply_cash(self, account, delta: float):
         new_cash = float(account.cash or 0) + delta

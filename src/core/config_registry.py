@@ -102,6 +102,9 @@ _BASIC_SETTING_KEYS = frozenset({
     "PAPER_AUTO_TRADE_ENABLED",
     "PAPER_SCREENING_AUTO_BUY_ENABLED",
     "PAPER_SCREENING_TOP_N",
+    "PAPER_SCREENING_MIN_LLM_SCORE",
+    "PAPER_MAX_POSITIONS",
+    "PAPER_STOP_LOSS_COOLDOWN_DAYS",
 })
 
 _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
@@ -3848,6 +3851,81 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "display_order": 58,
         "help_key": "settings.base.PAPER_SCREENING_TOP_N",
         "examples": ["PAPER_SCREENING_TOP_N=3"],
+        "docs": [
+            {
+                "label": "模拟盘优化说明",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/paper-trading-optimization.md",
+            },
+        ],
+        "warning_codes": [],
+    },
+    "PAPER_SCREENING_MIN_LLM_SCORE": {
+        "title": "Paper Screening Min LLM Score",
+        "description": "Minimum llm_score (0-100, default 80) a screening candidate needs to become a paper buy signal. Candidates without an LLM score or below the threshold are skipped; set 0 to disable the gate.",
+        "category": "base",
+        "data_type": "number",
+        "ui_control": "number",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "80",
+        "options": [],
+        "validation": {"min": 0, "max": 100},
+        "display_order": 59,
+        "help_key": "settings.base.PAPER_SCREENING_MIN_LLM_SCORE",
+        "examples": [
+            "PAPER_SCREENING_MIN_LLM_SCORE=80",
+            "PAPER_SCREENING_MIN_LLM_SCORE=0",
+        ],
+        "docs": [
+            {
+                "label": "模拟盘优化说明",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/paper-trading-optimization.md",
+            },
+        ],
+        "warning_codes": [],
+    },
+    "PAPER_MAX_POSITIONS": {
+        "title": "Paper Max Positions",
+        "description": "Maximum number of concurrently open paper positions (default 5). New opens above the cap are recorded as max_positions; adding to an existing position is still allowed and lowering the cap never force-sells holdings.",
+        "category": "base",
+        "data_type": "integer",
+        "ui_control": "number",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "5",
+        "options": [],
+        "validation": {"min": 1, "max": 50},
+        "display_order": 60,
+        "help_key": "settings.base.PAPER_MAX_POSITIONS",
+        "examples": ["PAPER_MAX_POSITIONS=5"],
+        "docs": [
+            {
+                "label": "模拟盘优化说明",
+                "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/paper-trading-optimization.md",
+            },
+        ],
+        "warning_codes": [],
+    },
+    "PAPER_STOP_LOSS_COOLDOWN_DAYS": {
+        "title": "Paper Stop-Loss Cooldown Days",
+        "description": "Days to block re-opening the same stock after a stop-loss exit (default 7 calendar days; 0 disables). Signals during the cooldown are recorded as stop_loss_cooldown.",
+        "category": "base",
+        "data_type": "integer",
+        "ui_control": "number",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "7",
+        "options": [],
+        "validation": {"min": 0, "max": 60},
+        "display_order": 61,
+        "help_key": "settings.base.PAPER_STOP_LOSS_COOLDOWN_DAYS",
+        "examples": [
+            "PAPER_STOP_LOSS_COOLDOWN_DAYS=7",
+            "PAPER_STOP_LOSS_COOLDOWN_DAYS=0",
+        ],
         "docs": [
             {
                 "label": "模拟盘优化说明",

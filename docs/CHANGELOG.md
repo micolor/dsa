@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 模拟盘买入策略收紧：选股自动买入新增 `PAPER_SCREENING_MIN_LLM_SCORE`（默认 80，缺少 `llm_score` 或低于阈值不自动买入）；新增 `PAPER_MAX_POSITIONS`（默认 5，达到上限的新开仓记 `max_positions`，加仓不受限）与 `PAPER_STOP_LOSS_COOLDOWN_DAYS`（默认 7，同一股票止损后冷却期内禁止重开记 `stop_loss_cooldown`）。三项配置已注册到 Web 设置页并补中英文说明，模拟盘记录补齐两个新 disposition 的中英文标签，同步 `.env.example`、`docs/full-guide.md` 与模拟盘优化说明
+- [修复] 模拟盘并发记账丢现金：`paper_daily_valuation` 与 `paper_auto_trade` 同刻触发时，两者在等待账户写锁前读取到的账户快照可能已过期，后写入者用旧 `cash` 覆盖对方更新，导致止损卖出回款丢失并把当日净值打成约 -15%。现 `process_signal`、`run_daily_valuation`、`backfill_history` 均在拿到账户写锁后重新读取账户再计算与写回，并补充并发覆盖回归测试
 - [修复] 基金加入自选后的历史与报告联动：自选列表按 `fund:<6位>` 补查场外基金体检报告（避免基金行只显示 `fund:0... 暂无数据`），`/api/v1/history?stock_code=fund:<6位>` 可匹配历史表中裸 6 位基金记录并限定 `report_type=fund`；基金报告详情中的加入/移除自选、重新分析、追问与历史趋势统一使用规范 `fund:` 标识，修复基金报告页按裸 6 位代码误走股票路径的问题
 - [修复] 站内消息「加入自选」基金出错与代码误识别：基金消息现按 `fund:<6位代码>` 写入自选（补齐自选校验与接口对场外基金 `fund:` 标记的支持，大小写归一为小写），并修正消息代码提取逻辑，优先识别显式 `fund:` 前缀、支持带交易所前缀的股票代码，不再把正文括号里的行业词（如 `CXO`）误当成股票代码；加入失败时前端弹出错误提示并保留重试
 - [修复] 问股识别“AI 建议”误判：`AI` 曾是美股 C3.ai 代码，导致研究页「AI 建议」Tab 的「问助手」预填内容被路由成 quote、带股票代码的“把 600519 的 AI 建议…”进入 compare/多股对比，“我的AI建议命中率”进入 full 多智能体流水线；现对紧跟建议/信号/选股/回测/研究等中文或英文功能词的 `AI` 不再当作代码，研究模块术语归入站点意图并暴露选股/信号/回测相关工具

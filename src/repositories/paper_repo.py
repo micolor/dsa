@@ -203,6 +203,24 @@ class PaperRepository:
                 ).scalars()
             )
 
+    def latest_stop_loss_date(self, account_id: int, stock_code: str) -> Optional[date]:
+        """Latest stop-loss exit date for one stock in this account (cooldown input)."""
+        with self.db.get_session() as session:
+            value = session.execute(
+                select(func.max(PaperTradeRecord.trade_date)).where(
+                    PaperTradeRecord.account_id == account_id,
+                    PaperTradeRecord.stock_code == stock_code,
+                    PaperTradeRecord.side == "sell",
+                    PaperTradeRecord.reason.in_(("stop_loss", "ambiguous_stop_loss")),
+                )
+            ).scalar_one_or_none()
+            if isinstance(value, str):
+                try:
+                    return date.fromisoformat(value[:10])
+                except ValueError:
+                    return None
+            return value
+
     def count_trades(self, account_id: int) -> int:
         with self.db.get_session() as session:
             return int(
